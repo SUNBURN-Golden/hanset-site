@@ -40,6 +40,7 @@ from .web_extraction import WebExtraction, batches_fit
 from .web_grants import WebGrants
 from ..crawl_policy import COLLECTION
 from .plan import assemble_targets, ensure_daily_plan, load_targets, local_target_order, order_targets
+from .promotion_ops import POLICY_ABSENT, automatic_inputs, automatic_policy
 from .watchlist_proposals import inspect_page, write_proposals
 
 RETRYABLE = frozenset({
@@ -49,7 +50,7 @@ RETRYABLE = frozenset({
 })
 PAGE_SAMPLE = 200
 PROMOTION_DIAGNOSTICS = (
-    'promotion_policy_absent', 'promotion_policy_invalid', 'promotion_adhoc_targets',
+    POLICY_ABSENT, 'promotion_policy_invalid', 'promotion_adhoc_targets',
     'promotion_authorization_unavailable', 'promotion_write_failed',
 )
 
@@ -111,6 +112,8 @@ def public_result(result):
             out['promotion'] = {'reason': reason}
         elif reason == 'ok' and type(changed) is int and changed >= 0:
             out['promotion'] = {'reason': 'ok', 'changed_candidates': changed}
+        if 'promotion' in out and promotion.get('warning') == POLICY_ABSENT:
+            out['promotion']['warning'] = POLICY_ABSENT
     heal = result.get('proxy_heal')
     if (isinstance(heal, dict) and
             set(heal) == {'attempted', 'heal_exit', 'retries', 'recovered'} and
@@ -719,71 +722,76 @@ def _review_error(reason):
             'fact_candidates': [], 'facts': [], 'rights': 'internal_review_only', 'auto_publish_to_site': False}
 
 
-def _assess_review(db, policy, clock, *, authorization=None, testing=False):
-    from .promotion import assess, revalidate_bindings
+def _assess_review(db, policy, clock, **inputs):
+    from .promotion import assess
     from .store import read_claims, stored_candidates
-    claims = read_claims(db)
-    if authorization is not None:
-        revalidate_bindings(claims, authorization, testing=testing)
-    return assess(claims, stored_candidates(db), policy, now=kst_now(clock))
+    return assess(read_claims(db), stored_candidates(db), policy, now=kst_now(clock), **inputs)
 
 
-def _persist_review(settings, policy, clock, *, authorization=None, testing=False):
+def _persist_review(settings, policy, clock, **inputs):
     """Caller holds daemon.lock. Claims were committed independently."""
     from .store import persist_candidates
     with closing(claim_connect(settings.data_dir)) as db, db:
         db.execute('BEGIN IMMEDIATE')
-        report = _assess_review(db, policy, clock, authorization=authorization, testing=testing)
+        report = _assess_review(db, policy, clock, **inputs)
         changed = persist_candidates(db, report['fact_candidates'], at=kst_now(clock).isoformat())
     return report, changed
 
 
 def _promote_after_web(settings, clock, *, targets_path, testing):
-    from .promotion_policy import configured_policy
-
     # An ad hoc target file cannot authorize or retire candidates for other scopes.
     if targets_path is not None:
         return {'reason': 'promotion_adhoc_targets'}
+    diagnostic = {}
+    now = kst_now(clock)
     try:
-        policy = configured_policy(settings, today=kst_now(clock).date())
-    except CollectError:
-        return {'reason': 'promotion_policy_invalid'}
-    if policy is None:
-        return {'reason': 'promotion_policy_absent'}
+        policy, diagnostic = automatic_policy(settings, today=now.date())
+        inputs = automatic_inputs(settings, now=now, testing=testing)
+    except CollectError as error:
+        return {**diagnostic, 'reason': error.reason}
     try:
-        authorization = None
-        if policy['approvals']:
-            authorization = _change_targets(settings, testing=testing, clock=clock)
-            if authorization is None:
-                return {'reason': 'promotion_authorization_unavailable'}
-        _, changed = _persist_review(settings, policy, clock, authorization=authorization, testing=testing)
-        return {'reason': 'ok', 'changed_candidates': changed}
+        _, changed = _persist_review(settings, policy, clock, **inputs)
+        return {**diagnostic, 'reason': 'ok', 'changed_candidates': changed}
     except Exception:
         # This side failure must preserve web results, handoff and committed claims.
-        return {'reason': 'promotion_write_failed'}
+        return {**diagnostic, 'reason': 'promotion_write_failed'}
 
 
-def run_report(settings, *, policy_path=None, clock=None):
+def run_report(settings, *, policy_path=None, clock=None, testing=False):
     """Read-only, including missing databases and pre-provenance schemas."""
     from .promotion_policy import load_policy
-    from .store import connect_readonly
+    from .promotion import assess
+    from .store import connect_readonly, read_claims
     clock = clock or Clock()
+    now = kst_now(clock)
+    diagnostic = {'reason': 'ok'}
     try:
-        policy = load_policy(policy_path, today=kst_now(clock).date())
-        db = connect_readonly(settings.data_dir)
-        try:
-            if db:
-                db.execute('BEGIN')
-            report = _assess_review(db, policy, clock)
+        if policy_path is None:
+            policy, warning = automatic_policy(settings, today=now.date())
+            diagnostic.update(warning)
+        else:
+            policy = load_policy(policy_path, today=now.date())
+        with ExitStack() as stack:
+            db = connect_readonly(settings.data_dir)
+            if db is not None:
+                stack.enter_context(closing(db))
+            inputs = {}
+            if db is not None and policy_path is None:
+                try:
+                    inputs = automatic_inputs(settings, now=now, testing=testing, committed_snapshot=True)
+                except CollectError as error:
+                    diagnostic['reason'] = error.reason
+            if diagnostic['reason'] == 'ok':
+                report = _assess_review(db, policy, clock, **inputs)
+            else:
+                # Comparable observations remain visible while authorization is unavailable.
+                report = assess(read_claims(db), [], load_policy(), now=now)
             from .changes import change_report
             from .change_feeds import manifest_status
             changes = change_report(db)
             changes['manifest'] = manifest_status(settings.data_dir, expected_watermark=changes['events'])
             report['changes'] = changes
-        finally:
-            if db:
-                db.close()
-        return _review_result({**report, 'state': 'ok', 'at': kst_now(clock).isoformat()})
+        return _review_result({**report, **diagnostic, 'state': 'ok', 'at': now.isoformat()})
     except CollectError as error:
         return _review_error(error.reason)
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):

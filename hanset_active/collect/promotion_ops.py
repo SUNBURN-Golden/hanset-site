@@ -1,0 +1,155 @@
+"""Shared automatic promotion inputs and local operator commands."""
+import os
+import sqlite3
+from contextlib import ExitStack, closing
+from pathlib import Path
+
+from hanset_active.util.timeutil import Clock, kst_now
+from hanset_active.util.urls import registrable_domain
+
+from . import CollectError
+from .config import official_site, outside
+from .ground import secrets
+from .plan import assemble_targets, identity
+from .private_io import json_bytes
+from .promotion import assess
+from .promotion_policy import MAX_APPROVALS, MAX_POLICY_BYTES, configured_policy, load_policy, source_identity
+from .safety import venue_identity_safe
+from .store import candidate_changed, connect_readonly, read_claims, stored_candidates
+from .targets import source_authorization
+
+POLICY_ABSENT = 'promotion_policy_absent'
+AUTHORIZATION_UNAVAILABLE = 'promotion_authorization_unavailable'
+
+
+def automatic_policy(settings, *, today):
+    policy = configured_policy(settings, today=today)
+    if policy is None:
+        return load_policy(), {'warning': POLICY_ABSENT}
+    return policy, {}
+
+
+def current_inventory(settings, *, now, testing=False, committed_snapshot=False):
+    try:
+        if (settings.active_dir / 'active.sqlite3').is_symlink():
+            raise ValueError
+        assembled = assemble_targets(settings, now=now, testing=testing, include_watchlist=False,
+                                     committed_snapshot=committed_snapshot)
+        if assembled['targets_status'] != 'invalid' and assembled['db_status'] == 'ok':
+            return assembled
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, CollectError):
+        pass
+    raise CollectError(AUTHORIZATION_UNAVAILABLE) from None
+
+
+def automatic_inputs(settings, *, now, testing=False, committed_snapshot=False):
+    inventory = current_inventory(settings, now=now, testing=testing,
+                                  committed_snapshot=committed_snapshot)
+    return {'authorization': inventory['authorization'], 'venues': inventory['recorded_venues'],
+            'testing': testing}
+
+
+def run_backfill(settings, *, clock=None, testing=False):
+    """Estimate candidate writes from committed snapshots without opening live SQLite files."""
+    now = kst_now(clock or Clock())
+    diagnostic = {'dry_run': True}
+    try:
+        policy, warning = automatic_policy(settings, today=now.date())
+        diagnostic.update(warning)
+        db = connect_readonly(settings.data_dir)
+        observed, existing, inputs = [], [], {}
+        if db is not None:
+            with closing(db):
+                inputs = automatic_inputs(settings, now=now, testing=testing, committed_snapshot=True)
+                observed, existing = read_claims(db), stored_candidates(db)
+        report = assess(observed, existing, policy, now=now, **inputs)
+        candidates = report['fact_candidates']
+        prior = {row['candidate_id']: row for row in existing}
+        return {**diagnostic, 'state': 'ok', 'reason': 'ok', 'claims_assessed': len(report['claims']),
+                'new_candidates': sum(row['candidate_id'] not in prior for row in candidates),
+                'changed_candidates': sum(candidate_changed(row, prior[row['candidate_id']])
+                                          for row in candidates if row['candidate_id'] in prior),
+                'fact_candidates_total': len(candidates), 'conflict_groups': len(report['conflicts']),
+                'facts_total': len(report['facts']), 'exclusions': report['eligibility_reason_counts']}
+    except CollectError as error:
+        return {**diagnostic, 'state': 'error', 'reason': error.reason}
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return {**diagnostic, 'state': 'error', 'reason': 'state_corrupt'}
+
+
+def _draft_path(settings, path):
+    try:
+        raw = Path(path).absolute()
+        if any(part.is_symlink() for part in (raw, *raw.parents)):
+            raise ValueError
+        resolved = outside(raw)
+        reserved = {settings.data_dir / 'promotion_policy.json'}
+        override = os.environ.get('HANSET_COLLECT_PROMOTION_POLICY')
+        if override:
+            reserved.add(Path(override))
+        if resolved in {item.resolve() for item in reserved} or resolved.exists():
+            raise ValueError
+        return resolved
+    except (OSError, ValueError, RuntimeError, CollectError):
+        raise CollectError('promotion_draft_path_refused') from None
+
+
+def _write_draft(path, data):
+    with ExitStack() as stack:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        parent = os.open(path.anchor, flags)
+        stack.callback(os.close, parent)
+        for part in path.parts[1:-1]:
+            parent = os.open(part, flags, dir_fd=parent)
+            stack.callback(os.close, parent)
+        try:
+            fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o600, dir_fd=parent)
+        except FileExistsError:
+            raise CollectError('promotion_draft_path_refused') from None
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except OSError:
+            os.unlink(path.name, dir_fd=parent)
+            raise
+
+
+def run_policy_propose(settings, *, out, clock=None):
+    """Draft exact first-party approvals for operator review."""
+    try:
+        path = _draft_path(settings, out)
+        targets = current_inventory(settings, now=kst_now(clock or Clock()),
+                                    committed_snapshot=True)['authorization']
+        credentials = secrets()
+        owners, rows = {}, {}
+        for target in targets:
+            venue = identity(target)
+            for url in target['official_urls']:
+                try:
+                    canonical = source_identity(url, 'web')
+                    if not official_site(canonical) or not source_authorization(target, url):
+                        continue
+                except (ValueError, CollectError):
+                    continue
+                owners.setdefault(canonical, set()).add(venue)
+                if target.get('manual_identity_ambiguous') or not venue_identity_safe(*venue, credentials):
+                    continue
+                domain = registrable_domain(canonical)
+                row = {'venue_id': venue[0], 'venue_key': venue[1], 'source_url': canonical,
+                       'source_kind': 'web', 'registrable_domain': domain, 'document_origin_group': domain,
+                       'domain_boundary_reviewed': False, 'approved_at': ''}
+                rows[(*venue, canonical)] = row
+        approvals = [row for _, row in sorted(rows.items()) if len(owners[row['source_url']]) == 1]
+        if approvals:
+            data = json_bytes({'schema_version': 1, 'approvals': approvals})
+            if len(approvals) > MAX_APPROVALS or len(data) > MAX_POLICY_BYTES:
+                raise CollectError('promotion_draft_too_large')
+            _write_draft(path, data)
+        return {'state': 'ok', 'reason': 'ok', 'targets': len(targets), 'proposed_approvals': len(approvals)}
+    except CollectError as error:
+        return {'state': 'error', 'reason': error.reason}
+    except OSError:
+        return {'state': 'error', 'reason': 'promotion_draft_write_failed'}

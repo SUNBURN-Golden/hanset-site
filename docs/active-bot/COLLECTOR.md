@@ -564,7 +564,8 @@ as unrecorded. Do not relabel it with SQL. New web inserts are
 rejected. Databases created after this change also have a table check for the
 same pairs.
 
-This command opens the database read-only and prints claims and conflicts.
+This command reads a committed database snapshot and prints claims, conflicts,
+and the current automatic assessment.
 It adapts to schemas without provenance columns without applying migrations.
 It runs offline:
 
@@ -575,10 +576,23 @@ HANSET_IG_DIR=/workspace/hanset-data/ig python3 -m hanset_active collect report
 Manual and scheduled web collection reassess committed claims under the
 collector lock, including after a partial run or when all web work has already
 completed. The default policy is `HANSET_IG_DIR/promotion_policy.json`, with an
-optional override through `HANSET_COLLECT_PROMOTION_POLICY`. Approved official
-evidence or agreement between two approved independent sources can qualify an
-internal fact candidate. Unqualified source claims show `미확인`. Site
-publication still requires official-source confirmation.
+optional override through `HANSET_COLLECT_PROMOTION_POLICY`. A missing default
+policy uses empty approvals and reports `promotion_policy_absent` as a warning
+in scheduled output and `collect status`. Independent corroboration can create
+a candidate marked `확인 필요`. Reviewed official evidence or two approved
+sources in an independent pair can qualify an internal fact. Site publication
+still requires official-source confirmation.
+
+```sh
+python3 -m hanset_active collect policy propose --out /tmp/hanset-policy-draft.json
+python3 -m hanset_active collect backfill --dry-run
+```
+
+The proposer drafts unreviewed rows from enabled first-party targets at a new
+external path. The operator reviews domain boundaries and origin groups before
+setting approval dates. Backfill uses read-only, in-memory snapshots of both
+databases and reports candidate counts, conflicts, qualified internal facts,
+and exclusions under the current automatic policy and target inventory.
 Event dates await the operator-managed event and edition registry.
 [Source claim promotion](SOURCE_CLAIM_PROMOTION.md) · [Event registry issue](https://github.com/SUNBURN-Golden/hanset-site/issues/129)
 

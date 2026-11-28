@@ -15,8 +15,8 @@ from . import CollectError
 from .handoff import Outbox, kst_timestamp
 from .plan import assemble_targets, identity
 from .private_io import Busy, json_bytes, lock, read, read_json, replace, sync_directory
-from .promotion import assess, revalidate_bindings
-from .promotion_policy import configured_policy, load_policy
+from .promotion import assess
+from .promotion_ops import automatic_policy
 from .store import read_claims
 
 CLOSE = time(23, 30)
@@ -175,7 +175,7 @@ class DailyMetrics:
         if assembled['targets_status'] == 'invalid' or assembled['db_status'] == 'unreadable':
             raise ValueError('authorization_unreadable')
         authorization = assembled['authorization']
-        policy = configured_policy(self.settings, today=day) or load_policy()
+        policy, _ = automatic_policy(self.settings, today=day)
         with ledger(self.active_path) as active:
             seeds = (active.execute('SELECT count(DISTINCT id) FROM seed_candidates').fetchone()[0]
                      if has_table(active, 'seed_candidates') else 0)
@@ -185,8 +185,10 @@ class DailyMetrics:
             observed = read_claims(claims)
             candidates = (claims.execute('SELECT count(*) FROM fact_candidates').fetchone()[0]
                           if has_table(claims, 'fact_candidates') else 0)
-        revalidate_bindings(observed, authorization, testing=self.testing)
-        facts = assess(observed, [], policy, now=now)['facts']
+        facts = []
+        if assembled['db_status'] == 'ok':
+            facts = assess(observed, [], policy, now=now, authorization=authorization,
+                           venues=assembled['recorded_venues'], testing=self.testing)['facts']
         supporting = {cid for row in facts for cid in row['supporting_claim_ids']}
         unverified = {item['claim_id'] for item in observed if item['status'] == 'source_claim'} - supporting
         tavily = self._tavily(day)

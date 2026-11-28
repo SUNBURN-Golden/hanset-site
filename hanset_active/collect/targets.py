@@ -16,13 +16,13 @@ _TAVILY_REASON = re.compile(r'tavily_[a-z_]{1,40}')
 LINK_IDENTITY = 'escaped_path'
 
 
-def canonical_requested_url(url, *, testing=False, identity_mode=None):
+def canonical_requested_url(url, *, testing=False, identity_mode=None, max_length=500):
     """Reject unsafe identities before canonicalization; never repair redactions."""
     from .ground import secrets
     from .safety import evidence_rejection
     from hanset_active.util.pii import strip_pii
     from hanset_active.util.urls import canonicalize
-    if not isinstance(url, str) or len(url) > 500:
+    if not isinstance(url, str) or len(url) > max_length:
         raise ValueError('unsafe_url')
     decoded = unquote(url)
     credential_keys = {'password', 'passwd', 'pwd', 'key', 'api_key', 'apikey', 'access_token',
@@ -89,7 +89,7 @@ def parse_targets(path, *, testing, disabled=None):
         data = json.loads(path.read_bytes().decode())
         if data.get('schema_version') != 1 or not isinstance(data.get('targets'), list):
             raise ValueError
-    except (OSError, UnicodeError, ValueError, TypeError, AttributeError, json.JSONDecodeError):
+    except (OSError, UnicodeError, ValueError, TypeError, AttributeError, RecursionError):
         raise CollectError('targets_invalid') from None
     targets = []
     for entry in data['targets']:
@@ -336,6 +336,8 @@ def merge_targets(manual, derived, disabled, ownership, notes, *, seeds=(), prom
                               'domains': set(), 'scope_domains': set(), 'tavily_specs': []}
             manual_urls[key] = set()
         base = effective[key]
+        if reason == 'manual_identity_ambiguous':
+            base['manual_identity_ambiguous'] = True
         # Multiple manual rows may explicitly approve different domains. Only
         # manual input may extend this set, never a derived candidate.
         base['domains'].update(target['domains'])

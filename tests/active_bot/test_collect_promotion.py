@@ -13,7 +13,8 @@ import pytest
 from hanset_active.collect import CollectError
 from hanset_active.collect.config import CollectSettings
 from hanset_active.collect.promotion_policy import load_policy
-from hanset_active.collect.service import run_promote, run_report, run_web
+from hanset_active.collect.promotion_ops import run_backfill
+from hanset_active.collect.service import run_promote, run_report, run_status, run_web
 from hanset_active.collect.store import connect, digest, record
 from hanset_active.db import connect as active_connect
 from hanset_active.util.timeutil import FakeClock
@@ -50,18 +51,19 @@ def policy(settings, *rows):
     return path
 
 
-def add(settings, url, *, value=None, seen=SEEN, text_hash=None, field='hours', source_type=None, **identity):
-    db = connect(settings.data_dir)
-    try:
-        _, ids = record(db, kind='instagram' if 'instagram.com' in url else 'web', url=url,
-                        text_hash=digest(text_hash or 'synthetic-' + url + json.dumps(value)), disposition='applied',
-                        claims=[{'field': field, 'value': value if value is not None else HOURS,
-                                 'quote': 'SAMPLE minimal evidence', 'rule_id': 'sample.v1'}],
-                        venue_id=identity.get('venue_id', 'sample'), venue_key=identity.get('venue_key', 'sample'),
-                        seen_at=seen, source_type=source_type)
-        return ids[0]
-    finally:
-        db.close()
+def add(settings, url, **options):
+    with closing(connect(settings.data_dir)) as db:
+        return add_claim(db, url, **options)
+
+
+def add_claim(db, url, *, value=None, seen=SEEN, text_hash=None, field='hours', source_type=None,
+              venue_id='sample', venue_key='sample', disposition='applied', **receipt):
+    _, ids = record(db, kind='instagram' if 'instagram.com' in url else 'web', url=url,
+                    text_hash=digest(text_hash or 'synthetic-' + url + json.dumps(value)), disposition=disposition,
+                    claims=[{'field': field, 'value': value if value is not None else HOURS,
+                             'quote': 'SAMPLE minimal evidence', 'rule_id': 'sample.v1', 'rules_version': 'sample.v1'}],
+                    venue_id=venue_id, venue_key=venue_key, seen_at=seen, source_type=source_type, **receipt)
+    return ids[0]
 
 
 def persisted(settings):
@@ -318,7 +320,9 @@ def test_order_determinism_and_model_network_boundary(setup, monkeypatch):
     forward = assess(claims, [], approvals, now=clock.now())
     backward = assess(list(reversed(claims)), [], approvals, now=clock.now())
     assert forward == backward
-    assert run_report(settings, clock=clock)['fact_candidates'][0]['review_state'] == 'evidence_hold'
+    report = run_report(settings, clock=clock)
+    assert report['reason'] == 'promotion_authorization_unavailable'
+    assert report['fact_candidates'] == [] and len(report['claims']) == 2
     assert not settings.active_dir.exists() and not settings.twin_dir.exists()
 
 
@@ -362,6 +366,7 @@ def test_collector_lock_defers_candidate_writes(setup):
     {'domain_boundary_reviewed': False}, {'registrable_domain': 'test'},
     {'source_url': 'https://naver.com/example'}, {'source_url': 'http://alpha.test/hours'},
     {'source_url': 'https://%6eaver.com/example'},
+    {'source_url': 'https://alpha.test/hours?api_key=fixture'},
     {'source_url': 'https://127.0.0.1/hours'}, {'approved_at': 'not-a-date'},
     {'approved_at': '2099-01-01'}, {'source_kind': 'instagram'},
 ])
@@ -474,8 +479,11 @@ def test_already_complete_web_recovers_agreement_and_newer_conflict(setup, monke
 
     settings, clock = setup
     active_connect(settings.active_dir / 'active.sqlite3').close()
-    add(settings, A)
-    add(settings, B)
+    a, b = add(settings, A), add(settings, B)
+    with closing(connect(settings.data_dir)) as db:
+        assert db.execute('SELECT count(*) FROM claims').fetchone()[0] == 2
+        for table in ('fact_candidates', 'claim_reconciliations'):
+            assert db.execute(f'SELECT count(*) FROM {table}').fetchone()[0] == 0
     enable_qwen(monkeypatch)
     _targets(settings.data_dir / 'web_targets.json', C, venue_id='another', venue_key='another')
     body = _page().encode()
@@ -486,18 +494,44 @@ def test_already_complete_web_recovers_agreement_and_newer_conflict(setup, monke
     def web():
         return run_web(settings, clock=clock, qwen_session=answer, testing=True)
 
-    assert web()['promotion'] == {'reason': 'promotion_policy_absent'}
+    assert run_backfill(settings, clock=clock, testing=True) == {
+        'state': 'ok', 'reason': 'ok', 'dry_run': True, 'warning': 'promotion_policy_absent',
+        'claims_assessed': 2, 'new_candidates': 1, 'changed_candidates': 0,
+        'fact_candidates_total': 1, 'conflict_groups': 0, 'facts_total': 0, 'exclusions': {}}
+    first = {'reason': 'ok', 'changed_candidates': 1, 'warning': 'promotion_policy_absent'}
+    assert web()['promotion'] == first
+    assert run_status(settings, clock=clock)['promotion'] == first
+    snapshot = persisted(settings)
+    report = run_report(settings, clock=clock, testing=True)
+    candidate, = report['fact_candidates']
+    assert report['facts'] == report['conflicts'] == []
+    assert candidate['verification_label'] == '확인 필요'
+    assert candidate['conflict_id'] is candidate['qualification_basis'] is None
+    assert candidate['review_state'] == 'needs_confirmation' and candidate['current_supporting_claim_ids'] == []
+    assert candidate['supporting_claim_ids'] == sorted([a, b])
+    assert len(snapshot['fact_candidate_claims']) == 2
+    clock.sleep(60)
+    assert web()['promotion'] == {**first, 'changed_candidates': 0}
+    assert run_status(settings, clock=clock)['promotion'] == {**first, 'changed_candidates': 0}
+    assert persisted(settings) == snapshot
     default = settings.data_dir / 'promotion_policy.json'
     default.write_text('fixture-private-invalid-policy')
     assert web()['promotion'] == {'reason': 'promotion_policy_invalid'}
-    assert persisted(settings)['fact_candidates'] == []
+    assert run_backfill(settings, clock=clock, testing=True)['reason'] == 'promotion_policy_invalid'
+    assert persisted(settings) == snapshot
+    default.write_bytes(policy(settings, approval('https://unrelated.test/hours')).read_bytes())
+    assert web()['promotion'] == {'reason': 'ok', 'changed_candidates': 0}
+    assert persisted(settings) == snapshot
     path = policy(settings, approval(A), approval(B))
     monkeypatch.setenv('HANSET_COLLECT_PROMOTION_POLICY', str(path))
+    predicted = run_backfill(settings, clock=clock, testing=True)
+    assert (predicted['new_candidates'], predicted['changed_candidates'], predicted['facts_total']) == (0, 1, 1)
     recovered = web()
     assert recovered['state'] == 'already_complete'
     assert recovered['promotion'] == {'reason': 'ok', 'changed_candidates': 1}
     snapshot = persisted(settings)
     assert len(snapshot['fact_candidate_claims']) == 2
+    assert snapshot['fact_candidates'][0][0] == candidate['candidate_id']
     assert web()['promotion'] == {'reason': 'ok', 'changed_candidates': 0}
     assert persisted(settings) == snapshot and len(answer.calls) == 1
 
@@ -510,7 +544,7 @@ def test_already_complete_web_recovers_agreement_and_newer_conflict(setup, monke
     assert report['facts'] == [] and persisted(settings)['fact_candidates'][0][9] == 'needs_confirmation'
     policy(settings)
     assert web()['promotion'] == {'reason': 'ok', 'changed_candidates': 1}
-    assert persisted(settings)['fact_candidates'][0][9] == 'evidence_hold'
+    assert persisted(settings)['fact_candidates'][0][9] == 'needs_confirmation'
 
 
 def test_web_checks_current_official_binding_without_relabeling_or_using_adhoc_targets(setup, monkeypatch):

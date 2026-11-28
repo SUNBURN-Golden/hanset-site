@@ -832,3 +832,31 @@ def test_failed_promotion_rolls_back_and_preserves_scheduled_handoff(job, monkey
         assert db.execute('SELECT count(*) FROM claims').fetchone()[0] == 1
         assert db.execute('SELECT count(*) FROM fact_candidates').fetchone()[0] == 0
         assert db.execute('SELECT count(*) FROM fact_candidate_claims').fetchone()[0] == 0
+
+
+def test_pending_promotion_warning_metrics_and_no_publication(job, monkeypatch, capsys):
+    from hanset_active.collect.service import run_status
+    from tests.active_bot.test_collect_promotion import add
+
+    ready(job, monkeypatch)
+    job.clock.start = at('20T05:16')
+    job.write_stamp('daily_collect', 'ok', at('20T04:16'))
+    job.write_stamp('active', 'ok', at('20T04:36'))
+    connect(job.metrics.active_path).close()
+    add(job.settings, A, source_type='third_party')
+    add(job.settings, 'https://another.test/hours', source_type='third_party')
+    day = job.clock.now().date()
+    job.metrics._capture(day)
+    before = json.loads(job.metrics._path(day).read_text())
+    monkeypatch.setattr(job, 'start_payload', lambda name, slot, fds:
+                        Wait(lambda: int(not job.payload(name, slot, fds))))
+    assert job.run_job('wide_collect') == (0, 'complete')
+    promotion = {'reason': 'ok', 'changed_candidates': 1, 'warning': 'promotion_policy_absent'}
+    assert json.loads(capsys.readouterr().out)['promotion'] == promotion
+    assert run_status(job.settings, clock=job.clock)['promotion'] == promotion
+    job.metrics._capture(day)
+    after = json.loads(job.metrics._path(day).read_text())
+    assert before['fact_candidates_total'] == 0 and after['fact_candidates_total'] == 1
+    assert before['facts_total'] == after['facts_total'] == 0
+    signal = json.loads((job.stamps / 'wide_collect.publication.json').read_text())
+    assert signal['request_id'] is None and not job.outbox.requests.exists()

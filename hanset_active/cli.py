@@ -61,6 +61,11 @@ def parser():
     promote = modes.add_parser('promote')
     promote.add_argument('--policy', type=Path, required=True)
     promote.add_argument('--dry-run', action='store_true')
+    policy = modes.add_parser('policy')
+    propose = policy.add_subparsers(dest='policy_command', required=True).add_parser('propose')
+    propose.add_argument('--out', type=Path, required=True)
+    backfill = modes.add_parser('backfill')
+    backfill.add_argument('--dry-run', action='store_true', required=True)
     plan = modes.add_parser('plan-gaps')
     plan.add_argument('--ranking', choices=('model', 'local'), default='model')
     detect = modes.add_parser('detect-changes')
@@ -120,7 +125,8 @@ def _collect_main(args):
     """Dispatch before the active collector opens its store for unrelated commands."""
     from .collect import CollectError
     from .collect.service import _review_error, load_settings, public_result, run_ingest, run_promote, run_report, run_status, run_web
-    review_command = args.collect_command in ('report', 'promote', 'detect-changes', 'export-changes')
+    counts_command = args.collect_command in ('policy', 'backfill')
+    review_command = counts_command or args.collect_command in ('report', 'promote', 'detect-changes', 'export-changes')
     try:
         options = {'active_dir': args.data_dir} if args.data_dir else {}
         if review_command:
@@ -135,6 +141,12 @@ def _collect_main(args):
             result = run_plan(settings, ranking=args.ranking)
         elif args.collect_command == 'ingest':
             result = run_ingest(settings, inbox_file=args.inbox)
+        elif counts_command:
+            from .collect.promotion_ops import run_backfill, run_policy_propose
+            result = (run_backfill(settings) if args.collect_command == 'backfill'
+                      else run_policy_propose(settings, out=args.out))
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result['state'] == 'ok' else 2
         elif args.collect_command in ('detect-changes', 'export-changes'):
             from .collect.service import run_detect_changes, run_export_changes
             if args.collect_command == 'detect-changes':
@@ -153,10 +165,12 @@ def _collect_main(args):
         else:
             result = run_status(settings)
     except CollectError as error:
-        result = (_review_error(error.reason) if review_command else
+        result = ({'state': 'error', 'reason': error.reason} if counts_command else
+                  _review_error(error.reason) if review_command else
                   public_result({'state': 'error', 'reason': error.reason, 'success': False, 'collected': False, 'mode': 'web'}))
     except Exception:
-        result = (_review_error('runtime_error') if review_command else
+        result = ({'state': 'error', 'reason': 'runtime_error'} if counts_command else
+                  _review_error('runtime_error') if review_command else
                   public_result({'state': 'error', 'reason': 'runtime_error', 'success': False, 'collected': False, 'mode': 'web'}))
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result.get('state') in {'done', 'already_complete', 'already_running', 'idle'} else 2
