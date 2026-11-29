@@ -1,10 +1,11 @@
 """Offline collector contracts. No site fixtures or operational queue are mutated."""
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import copy
 import datetime as dt
 import hashlib
 from http.server import HTTPServer
 import json
+import logging
 import os
 from pathlib import Path
 import socket
@@ -17,7 +18,7 @@ import time
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 from crawler.config import Rejected, REPO, external_path, load
 from crawler.intake import handler
 from crawler.local_worker import Worker, uid
@@ -34,9 +35,27 @@ NOW = dt.datetime(2026, 10, 23, 3, tzinfo=dt.timezone.utc).timestamp()
 REVIEW_DAY_90 = dt.datetime.fromisoformat('2026-04-01T23:59:00+09:00').timestamp()
 REVIEW_DAY_91 = dt.datetime.fromisoformat('2026-04-02T00:00:00+09:00').timestamp()
 SOURCE_ORIGIN = 'https://source.test'
+DISCOVERY_SEED = SOURCE_ORIGIN + '/feed'
+DISCOVERY_MARKER = 'synthetic-discovery-body-marker'
+DISCOVERY_FEEDS = {
+    'crossref': {'message': {'items': [{'URL': '/article'}]}},
+    'pubmed': {'result': {'uids': ['123']}},
+    'search': {'results': [{'url': '/article'}]},
+}
 EXTENSION = 'chrome-extension://approved'
 OTHER_EXTENSION = 'chrome-extension://other'
 DENIED_GUIDE_PATHS = ('/', '/guides-extra/public', '/guides/private/rates')
+
+
+def discovery_json(payload):
+    return json.dumps({**payload, 'extra': DISCOVERY_MARKER})
+
+
+def recursive_discovery_json(kind):
+    # Some Python versions limit the JSON decoder by C stack depth.
+    depth = 20_000
+    marker = json.dumps(DISCOVERY_MARKER)
+    return discovery_json(DISCOVERY_FEEDS[kind]).replace(marker, '[' * depth + marker + ']' * depth)
 
 
 def dns_answers(addresses):
@@ -110,16 +129,77 @@ class Pipeline(unittest.TestCase):
         row = self.store.db.execute('SELECT SUM(attempts), SUM(new_bodies) FROM counters').fetchone()
         return tuple(row)
 
-    def review_cli(self, approvals, state, *args):
+    def call_cli(self, approvals, state, *args):
         from crawler.__main__ import main
 
         argv = ['crawler', '--config', str(approvals), '--state', str(state), *args]
         with (patch.object(sys, 'argv', argv),
               patch('crawler.report.time.time', return_value=self.now),
-              patch('crawler.local_worker.Worker', side_effect=lambda store, cfg: Worker(store, cfg, lambda: self.now)),
-              redirect_stdout(io.StringIO()) as output):
+              patch('crawler.local_worker.Worker', side_effect=lambda store, cfg: Worker(store, cfg, lambda: self.now))):
             main()
+
+    def review_cli(self, approvals, state, *args):
+        with redirect_stdout(io.StringIO()) as output:
+            self.call_cli(approvals, state, *args)
         return json.loads(output.getvalue())
+
+    def discovery_approvals(self, kind):
+        self.cfg['seeds'] = [DISCOVERY_SEED]
+        self.cfg['policies'] = [
+            dict(origin=SOURCE_ORIGIN, paths=['/feed'], public=True, adapter=kind, recheck_seconds=300)
+        ]
+        approvals = Path(self.tmp.name) / 'discovery-approvals.json'
+        approvals.write_text(json.dumps(self.cfg))
+        return approvals
+
+    def discovery_once(self, approvals, store, fixture, body, *, processed, fetch_expected=True):
+        response = {'url': DISCOVERY_SEED, 'redirects': [], 'body': body}
+        logs = io.StringIO()
+        root = logging.getLogger()
+        previous_level = root.level
+        result = None
+        with (patch('crawler.network_gate.NetworkGate.fetch', return_value=response) as fetch,
+              patch.object(root, 'handlers', [logging.StreamHandler(logs)]),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+            root.setLevel(logging.DEBUG)
+            try:
+                self.call_cli(approvals, store.path, 'worker', '--once')
+                result = json.loads(output.getvalue())
+            except (Exception, SystemExit):
+                pass  # Report the fixture and expected outcome without rendering diagnostics.
+            finally:
+                root.setLevel(previous_level)
+        expectation = 'success' if processed else 'invalid_api' if fetch_expected else 'no fetch'
+        failure = f'{fixture} expected {expectation}'
+        for captured in (output.getvalue(), errors.getvalue(), logs.getvalue()):
+            if DISCOVERY_MARKER in captured:
+                self.fail(failure)
+
+        marker_bytes = DISCOVERY_MARKER.encode()
+        for (table,) in store.db.execute("SELECT name FROM sqlite_schema WHERE type='table'"):
+            identifier = table.replace('"', '""')
+            for row in store.db.execute(f'SELECT * FROM "{identifier}"'):
+                for value in row:
+                    if (isinstance(value, str) and DISCOVERY_MARKER in value
+                            or isinstance(value, bytes) and marker_bytes in value):
+                        self.fail(failure)
+
+        if (result != {'processed': processed, 'auto_publish_to_site': False}
+                or fetch.call_args_list != ([call(DISCOVERY_SEED)] if fetch_expected else [])):
+            self.fail(failure)
+
+    def assert_discovery_reservation(self, store, rid, generation, *, accepted):
+        row = store.db.execute('SELECT id,state,ack FROM reservations WHERE record_id=? AND generation=?',
+                               (rid, generation)).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row['state'], 'drained')
+        if accepted:
+            self.assertIsNotNone(row['ack'])
+            self.assertEqual(json.loads(row['ack']), {'ack': row['id'], 'record_id': rid})
+        else:
+            self.assertIsNone(row['ack'])
+        owners = store.db.execute('SELECT owner FROM domains').fetchall()
+        self.assertEqual([owner[0] for owner in owners], [None])
 
     def assert_review_projection(self, approvals, store, expected):
         before = tuple(store.db.iterdump())
@@ -713,6 +793,104 @@ class Pipeline(unittest.TestCase):
             fetch.assert_called_once_with(second)
             self.assertEqual(self.body_charges(), (2, 2))
             self.assertEqual(self.store.db.execute('SELECT record_id FROM observations').fetchone()[0], second_id)
+
+    def test_once_rejects_malformed_discovery_feeds(self):
+        self.now = dt.datetime(2026, 10, 22, 18, tzinfo=dt.timezone.utc).timestamp()
+        crossref_rows = [{'URL': f'/article/{i}'} for i in range(500)]
+        crossref_rows.append({'URL': [DISCOVERY_MARKER]})
+        fixtures = (
+            ('late-crossref-row', 'crossref', discovery_json({'message': {'items': crossref_rows}})),
+            ('secondary-pubmed-envelope', 'pubmed', discovery_json({
+                'result': {'uids': ['123']}, 'esearchresult': {'idlist': [{'extra': DISCOVERY_MARKER}]}
+            })),
+            ('search-row', 'search', discovery_json({'results': [{'url': [DISCOVERY_MARKER]}]})),
+            ('decoder-recursion', 'search', recursive_discovery_json('search')),
+        )
+        for fixture, kind, body in fixtures:
+            with self.subTest(fixture=fixture):
+                self.assert_fresh_discovery_run(fixture, kind, body.encode(), depth=0, accepted=False)
+
+    def assert_fresh_discovery_run(self, fixture, kind, body, *, depth, accepted):
+        approvals = self.discovery_approvals(kind)
+        with closing(Store(Path(self.tmp.name) / f'{fixture}.sqlite3')) as store:
+            if depth:
+                worker = Worker(store, self.cfg, lambda: self.now)
+                worker.candidate(DISCOVERY_SEED, depth=depth, seed=True)
+            self.discovery_once(approvals, store, fixture, body, processed=accepted)
+
+            records = store.db.execute('SELECT data FROM records').fetchall()
+            self.assertEqual(len(records), 1)
+            record = json.loads(records[0][0])
+            self.assertEqual(record['url'], DISCOVERY_SEED)
+            self.assertEqual(record['depth'], depth)
+            attempted_at = '2026-10-22T18:00:00+00:00'
+            self.assertEqual(record['last_attempt_at'], attempted_at)
+            self.assertEqual(record['collected_at'], attempted_at if accepted else None)
+            if accepted:
+                self.assertNotIn('last_error', record)
+            elif record.get('last_error') != 'invalid_api':
+                self.fail(f'{fixture} expected invalid_api')
+            self.assert_discovery_reservation(store, record['record_id'], 1, accepted=accepted)
+            counters = store.db.execute('SELECT day,brand,candidates,attempts,new_bodies FROM counters')
+            self.assertEqual([tuple(row) for row in counters], [('2026-10-23', 'HANSET', 1, 1, 1)])
+            self.assertIsNone(store.db.execute('SELECT 1 FROM checkpoints').fetchone())
+            self.assertIsNone(store.db.execute('SELECT 1 FROM observations').fetchone())
+
+    def test_once_malformed_discovery_recheck_preserves_progress_until_next_due(self):
+        approvals = self.discovery_approvals('search')
+        valid = discovery_json(DISCOVERY_FEEDS['search']).encode()
+        malformed = discovery_json({'results': [{'url': '/other'}, {'url': [DISCOVERY_MARKER]}]}).encode()
+        db = self.store.db
+        self.discovery_once(approvals, self.store, 'initial-search-feed', valid, processed=True)
+        rid = db.execute('SELECT id FROM records WHERE url=?', (DISCOVERY_SEED,)).fetchone()[0]
+        self.assert_discovery_reservation(self.store, rid, 1, accepted=True)
+        collected_at = self.record(rid)['collected_at']
+        checkpoint = db.execute('SELECT data FROM checkpoints WHERE seed=?', (DISCOVERY_SEED,)).fetchone()[0]
+        self.assertEqual(json.loads(checkpoint)['urls'], [SOURCE_ORIGIN + '/article'])
+        self.assertEqual(self.body_charges(), (1, 1))
+
+        self.now += 300
+        self.discovery_once(approvals, self.store, 'malformed-search-recheck', malformed, processed=False)
+        record = self.record(rid)
+        if record.get('last_error') != 'invalid_api':
+            self.fail('malformed-search-recheck expected invalid_api')
+        self.assertEqual(record['last_attempt_at'], '2026-10-23T03:05:00+00:00')
+        self.assertEqual(record['collected_at'], collected_at)
+        self.assertEqual(db.execute('SELECT data FROM checkpoints WHERE seed=?', (DISCOVERY_SEED,)).fetchone()[0],
+                         checkpoint)
+        self.assertEqual(db.execute('SELECT count(*) FROM records').fetchone()[0], 2)
+        self.assert_discovery_reservation(self.store, rid, 2, accepted=False)
+        self.assertEqual(self.body_charges(), (2, 1))
+
+        counters = db.execute('SELECT * FROM counters').fetchall()
+        self.discovery_once(approvals, self.store, 'immediate-search-rerun', malformed,
+                            processed=False, fetch_expected=False)
+        self.assertEqual(db.execute('SELECT * FROM counters').fetchall(), counters)
+        self.assertEqual(self.record(rid), record)
+
+        self.now += 300
+        self.discovery_once(approvals, self.store, 'valid-search-recheck', valid, processed=True)
+        recovered = self.record(rid)
+        self.assertNotIn('last_error', recovered)
+        self.assertEqual(recovered['collected_at'], '2026-10-23T03:10:00+00:00')
+        self.assert_discovery_reservation(self.store, rid, 3, accepted=True)
+        self.assertEqual(self.body_charges(), (3, 1))
+
+    def test_once_validates_discovery_encoding_and_constants_at_all_depths(self):
+        self.now = dt.datetime(2026, 10, 22, 18, tzinfo=dt.timezone.utc).timestamp()
+        max_depth = self.cfg['max_depth']
+        marker = DISCOVERY_MARKER.encode()
+        for kind, payload in DISCOVERY_FEEDS.items():
+            valid = discovery_json(payload).encode()
+            invalid_utf8 = valid.replace(marker, marker + b'\xff')
+            invalid_constant = json.dumps({**payload, 'extra': [DISCOVERY_MARKER, float('nan')]}).encode()
+            fixtures = [(depth, name, body, False) for depth in (0, max_depth)
+                        for name, body in (('invalid-utf8', invalid_utf8), ('nan', invalid_constant))]
+            fixtures.append((max_depth, 'valid', valid, True))
+            for depth, name, body, accepted in fixtures:
+                fixture = f'{kind}-depth-{depth}-{name}'
+                with self.subTest(fixture=fixture):
+                    self.assert_fresh_discovery_run(fixture, kind, body, depth=depth, accepted=accepted)
 
     def test_once_failed_recheck_waits_from_failure(self):
         url = 'https://source.test/kr'
@@ -1894,6 +2072,120 @@ class Safety(unittest.TestCase):
                 ingest(w, 'links', '<a href="/a">a</a>', 'https://source.test/', 2, 'cursor')
                 with self.assertRaises(Rejected): ingest(w, 'links', '', 'https://source.test/', 2, 'cursor')
             finally: store.close()
+
+    def assert_discovery_rejected(self, kind, fixture, body, reason='invalid_api'):
+        matched = False
+        try:
+            discover(kind, body, DISCOVERY_SEED)
+        except Exception as exc:
+            matched = type(exc) is Rejected and exc.args == (reason,)
+        if not matched:
+            self.fail(f'{kind} {fixture} expected {reason}')
+
+    def test_discovery_json_rejects_syntax_and_non_object_roots(self):
+        for kind, payload in DISCOVERY_FEEDS.items():
+            recursive = recursive_discovery_json(kind)
+            self.assertLess(len(recursive), 2000000)
+            with self.assertRaises(RecursionError):
+                json.loads(recursive)
+            fixtures = {
+                'syntax': discovery_json(payload)[:-1],
+                'scalar root': json.dumps(DISCOVERY_MARKER),
+                'array root': json.dumps([DISCOVERY_MARKER]),
+                'decoder recursion': recursive,
+            }
+            for fixture, body in fixtures.items():
+                with self.subTest(kind=kind, fixture=fixture):
+                    self.assert_discovery_rejected(kind, fixture, body)
+
+    def test_discovery_json_rejects_nonstandard_constants_in_metadata(self):
+        for kind, payload in DISCOVERY_FEEDS.items():
+            for constant in ('NaN', 'Infinity', '-Infinity'):
+                with self.subTest(kind=kind, fixture=constant):
+                    body = json.dumps({**payload, 'extra': [DISCOVERY_MARKER, float(constant)]})
+                    self.assert_discovery_rejected(kind, constant, body)
+
+    def test_discovery_json_preserves_size_limit_reason(self):
+        body = discovery_json(DISCOVERY_FEEDS['search']) + ' ' * 2000000
+        self.assert_discovery_rejected('search', 'oversized feed', body, 'discovery_too_large')
+
+    def test_discovery_json_rejects_invalid_row_shapes(self):
+        for kind, fixture, payload in (
+                ('crossref', 'missing message', {}), ('crossref', 'invalid message', {'message': []}),
+                ('crossref', 'missing items', {'message': {}}), ('search', 'missing results', {})):
+            with self.subTest(kind=kind, fixture=fixture):
+                self.assert_discovery_rejected(kind, fixture, discovery_json(payload))
+
+        for kind, field in (('crossref', 'URL'), ('search', 'url')):
+            fixtures = (
+                ('list type', {}), ('row type', [None]), ('missing URL', [{}]),
+                ('URL type', [{field: [DISCOVERY_MARKER]}]), ('blank URL', [{field: ' \t'}]),
+            )
+            for fixture, rows in fixtures:
+                with self.subTest(kind=kind, fixture=fixture):
+                    payload = {'message': {'items': rows}} if kind == 'crossref' else {'results': rows}
+                    self.assert_discovery_rejected(kind, fixture, discovery_json(payload))
+
+    def test_discovery_pubmed_rejects_invalid_envelopes_and_ids(self):
+        self.assert_discovery_rejected('pubmed', 'missing envelopes', discovery_json({}))
+        for envelope, field in (('result', 'uids'), ('esearchresult', 'idlist')):
+            fixtures = (
+                ('null envelope', None), ('array envelope', []), ('missing list', {}),
+                ('wrong list type', {field: '123'}), ('boolean ID', {field: [True]}),
+                ('float ID', {field: [123.0]}), ('null ID', {field: [None]}),
+                ('array ID', {field: [[]]}), ('object ID', {field: [{'extra': DISCOVERY_MARKER}]}),
+            )
+            for fixture, value in fixtures:
+                with self.subTest(envelope=envelope, fixture=fixture):
+                    payload = {envelope: value}
+                    self.assert_discovery_rejected('pubmed', fixture, discovery_json(payload))
+                    if envelope == 'esearchresult':
+                        payload['result'] = {'uids': [123]}
+                        self.assert_discovery_rejected('pubmed', 'secondary ' + fixture, discovery_json(payload))
+
+    def test_discovery_json_accepts_valid_lists_and_prefers_pubmed_summary(self):
+        pubmed_base = 'https://pubmed.ncbi.nlm.nih.gov/'
+        fixtures = (
+            ('crossref', {'message': {'items': []}}, []),
+            ('search', {'results': []}, []),
+            ('crossref', DISCOVERY_FEEDS['crossref'], [SOURCE_ORIGIN + '/article']),
+            ('search', DISCOVERY_FEEDS['search'], [SOURCE_ORIGIN + '/article']),
+            ('pubmed', {'result': {'uids': []}}, []),
+            ('pubmed', {'esearchresult': {'idlist': []}}, []),
+            ('pubmed', {'esearchresult': {'idlist': [123, '456', 'other', -1, '123']}},
+             [pubmed_base + '123/', pubmed_base + '456/']),
+            ('pubmed', {'result': {'uids': ['123', 456]}, 'esearchresult': {'idlist': ['789']}},
+             [pubmed_base + '123/', pubmed_base + '456/']),
+            ('pubmed', {'result': {'uids': []}, 'esearchresult': {'idlist': ['789']}}, []),
+        )
+        for index, (kind, payload, expected) in enumerate(fixtures):
+            with self.subTest(kind=kind, fixture=index):
+                self.assertEqual(discover(kind, discovery_json(payload), DISCOVERY_SEED), expected)
+
+    def test_discovery_json_validates_entries_before_applying_link_cap(self):
+        paths = [f'/article/{i}' for i in range(501)]
+        crossref_rows = [{'URL': path} for path in paths]
+        search_rows = [{'url': path} for path in paths]
+        ids = list(range(1, 502))
+        article_urls = [SOURCE_ORIGIN + path for path in paths]
+        cases = (
+            ('crossref', {'message': {'items': crossref_rows}}, crossref_rows, article_urls),
+            ('search', {'results': search_rows}, search_rows, article_urls),
+            ('pubmed', {'result': {'uids': ids}}, ids,
+             [f'https://pubmed.ncbi.nlm.nih.gov/{value}/' for value in ids]),
+        )
+        for kind, payload, entries, expected in cases:
+            with self.subTest(kind=kind):
+                self.assertEqual(discover(kind, discovery_json(payload), DISCOVERY_SEED), expected[:500])
+                entries[500] = [DISCOVERY_MARKER]
+                self.assert_discovery_rejected(kind, 'malformed 501st entry', discovery_json(payload))
+
+    def test_discovery_json_skips_invalid_destinations_and_resolves_relative_urls(self):
+        payload = {'results': [{'url': url} for url in (
+            'https://[invalid/path', '/\ud800', 'article', SOURCE_ORIGIN + '/feed/article'
+        )]}
+        self.assertEqual(discover('search', discovery_json(payload), DISCOVERY_SEED + '/'),
+                         [SOURCE_ORIGIN + '/feed/article'])
 
     def test_site_and_content_have_no_collector_dependency(self):
         self.assertNotIn('crawler', (REPO / 'site/build_site.py').read_text())

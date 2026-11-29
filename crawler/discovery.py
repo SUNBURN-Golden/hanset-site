@@ -5,8 +5,11 @@ import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from urllib.parse import urljoin
 from .config import Rejected, policy_for
-from .privacy_filter import safe_url, text
+from .privacy_filter import safe_url
 from .schema import digest
+
+
+JSON_ADAPTERS = ('crossref', 'pubmed', 'search')
 
 
 class Links(HTMLParser):
@@ -19,6 +22,38 @@ class Links(HTMLParser):
             value = dict(attrs).get('href')
             if value and len(self.links) < 500:
                 self.links.append(value)
+
+
+def _row_urls(rows, field):
+    if not isinstance(rows, list):
+        raise Rejected('invalid_api')
+    urls = []
+    for row in rows:
+        url = row.get(field) if isinstance(row, dict) else None
+        if not isinstance(url, str) or not url.strip():
+            raise Rejected('invalid_api')
+        urls.append(url)
+    return urls
+
+
+def _pubmed_urls(data):
+    ids = None
+    for envelope, field in (('result', 'uids'), ('esearchresult', 'idlist')):
+        if envelope not in data:
+            continue
+        result = data[envelope]
+        values = result.get(field) if isinstance(result, dict) else None
+        if not isinstance(values, list) or any(type(value) not in (str, int) for value in values):
+            raise Rejected('invalid_api')
+        if ids is None:
+            ids = values
+    if ids is None:
+        raise Rejected('invalid_api')
+    return ['https://pubmed.ncbi.nlm.nih.gov/' + str(value) + '/' for value in ids if str(value).isdigit()]
+
+
+def _reject_json_constant(_constant):
+    raise ValueError
 
 
 def discover(kind, raw, base):
@@ -39,23 +74,30 @@ def discover(kind, raw, base):
         parser = Links()
         parser.feed(raw)
         urls = parser.links
-    else:
-        try: data = json.loads(raw)
-        except ValueError: raise Rejected('invalid_api') from None
+    elif kind in JSON_ADAPTERS:
+        try:
+            data = json.loads(raw, parse_constant=_reject_json_constant)
+        except (ValueError, RecursionError):
+            raise Rejected('invalid_api') from None
+        if not isinstance(data, dict):
+            raise Rejected('invalid_api')
         if kind == 'crossref':
-            urls = [x.get('URL', '') for x in data.get('message', {}).get('items', [])]
+            message = data.get('message')
+            if not isinstance(message, dict):
+                raise Rejected('invalid_api')
+            urls = _row_urls(message.get('items'), 'URL')
         elif kind == 'pubmed':
-            result = data.get('result', {})
-            ids = result.get('uids', data.get('esearchresult', {}).get('idlist', []))
-            urls = ['https://pubmed.ncbi.nlm.nih.gov/' + str(x) + '/' for x in ids if str(x).isdigit()]
-        elif kind == 'search':
-            urls = [x.get('url', '') for x in data.get('results', [])]
+            urls = _pubmed_urls(data)
         else:
-            raise Rejected('unknown_adapter')
+            urls = _row_urls(data.get('results'), 'url')
+    else:
+        raise Rejected('unknown_adapter')
     out = []
     for u in urls[:500]:
-        try: u = safe_url(urljoin(base, u))
-        except Rejected: continue
+        try:
+            u = safe_url(urljoin(base, u))
+        except ValueError:
+            continue
         if u not in out:
             out.append(u)
     return out

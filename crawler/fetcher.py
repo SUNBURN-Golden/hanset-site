@@ -2,6 +2,7 @@
 from html.parser import HTMLParser
 import re
 from .config import Rejected, policy_for
+from .discovery import JSON_ADAPTERS, discover, ingest
 from .network_gate import NetworkGate
 from .privacy_filter import text
 
@@ -100,11 +101,16 @@ def collect(worker, reservation):
         depth = json.loads(record[0])['depth']
         archive = None
         kind = policy.get('adapter')
-        raw = response['body'].decode('utf-8', 'replace')
+        json_adapter = kind in JSON_ADAPTERS
+        try:
+            raw = response['body'].decode('utf-8', 'strict' if json_adapter else 'replace')
+        except UnicodeDecodeError:
+            raise Rejected('invalid_api') from None
         if kind:
-            from .discovery import ingest
             if depth < worker.cfg['max_depth']:
                 ingest(worker, kind, raw, response['url'], depth=depth + 1)
+            elif json_adapter:
+                discover(kind, raw, response['url'])
             return worker.accept_discovery(reservation, response['url'], response['redirects'])
         else:
             parser = MinimalHTML()
@@ -114,7 +120,6 @@ def collect(worker, reservation):
             if policy.get('archive_enabled') and response['url'] in policy.get('full_text_permissions', {}):
                 archive = text(''.join(parser.parts), worker.cfg['public_contacts'])
             if policy.get('follow_links') and depth < worker.cfg['max_depth']:
-                from .discovery import ingest
                 from html import escape
                 links = ''.join('<a href="' + escape(u, quote=True) + '"></a>' for u in parser.links[:500])
                 ingest(worker, 'links', links, response['url'], depth + 1)
