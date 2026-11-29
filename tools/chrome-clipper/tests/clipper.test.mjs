@@ -60,6 +60,7 @@ const sources = Object.fromEntries(await Promise.all(
 ));
 const manifest = JSON.parse(await readFile(new URL('../manifest.json', import.meta.url)));
 const tab = {id: 42, url: 'https://source.test/guide'};
+const approvedOrigin = 'https://pubmed.ncbi.nlm.nih.gov';
 const readyJob = (id, tab_id = tab.id) => ({
   clip_id: id, tab_id, document_id: 'doc-' + id, url: tab.url, state: 'ready',
   reservation: {id: 'res-' + id, record_id: 'record-' + id, generation: 1, expires: 1},
@@ -69,8 +70,8 @@ const ack = reservation => ({ack: reservation.id, record_id: reservation.record_
 const resultRequest = job => ({path: '/result', body: {reservation: job.reservation, data: job.data}});
 const queueOf = (...jobs) => Object.fromEntries(jobs.map(job => [job.clip_id, job]));
 
-function workerHarness(initial, respond) {
-  const entries = structuredClone(initial), requests = [], writes = [], scripts = [];
+function workerHarness(initial, respond, {alarmsGranted = true, activeTab = tab, withdrawnOrigin} = {}) {
+  const entries = structuredClone(initial), requests = [], writes = [], scripts = [], tabQueries = [];
   let failWrite = false;
   const storage = {
     async get(key) { return structuredClone(key === null ? entries : {[key]: entries[key]}); },
@@ -78,18 +79,31 @@ function workerHarness(initial, respond) {
       if (failWrite) { failWrite = false; throw Error('storage failure'); }
       Object.assign(entries, structuredClone(update));
       writes.push(structuredClone(update));
-    }
+    },
+    async remove(key) { delete entries[key]; }
   };
-  const event = () => ({addListener(listener) { this.listener = listener; }});
+  const event = () => {
+    const listeners = [];
+    return {
+      addListener(listener) { listeners.push(listener); },
+      hasListener(listener) { return listeners.includes(listener); },
+      fire(...args) { return listeners.map(listener => listener(...args)); },
+      get count() { return listeners.length; }
+    };
+  };
   function activate() {
     const id = 'clipper-test';
     const popup = 'chrome-extension://' + id + '/popup.html';
+    const alarm = event(), timers = [];
+    let now = 0;
     const chrome = {
       runtime: {id, getURL: () => popup, getManifest: () => manifest, onMessage: event(), onStartup: event()},
-      alarms: {onAlarm: event()},
-      permissions: {contains: async () => true, onRemoved: event()},
+      permissions: {
+        contains: async ({origins}) => !origins.some(pattern => pattern.slice(0, -2) === withdrawnOrigin),
+        onAdded: event(), onRemoved: event()
+      },
       storage: {local: storage},
-      tabs: {query: async () => [tab]},
+      tabs: {async query(query) { tabQueries.push(query); return [activeTab]; }},
       scripting: {async executeScript(script) {
         if (script.files) {
           scripts.push('inject');
@@ -99,11 +113,13 @@ function workerHarness(initial, respond) {
         return [{documentId: 'current-doc', result: script.args ? {excerpt: 'new evidence'} : tab.url}];
       }}
     };
+    if (alarmsGranted) chrome.alarms = {onAlarm: alarm};
     const context = createContext({chrome, AbortSignal, URL, crypto,
+      Date: {now: () => now},
+      setTimeout(callback, delay) { timers.push({callback, at: now + delay}); },
       importScripts: (...files) => files.forEach(file => runInContext(sources[file], context, {filename: file})),
       fetch: async (url, init) => {
         const path = new URL(url).pathname, body = JSON.parse(init.body);
-        if (path === '/consent') return Response.json({}, {status: 503});
         requests.push({path, body});
         return respond(path, body);
       }
@@ -113,19 +129,34 @@ function workerHarness(initial, respond) {
     return {
       async send(action) {
         return structuredClone(await new Promise(resolve => {
-          assert.equal(chrome.runtime.onMessage.listener({action}, {id, url: popup}, resolve), true);
+          assert.deepEqual(chrome.runtime.onMessage.fire({action}, {id, url: popup}, resolve), [true]);
         }));
       },
-      async wake(trigger) {
-        trigger.listener();
+      async wake(trigger, ...args) {
+        trigger.fire(...args);
         await evaluate('serial');
       },
+      grantAlarms() {
+        chrome.alarms = {onAlarm: alarm};
+        chrome.permissions.onAdded.fire({permissions: ['alarms']});
+      },
+      async advanceTo(target) {
+        await new Promise(resolve => setImmediate(resolve));
+        while (timers.length && timers[0].at <= target) {
+          const {callback, at} = timers.shift();
+          now = at;
+          callback();
+          await new Promise(resolve => setImmediate(resolve));
+        }
+        now = target;
+      },
       startup: chrome.runtime.onStartup,
-      alarm: chrome.alarms.onAlarm,
+      alarm,
+      permissionRemoved: chrome.permissions.onRemoved,
       evaluate
     };
   }
-  return {activate, entries, requests, writes, scripts, failNextWrite() { failWrite = true; }};
+  return {activate, entries, requests, writes, scripts, tabQueries, failNextWrite() { failWrite = true; }};
 }
 
 test('legacy pruning preserves grants and pending work while a batch leaves zero terminal jobs', async () => {
@@ -152,7 +183,7 @@ test('legacy pruning preserves grants and pending work while a batch leaves zero
   assert.deepEqual(f.requests, [committed, expired, older, pending].map(resultRequest));
   await worker.evaluate('removeJobs("committed", "expired", "superseded")');
   const restarted = f.activate();
-  await restarted.wake(restarted.alarm);
+  await restarted.wake(restarted.alarm, {name: 'deliver'});
   assert.deepEqual(f.entries, {jobs: queueOf(pending, intent), ...grants});
   assert.deepEqual(f.requests.slice(4), [resultRequest(pending)]);
   assert.equal(f.writes.length, 4);
@@ -162,17 +193,107 @@ test('legacy pruning preserves grants and pending work while a batch leaves zero
 test('failed ACK cleanup returns ready, then a restarted worker replays the exact checkpoint', async () => {
   const job = readyJob('commit');
   const f = workerHarness({jobs: queueOf(job)}, (path, {reservation}) => Response.json(ack(reservation)));
+  const first = f.activate();
   f.failNextWrite();
-  assert.deepEqual(await f.activate().send('retry'), {ok: true, state: 'ready'});
+  await first.wake(first.startup);
   assert.deepEqual(f.entries.jobs, queueOf(job));
   assert.deepEqual(f.writes, []);
   const worker = f.activate();
-  assert.deepEqual(await worker.send('retry'), {ok: true, state: 'acked'});
-  assert.deepEqual(await worker.send('resume'), {ok: true, state: 'resumed'});
+  await worker.wake(worker.alarm, {name: 'deliver'});
   assert.deepEqual(f.entries.jobs, {});
   assert.deepEqual(f.writes, [{jobs: {}}]);
   assert.deepEqual(f.requests, [resultRequest(job), resultRequest(job)]);
   assert.deepEqual(f.scripts, []);
+  assert.deepEqual(f.tabQueries, []);
+});
+
+for (const trigger of ['startup', 'alarm']) {
+  test(`${trigger} delivers only complete ready checkpoints`, async () => {
+    const ready = readyJob('ready'), offline = readyJob('offline');
+    const pending = queueOf(
+      {...readyJob('missing-payload'), data: undefined},
+      {...readyJob('missing-reservation'), reservation: undefined},
+      {clip_id: 'intent', state: 'intent'},
+      ...['reserved', 'begin_requested', 'extracting', 'uncertain'].map(state => ({...readyJob(state), state}))
+    );
+    const grantKey = 'grant:' + approvedOrigin;
+    const f = workerHarness({jobs: {...pending, ...queueOf(ready, offline)}, [grantKey]: true}, (path, body) => {
+      if (path === '/result' && body.reservation.id === ready.reservation.id) return Response.json(ack(body.reservation));
+      throw Error('disconnected');
+    }, {withdrawnOrigin: approvedOrigin});
+    const worker = f.activate();
+    await worker.wake(worker[trigger], {name: 'deliver'});
+    assert.deepEqual(f.requests, [ready, offline].map(resultRequest));
+    assert.deepEqual(f.entries, {jobs: {...pending, ...queueOf(offline)}, [grantKey]: true});
+    assert.deepEqual(f.tabQueries, []);
+    assert.deepEqual(f.scripts, []);
+  });
+}
+
+test('an unrelated alarm is ignored and overlapping wakes deliver a committed payload once', async () => {
+  const job = readyJob('ready');
+  const f = workerHarness({jobs: queueOf(job)}, (path, {reservation}) => Response.json(ack(reservation)));
+  const worker = f.activate();
+  await worker.wake(worker.alarm, {name: 'other'});
+  assert.deepEqual(f.requests, []);
+  assert.deepEqual(f.entries.jobs, queueOf(job));
+  await Promise.all([worker.wake(worker.startup), worker.wake(worker.alarm, {name: 'deliver'})]);
+  assert.deepEqual(f.requests, [resultRequest(job)]);
+  assert.deepEqual(f.entries.jobs, {});
+});
+
+test('optional alarm grants register a single listener on the running worker', async () => {
+  const job = readyJob('ready');
+  const f = workerHarness({jobs: queueOf(job)}, (path, {reservation}) => Response.json(ack(reservation)),
+    {alarmsGranted: false});
+  const worker = f.activate();
+  assert.equal(worker.alarm.count, 0);
+  worker.grantAlarms();
+  worker.grantAlarms();
+  assert.equal(worker.alarm.count, 1);
+  await worker.wake(worker.alarm, {name: 'deliver'});
+  assert.deepEqual(f.requests, [resultRequest(job)]);
+});
+
+for (const action of ['submit', 'resume']) {
+  for (const trigger of ['startup', 'alarm']) {
+    test(`popup ${action} starts consent and ${trigger} preserves its deadline`, async () => {
+      const challenge = {id: 'fresh', origin: approvedOrigin};
+      let first = true;
+      const f = workerHarness({}, path => {
+        if (path === '/consent' && first) {
+          first = false;
+          return Response.json({checks: [challenge]});
+        }
+        return Response.json({checks: []});
+      }, {activeTab: {...tab, url: approvedOrigin + '/guides/public'}});
+      const worker = f.activate();
+      const polls = () => f.requests.filter(({path}) => path === '/consent');
+      assert.equal((await worker.send(action)).ok, true);
+      await worker.advanceTo(250);
+      assert.deepEqual(polls().map(({body}) => body), [{answers: []}, {answers: [{id: challenge.id, allowed: true}]}]);
+      await worker.advanceTo(60_000);
+      const before = polls().length;
+      await worker.wake(worker[trigger], {name: 'deliver'});
+      assert.equal(polls().length, before);
+      await worker.advanceTo(124_750);
+      assert.equal(polls().length, 500);
+      await worker.advanceTo(125_000);
+      assert.equal(polls().length, 500);
+      await worker.wake(worker[trigger], {name: 'deliver'});
+      await worker.advanceTo(250_000);
+      assert.equal(polls().length, 500);
+    });
+  }
+}
+
+test('permission withdrawal reconciles the stored grant without starting consent', async () => {
+  const f = workerHarness({['grant:' + approvedOrigin]: true}, () => Response.json({enabled: false}),
+    {withdrawnOrigin: approvedOrigin});
+  const worker = f.activate();
+  await worker.wake(worker.permissionRemoved);
+  assert.deepEqual(f.requests, [{path: '/grant', body: {origin: approvedOrigin, enabled: false}}]);
+  assert.deepEqual(f.entries, {});
 });
 
 test('retry prioritizes a ready payload and leaves other checkpoints available', async () => {
