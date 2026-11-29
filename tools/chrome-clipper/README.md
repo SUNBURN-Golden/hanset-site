@@ -20,13 +20,15 @@ network approval registry. They remain clues; clipping grants no unattended
 access permission. Public membership restrictions are retained as facility facts,
 while member-only conversations remain excluded.
 
-`저장된 자료 재전송`, browser startup, and optional `alarms` replay saved payloads
-with their original reservations. Replay requires no document read or body charge.
+Browser startup and the optional `deliver` alarm replay only saved payloads with
+their original reservations. `저장된 자료 재전송` also replays saved payloads.
+Replay requires no document read or body charge.
 The queue removes each payload after the collector returns a matching committed
 ACK or confirms that the reservation expired, was revoked, or was superseded.
 Unconfirmed delivery or failed cleanup leaves the payload available for replay.
-If service-worker exit makes extraction status ambiguous, resume can revoke the
-old reservation and keeps its checkpoint without beginning or reading again.
+Explicit `저장된 자료 재전송` (resume) also reconciles grants and requests revocation
+of ambiguous reservations. It retains those checkpoints without beginning or
+reading again.
 
 `중단된 담기 새로 시작` first checks the active tab for a saved payload. If one
 exists, the action returns its delivery outcome. Otherwise it starts a new
@@ -43,15 +45,15 @@ scientific API origins are permission options, not automatic access approval.
 
 `선택 출처 권한 허용` requests that origin on a user gesture and records the grant
 with the worker only after checking both Chrome permission and worker approval.
-`현재 URL 작업기 등록` submits a public URL for the Linux runner, never navigates
-the user's tab. After submit/resume a short-lived consent responder answers fresh
-worker challenges with the current Chrome host permission before start and each
-network request. Offline or terminated responders fail closed. Revoked permissions
-also revoke associated worker authorization on reconciliation; reconnect and use
-resume after an offline revocation. Chrome
-permissions are consent gates, not a request firewall. Network isolation and all
-unattended browser requests are controlled by the Linux runner; they cannot be
-retroactively applied to the user's existing tab traffic.
+`현재 URL 작업기 등록` (submit) queues a public URL for the Linux runner without
+navigating the user's tab. Only explicit popup submit and resume start the
+125-second consent responder. It answers fresh worker challenges using the current
+Chrome host permission before start and each network request. Offline or
+terminated responders fail closed. Reconciliation revokes the associated worker
+authorization when Chrome permissions are withdrawn. Reconnect and use resume
+after an offline revocation. The Linux runner controls network isolation and all
+unattended browser requests. The runner's controls cannot be applied retroactively
+to the user's existing tab traffic.
 
 Run `node --test tools/chrome-clipper/tests/*.test.mjs` from the repository root.
 The mandatory real-Chrome lifecycle/network tests and Linux prerequisites are in

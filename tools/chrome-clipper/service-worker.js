@@ -73,6 +73,11 @@ const clipper = new HANSETClipper({request, save, remove: removeJobs, extract: a
   if (!result || result.documentId !== job.document_id || !result.result) throw Error('document_mismatch');
   return result.result;
 }});
+async function deliverSavedJobs() {
+  for (const job of Object.values(await jobs())) {
+    if (job.state === 'ready' && job.reservation && job.data) await clipper.deliver(job);
+  }
+}
 async function currentIntent(tab) {
   if (!tab) [tab] = await chrome.tabs.query({active: true, currentWindow: true});
   const url = HANSETPrivacy.safeURL(tab.url);
@@ -147,5 +152,18 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   return true;
 });
 chrome.permissions.onRemoved.addListener(() => { serial = serial.catch(() => {}).then(reconcileGrants); });
-chrome.alarms?.onAlarm.addListener(() => { serial = serial.catch(() => {}).then(() => handle({action: 'resume'})); });
-chrome.runtime.onStartup.addListener(() => { serial = serial.catch(() => {}).then(() => handle({action: 'resume'})); });
+function queueDelivery() {
+  serial = serial.catch(() => {}).then(deliverSavedJobs).catch(() => { /* retry on the next wake */ });
+}
+function onDeliveryAlarm(alarm) {
+  if (alarm.name === 'deliver') queueDelivery();
+}
+function registerDeliveryAlarm() {
+  const event = chrome.alarms?.onAlarm;
+  if (event && !event.hasListener(onDeliveryAlarm)) event.addListener(onDeliveryAlarm);
+}
+chrome.runtime.onStartup.addListener(queueDelivery);
+chrome.permissions.onAdded.addListener(({permissions}) => {
+  if (permissions?.includes('alarms')) registerDeliveryAlarm();
+});
+registerDeliveryAlarm();
