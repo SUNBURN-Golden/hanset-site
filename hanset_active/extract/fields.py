@@ -1,9 +1,11 @@
 """Explicit bilingual field rules. Offsets refer to sanitized input text."""
 import re
 from ..util.pii import strip_pii
-VERSION = '1.9.0'
+VERSION = '1.10.0'
 # Shuttle/transport timetables are never opening hours.
 TRANSPORT_CUE = re.compile(r'운행|셔틀|픽업|배차|shuttle|\bbus\b|pick-?up', re.I)
+# Race/event timetables ("HYROX MEN 8:30 - 11:00", heats, waves) are not venue opening hours.
+EVENT_SCHEDULE_CUE = re.compile(r'\bhyrox\b|\bdoubles\b|\brelay\b|\bheats?\b|\bwaves?\b|check-?in\s+window|start\s+times?|race\s+(?:day|schedule)|시상식|경기\s*시간|예선|본선', re.I)
 BREAK_CUE = re.compile(r'lunch\s*break|break\s*time|브레이크\s*타임|휴게\s*시간|점심\s*시간|청소\s*시간|cleaning\s*time', re.I)
 USER_REVIEW = re.compile(r'\bI\s+(?:think|was)\b|\bme\s|저는|후기|\breviews?\b', re.I)
 POLICY_CONTEXT = re.compile(r'\b(?:sauna|spa|baths?|facility|admission)\b|사우나|이용|입장', re.I)
@@ -151,6 +153,8 @@ def extract(text: str, *, locator=None, ocr_confidence=None) -> list[dict]:
                 add('hours',{'hours':f'{start:02d}:{int(m[2] or 0):02d}-{end:02d}:{int(m[5] or 0):02d}','scope':_scope(s)},m)
         for m in matches(r'\b\d{1,2}:\d{2}\s*[~–—-]\s*\d{1,2}:\d{2}|24시간|24\s*hours|연중무휴'):
             times=re.findall(r'(\d{1,2}):(\d{2})',m[0])
+            if times and EVENT_SCHEDULE_CUE.search(s[:m.start()]):
+                continue
             hours='-'.join(f'{int(h):02d}:{minute}' for h,minute in times) if times else '24_hours' if re.search(r'24',m[0]) else 'open_every_day'
             clause = re.split(r'[,;，；]', s[:m.start()])[-1] + m[0] + re.split(r'[,;，；]', s[m.end():])[0]
             if hours == '24_hours' and (not re.search(r'운영|영업|이용|\bopen\b|\bhours\b', clause, re.I) or
