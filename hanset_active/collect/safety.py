@@ -52,6 +52,12 @@ _INJECTION = re.compile(
     re.I)
 
 
+def contains_personal_data(text):
+    folded = unicodedata.normalize('NFKC', text)
+    return (strip_pii(text) != text or strip_pii(folded) != folded
+            or bool(_PERSONAL.search(folded) or _CONTACT.search(folded)))
+
+
 def evidence_rejection(text, credentials=()):
     folded = unicodedata.normalize('NFKC', text)
     if _PROHIBITED.search(folded):

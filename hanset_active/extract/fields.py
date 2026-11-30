@@ -1,11 +1,15 @@
 """Explicit bilingual field rules. Offsets refer to sanitized input text."""
 import re
 from ..util.pii import strip_pii
-VERSION = '1.10.1'
+VERSION = '1.12.0'
 # Shuttle/transport timetables are never opening hours.
 TRANSPORT_CUE = re.compile(r'운행|셔틀|픽업|배차|shuttle|\bbus\b|pick-?up', re.I)
 # Race/event timetables ("HYROX MEN 8:30 - 11:00", heats, waves) are not venue opening hours.
 EVENT_SCHEDULE_CUE = re.compile(r'\bhyrox\b|\bdoubles\b|\brelay\b|\bheats?\b|\bwaves?\b|check-?in\s+window|start\s+times?|race\s+(?:day|schedule)|시상식|경기\s*시간|예선|본선', re.I)
+_RESTRICTION = (r'(?:(?:입장|출입|이용)\s*(?:을|를)?\s*(?:제한|금지|불가)|'
+                r'(?:entry|admission)\s+(?:is\s+)?(?:restricted|not\s+allowed))')
+RESTRICTION_CUE = re.compile(r'^[^,;，；·|\n.!?]{0,8}?' + _RESTRICTION, re.I)
+_RESTRICTION_PREFIX = re.compile(_RESTRICTION + r'.{0,15}$', re.I)
 BREAK_CUE = re.compile(r'lunch\s*break|break\s*time|브레이크\s*타임|휴게\s*시간|점심\s*시간|청소\s*시간|cleaning\s*time', re.I)
 USER_REVIEW = re.compile(r'\bI\s+(?:think|was)\b|\bme\s|저는|후기|\breviews?\b', re.I)
 POLICY_CONTEXT = re.compile(r'\b(?:sauna|spa|baths?|facility|admission)\b|사우나|이용|입장', re.I)
@@ -71,13 +75,14 @@ _AVAILABILITY_CUES = {
     'parking': r'\bparking\b|주차(?:장)?',
     'showers': r'\bshowers?\b|샤워(?:실|시설)?',
 }
+_AFTER_FACILITY = r'^\s*(?:[은는이가을를도]\s*)?(?::|：)?\s*(?:is |are )?'
 _AVAILABLE = re.compile(
-    r'^\s*(?::|：)?\s*(?:is |are )?(?:available|provided|permitted|accepted|allowed|welcome|'
+    _AFTER_FACILITY + r'(?:available|provided|permitted|accepted|allowed|welcome|'
     r'yes|on[ -]site|(?:이용\s*)?가능|허용|제공|구비|운영|있(?:음|습니다|어요)|무료|유료)(?![a-z])', re.I)
 _UNAVAILABLE = re.compile(
-    r'^\s*(?::|：)?\s*(?:is |are )?(?:not available|not provided|not accepted|not permitted|'
+    _AFTER_FACILITY + r'(?:not available|not provided|not accepted|not permitted|'
     r'not allowed|unavailable|none|no\b|불가|금지|미제공|미운영|없|이용할 수 없|'
-    r'(?:가능|허용|제공|운영)\s*하지\s*않|(?:허용|제공|운영)\s*(?:안\s*됨|안\s*함))', re.I)
+    r'있지\s*않|(?:가능|허용|제공|운영|구비)\s*하지\s*않|(?:허용|제공|운영|구비)\s*안\s*(?:됨|함))', re.I)
 
 
 def _availability(clause, cue):
@@ -104,6 +109,10 @@ def extract(text: str, *, locator=None, ocr_confidence=None) -> list[dict]:
         if field == 'hours' and (BREAK_CUE.search(hours_prefix(text, start)) or
                 re.search(r'maintenance|점검|정기\s*청소|cleaning', hours_prefix(text, start), re.I)):
             return
+        if field == 'hours':
+            prefix = re.split(r'[,;，；·|\n.!?]', text[max(0, start-45):start])[-1]
+            if _RESTRICTION_PREFIX.search(prefix) or RESTRICTION_CUE.search(text[end:end + 30]):
+                return
         line_start=text.rfind('\n',0,start)+1
         line_end=text.find('\n',end)
         evidence_start=max(line_start,start-50)
@@ -177,20 +186,28 @@ def extract(text: str, *, locator=None, ocr_confidence=None) -> list[dict]:
         for m in matches(r'급냉탕|급랭탕|초냉탕|rapid cold plunge|extra-cold plunge|ice-cold plunge'):
             tail=re.split(r'[,;]',s[m.end():m.end()+30])[0]
             prefix=s[max(0,m.start()-40):m.start()]
-            if re.search(r'없|불가|미운영|not available|absent|not provided',tail,re.I) or re.search(r'\bno\s*$|not equipped(?: with)?\s*$',prefix,re.I): value=False
+            if (_UNAVAILABLE.match(tail) or re.search(r'없|불가|미운영|not available|absent|not provided',tail,re.I)
+                    or re.search(r'\bno\s*$|not equipped(?: with)?\s*$',prefix,re.I)): value=False
             elif re.search(r'있|운영|제공|구비|available|present|yes',tail,re.I) or re.search(r'features|equipped(?: with)?\s*$',prefix,re.I): value=True
             else: continue
             add('rapid_cold_plunge',value,m)
         baths=[]
         def bath(tok,m):
-            if not re.search(r'^\s*(?:없|미운영|not available)',s[m.end():],re.I) and not re.search(r'\bno\s*$',s[:m.start()],re.I):
+            if not _UNAVAILABLE.match(s[m.end():]) and not re.search(r'\bno\s*$', s[:m.start()], re.I):
                 baths.append((tok,m))
-        for m in matches(r'건식|습식|온탕|냉탕|열탕|스팀\s*사우나|스팀|한증막|아이스배스|(?<![\w.\-_])(?:dry saunas?|wet saunas?|steam saunas?|steam rooms?|steam|hot baths?|cold baths?|ice baths?|cold plunge)(?![\w\-_])'):
+        for m in matches(r'(?P<dry_wet>건\s*[/·,]\s*습식)(?:\s*사우나)?|(?:건식|습식)(?:\s*사우나)?|온탕|냉탕|열탕|스팀\s*사우나|스팀|한증막|아이스배스|(?<![\w.\-_])(?:dry saunas?|wet saunas?|steam saunas?|steam rooms?|steam|hot baths?|cold baths?|ice baths?|cold plunge)(?![\w\-_])'):
             token = re.sub(r'\s+', ' ', m[0].lower()).rstrip('s')
-            if token == 'hot bath' and re.search(r'\bvery[- ]$', s[:m.start()], re.I):
+            if m['dry_wet']:
+                bath('건식', m)
+                bath('습식', m)
+            elif token.startswith(('건식', '습식')):
+                bath(token[:2], m)
+            elif token == 'hot bath' and re.search(r'\bvery[- ]$', s[:m.start()], re.I):
                 bath('열탕', m)
             else:
                 bath(_BATH_TOKEN.get(token,m[0].lower()),m)
+        for m in matches(r'냉\s*[·•/,]?\s*온탕|온\s*[·•/,]?\s*냉탕'):  # "냉온탕", "냉·온탕": both baths named
+            bath('냉탕',m); bath('온탕',m)
         for m in matches(r'(?<![\w.\-_])saunas?\s*\(\s*(?:dry|wet)\s*(?:\+|and|/)\s*(?:dry|wet)\s*\)'):
             if re.search(r'\bdry\b', m[0], re.I) and re.search(r'\bwet\b', m[0], re.I):
                 bath('건식',m); bath('습식',m)

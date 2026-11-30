@@ -89,6 +89,20 @@ def test_explicit_cold_mentions_give_cold_bath(text):
 def test_no_cold_plunge_without_an_explicit_cold_bath(text):
     assert '냉탕' not in bath_tokens(text)
 
+@pytest.mark.parametrize('text', [
+    '냉온탕은 없습니다', '냉탕은 없어요', '냉·온탕이 미운영', '냉탕도 없어요',
+    '냉탕은 제공하지 않습니다', '냉탕은 운영하지 않습니다', '냉탕은 없습니다',
+    '건/습식 사우나는 운영하지 않습니다', '습식 사우나는 제공하지 않습니다',
+])
+def test_negated_baths_yield_no_evidence(text):
+    assert extract(text) == []
+
+
+@pytest.mark.parametrize('separator', ['/', '·', ','])
+def test_abbreviated_dry_and_wet_sauna_lists(separator):
+    assert bath_tokens(f'건{separator}습식 사우나') == ['건식', '습식']
+
+
 def test_rapid_cold_plunge_never_inferred_from_cold_baths():
     for text in ('hot/cold baths available', 'Four hot baths, one cold', 'cold plunge 12°C'):
         assert not any(r['field'] == 'rapid_cold_plunge' for r in extract(text))
@@ -96,6 +110,7 @@ def test_rapid_cold_plunge_never_inferred_from_cold_baths():
 @pytest.mark.parametrize('text,value', [
     ('급냉탕 있음', True),
     ('급냉탕 없음', False),
+    ('급냉탕은 제공하지 않습니다', False),
     ('rapid cold plunge available', True),
 ])
 def test_rapid_cold_plunge_only_when_explicitly_named(text, value):
@@ -113,3 +128,20 @@ def test_unrelated_cold_words_are_not_baths(text):
 def test_tattoo_patch_mention_alone_is_not_permission():
     assert not any(r['field'] == 'tattoo_policy' for r in extract('Tattoo patches for sale'))
     assert ('tattoo_policy', 'not_allowed') in fields('Tattoos not admitted even with a patch')
+
+
+@pytest.mark.parametrize('quote', [
+    '<법적보호자> 동반없는 만 19세 미만 청소년은 22:00 ~ 05:00까지 입장을 제한',
+    '청소년 입장 제한 시간 22:00~05:00',
+    'Entry is restricted from 10 pm to 5 am',
+])
+def test_entry_restriction_window_is_not_opening_hours(quote):
+    assert not [r for r in extract(quote) if r['field'] == 'hours']
+
+
+@pytest.mark.parametrize('separator', [', ', '; ', '. ', '\n'])
+def test_restrictions_do_not_hide_opening_hours_in_a_different_clause(separator):
+    opening = '운영시간 06:00~21:00'
+    restriction = '입장 제한 시간 22:00~05:00'
+    for text in (opening + separator + restriction, restriction + separator + opening):
+        assert [r['value']['hours'] for r in extract(text) if r['field'] == 'hours'] == ['06:00-21:00']

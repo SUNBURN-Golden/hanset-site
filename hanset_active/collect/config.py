@@ -33,7 +33,7 @@ SHARED_WEB_DOMAINS = frozenset({
     'airbnb.com', 'blogger.com', 'blogspot.com', 'daum.net', 'expedia.com', 'expedia.co.kr',
     'foursquare.com', 'g.page', 'goo.gl',
     'google.co.kr', 'google.com', 'hotels.com', 'kakao.com', 'kayak.com', 'openstreetmap.org',
-    'trip.com', 'trivago.com', 'yelp.com',
+    'trip.com', 'trivago.com', 'veltra.com', 'yelp.com',
 }) | NAVER_DOMAINS
 
 _SHARED_HOST = re.compile(r'(?:^|\.)(?:blog|blogs|directory|directories|listings?|ota|maps?|reviews?|news)(?:\.|$)', re.I)

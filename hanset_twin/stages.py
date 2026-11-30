@@ -3,11 +3,17 @@ import csv
 import hashlib
 import json
 import re
+from collections import defaultdict
+from functools import cached_property
 from pathlib import Path
-from urllib.parse import urlsplit
+from posixpath import normpath
+from urllib.parse import unquote, urlsplit
+from hanset_active.collect.config import official_site
+from hanset_active.config import load_profile
 from hanset_active.crawl_policy import is_korean_news, is_naver
 from hanset_active.extract import html as html_rules
 from hanset_active.db import deterministic_id
+from hanset_active.discover.candidates import public_url
 from hanset_active.extract import fields as field_rules
 from hanset_active.util.pii import strip_pii
 from hanset_active.util.urls import is_collect_denied, is_denied, registrable_domain, canonicalize
@@ -19,6 +25,7 @@ def _own_site(url):
         return url
     return ''
 from . import ontology as onto
+from . import snippets as snippet_input
 from .store import dumps
 
 CSV_COLUMNS_TEXT = ('notable', 'notes', 'price_note')
@@ -29,9 +36,14 @@ SUPPORTED_NOTE = {
 }
 
 class Ctx:
-    def __init__(self, db, active, *, csv_path, run_id, clock=None, batch=500):
+    def __init__(self, db, active, *, csv_path, run_id, snippets_path=snippet_input.DEFAULT_SNIPPETS, clock=None, batch=500):
         self.db, self.active, self.csv_path, self.run_id, self.clock, self.batch = db, active, Path(csv_path), run_id, clock, batch
+        self.snippets_path = Path(snippets_path)
         self._active_docs = {}
+
+    @cached_property
+    def snippets(self):
+        return snippet_input.load(self.snippets_path)
 
 def _seq(db):
     return (db.execute('SELECT max(seq) FROM work_items').fetchone()[0] or 0) + 1
@@ -62,13 +74,77 @@ def discover(ctx, cursor):
             continue
         db.execute('INSERT OR REPLACE INTO source_rights VALUES (?,?,?,?,?,?,?,?,?)',
                    (domain, 'sns' if 'instagram' in domain else 'third_party', '[]', 'none', None, 'not stored', 0, note, at))
-    if ctx.csv_path.exists():
-        for i, row in enumerate(csv.DictReader(ctx.csv_path.open(encoding='utf-8-sig'))):
-            if _excluded(row):
-                continue
-            db.execute('INSERT OR IGNORE INTO candidate_branches(subject_ref,name,name_ko,website,city,origin,updated_at) VALUES (?,?,?,?,?,?,?)',
-                       ('csv:' + row['name'], row['name'], row.get('name_ko'), row.get('website'), row.get('city'), 'verified_csv', at)); n += 1
-    return cursor, n
+    return cursor, n + _discover_csv_branches(db, _csv_branches(_load_csv_rows(ctx)), at)
+
+def _csv_branches(rows):
+    branches = {}
+    for _, row in rows.values():
+        if not _excluded(row):
+            branches.setdefault(row['name'], row)
+    return branches
+
+def _snippet_hostname(url):
+    return (urlsplit(url).hostname or '').lower().rstrip('.').removeprefix('www.')
+
+def _snippet_path(url):
+    return normpath('/' + unquote(urlsplit(url).path).lstrip('/')).rstrip('/')
+
+_BRANCH_HOME = re.compile(r'(?:en|ko|ja|zh)(?:[-_][a-z]{2,4})?|(?:index|home|main)\.(?:html?|php|aspx?)', re.I)
+
+def _branch_path(website):
+    path = _snippet_path(website)
+    while _BRANCH_HOME.fullmatch(path.rpartition('/')[2]):
+        path = path.rpartition('/')[0]
+    return path
+
+def _snippet_branches(ctx):
+    csv_matches, active_matches = defaultdict(list), defaultdict(list)
+    owners = defaultdict(set)
+    profile = load_profile()
+
+    def register_website(name, website):
+        if website and _own_site(website) and official_site(website, profile=profile):
+            owners[_snippet_hostname(website)].add((_branch_path(website), name))
+
+    for _, row in _read_csv_rows(ctx.csv_path):
+        name, website = row['name'], public_url(row.get('website'))
+        csv_matches[name].append(None if _excluded(row) else ('csv:' + name, website))
+        register_website(name, website)
+    active_branches = (ctx.active.execute("SELECT 'active:' || venue_key AS subject_ref, name, name_ko, website FROM venues")
+                       if ctx.active is not None else ctx.db.execute("SELECT subject_ref, name, name_ko, website FROM candidate_branches WHERE origin='active_store'"))
+    for row in active_branches:
+        name, website = row['name'], public_url(row['website'])
+        if _owner_excluded(name, row['name_ko'], row['website']):
+            continue
+        active_matches[name].append((row['subject_ref'], website))
+        register_website(name, website)
+    ambiguous = {name for matches in (csv_matches, active_matches) for name, rows in matches.items() if len(rows) > 1}
+    for name in (csv_matches.keys() & active_matches.keys()) - ambiguous:
+        csv_branch, active_branch = csv_matches[name][0], active_matches[name][0]
+        websites = [branch[1] for branch in (csv_branch, active_branch) if branch and branch[1]]
+        if len({(_snippet_hostname(url), _snippet_path(url), urlsplit(url).query) for url in websites}) > 1:
+            ambiguous.add(name)
+    branches = {name: rows[0] for name, rows in (active_matches | csv_matches).items() if name not in ambiguous}
+    return branches, ambiguous, owners
+
+def _snippet_source(url, branch, website, owners):
+    host, path = _snippet_hostname(url or ''), _snippet_path(url or '')
+    matches = [(len(prefix), name) for prefix, name in owners.get(host, ())
+               if path == prefix or path.startswith(prefix + '/')]
+    if matches:
+        deepest = max(length for length, _ in matches)
+        names = {name for length, name in matches if length == deepest}
+        if len(names) == 1 and branch not in names:
+            return 'third_party', 'other_branch_page'
+        if names == {branch} and website and host == _snippet_hostname(website):
+            return 'own_site', None
+    return 'third_party', None
+
+def _discover_csv_branches(db, branches, at):
+    for row in branches.values():
+        db.execute('INSERT OR IGNORE INTO candidate_branches(subject_ref,name,name_ko,website,city,origin,updated_at) VALUES (?,?,?,?,?,?,?)',
+                   ('csv:' + row['name'], row['name'], row.get('name_ko'), row.get('website'), row.get('city'), 'verified_csv', at))
+    return len(branches)
 
 def _excluded(row):
     return ('excluded' in (row.get('verification_status') or '').lower()
@@ -84,7 +160,7 @@ def _owner_excluded(*fields):
 # 2. incremental fetch ------------------------------------------------------
 def incremental_fetch(ctx, cursor):
     """No network here: the active bot (hanset_active cron) does polite fetching. This stage pulls
-    new raw documents from that store after the cursor, plus CSV rows whose content changed."""
+    new raw documents from that store after the cursor, plus curated CSV rows and snippets."""
     db, at, n = ctx.db, onto.now_iso(ctx.clock), 0
     cur = json.loads(cursor) if cursor else {'fetched_at': ''}
     if ctx.active is not None:
@@ -114,17 +190,27 @@ def incremental_fetch(ctx, cursor):
                        (r['raw_id'], 'active_store', r['canonical_url'], r['url'] or r['canonical_url'], r['fetched_at'], r['content_hash'], _seq(db), at))
             cur.update(fetched_at=r['fetched_at'], visible_at=r['visible_at'], raw_id=r['raw_id'])
             n += 1
-    if ctx.csv_path.exists():
-        for i, row in enumerate(csv.DictReader(ctx.csv_path.open(encoding='utf-8-sig'))):
-            if _excluded(row):
-                continue
-            h = hashlib.sha256(json.dumps(row, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-            item = 'csv:' + h
-            if not db.execute('SELECT 1 FROM work_items WHERE item_id=?', (item,)).fetchone():
-                fetched = (row.get('last_verified') or at[:10])[:10] + 'T00:00:00+09:00'
-                db.execute('INSERT INTO work_items VALUES (?,?,?,?,?,?,NULL,?,?)',
-                           (item, 'verified_csv', 'csv:saunas.csv#' + row['name'], row.get('source_url') or None, fetched, h, _seq(db), at)); n += 1
+    for item, (_, row) in _load_csv_rows(ctx).items():
+        if _excluded(row) or db.execute('SELECT 1 FROM work_items WHERE item_id=?', (item,)).fetchone():
+            continue
+        fetched = (row.get('last_verified') or at[:10])[:10] + 'T00:00:00+09:00'
+        db.execute('INSERT INTO work_items VALUES (?,?,?,?,?,?,NULL,?,?)',
+                   (item, 'verified_csv', 'csv:saunas.csv#' + row['name'], row.get('source_url') or None,
+                    fetched, item.removeprefix('csv:'), _seq(db), at))
+        n += 1
+    n += _register_snippets(db, ctx.snippets, at)
     return json.dumps(cur), n
+
+def _register_snippets(db, snippets, at):
+    n = 0
+    for item_id, item in snippets.items():
+        if db.execute('SELECT 1 FROM work_items WHERE item_id=?', (item_id,)).fetchone():
+            continue
+        db.execute('INSERT INTO work_items VALUES (?,?,?,?,?,?,NULL,?,?)',
+                   (item_id, 'official_snippet', item.canonical_url, item.source_url,
+                    item.fetched_at or at, item.content_hash, _seq(db), at))
+        n += 1
+    return n
 
 # 3. change detect ----------------------------------------------------------
 def change_detect(ctx, cursor):
@@ -202,16 +288,25 @@ def classify_price_note(note, amount_krw):
             result = (ticket, quals)
     return result or ('listed_price', {})
 
+def _read_csv_rows(path):
+    if path.exists():
+        with path.open(encoding='utf-8-sig') as stream:
+            yield from enumerate(csv.DictReader(stream), 2)
+
 def _load_csv_rows(ctx):
-    rows = {}
-    if ctx.csv_path.exists():
-        for i, row in enumerate(csv.DictReader(ctx.csv_path.open(encoding='utf-8-sig'))):
-            rows['csv:' + hashlib.sha256(json.dumps(row, ensure_ascii=False, sort_keys=True).encode()).hexdigest()] = (i + 2, row)
-    return rows
+    return {'csv:' + hashlib.sha256(json.dumps(row, ensure_ascii=False, sort_keys=True).encode()).hexdigest(): (line, row)
+            for line, row in _read_csv_rows(ctx.csv_path)}
 
 def _add_candidate(db, w, subject, field, value, unit, label, stype, url, quote, locator, ref, at):
+    candidate_id = deterministic_id('cand', w['item_id'], ref, field, value)
     db.execute('INSERT OR IGNORE INTO candidates(cand_id,item_id,seq,subject_ref,field,value_json,unit,label,source_type,source_url,quote,locator,origin_ref,observed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-        (deterministic_id('cand', w['item_id'], ref, field, value), w['item_id'], w['seq'], subject, field, dumps(value), unit, label, stype, url, quote, dumps(locator), ref, at))
+        (candidate_id, w['item_id'], w['seq'], subject, field, dumps(value), unit, label, stype, url, quote, dumps(locator), ref, at))
+    return candidate_id
+
+def _age_matches(text):
+    if not field_rules._UNCONFIRMED.search(text):
+        for m in _AGE.finditer(text):
+            yield int(m[1] or m[2]), text[max(0, m.start()-40):m.end()+40][:240], {'char_offsets': [m.start(), m.end()]}
 
 def _extract_csv_item(db, w, line, row):
     """Deterministic extraction of one curated CSV row: website, classified price, access from
@@ -243,11 +338,73 @@ def _extract_csv_item(db, w, line, row):
                 continue  # CSV prices come only from the curated price_krw + classifier above
             add(r['field'], r['value'], r.get('unit'), 'unverified' if r['ambiguous'] else 'fact', r['quote'],
                 {**base, 'column': col, **r['locator']}, f"csv:{line}:{col}:{r['rule_id']}:{r['locator']}")
-        if field_rules._UNCONFIRMED.search(text):
+        for age, quote, locator in _age_matches(text):
+            add('min_age', age, 'years', 'fact', quote, {**base, 'column': col, **locator},
+                f"csv:{line}:{col}:age:{locator['char_offsets'][0]}")
+
+def _snippet_matches(text):
+    yield from field_rules.extract(text)
+    for age, quote, locator in _age_matches(text):
+        yield dict(field='min_age', value=age, unit='years', quote=quote, locator=locator,
+                   rule_id='age', ambiguous=False)
+
+def _extract_snippet_item(ctx, w, item, branch_index):
+    db = ctx.db
+    branches, ambiguous, owners = branch_index
+    branch = branches.get(item.branch)
+    subject, website = branch if branch else ('csv:' + strip_pii(item.branch), None)
+    url = item.source_url
+    at = item.fetched_at or w['fetched_at']
+    db.execute('UPDATE work_items SET canonical_url=?, source_url=?, fetched_at=?, content_hash=? WHERE item_id=?',
+               (item.canonical_url, url, at, item.content_hash, w['item_id']))
+    source_type, source_rejection = _snippet_source(url, item.branch, website, owners)
+
+    def add(match, locator, observed, evidence):
+        label = 'unverified' if match['ambiguous'] else 'fact'
+        ref = w['item_id'] + ':' + deterministic_id(match['rule_id'], evidence)
+        _add_candidate(db, w, subject, match['field'], match['value'], match['unit'], label, source_type,
+                       url, match['quote'], locator, ref, observed)
+
+    matches = {}
+    baths = {False: [], True: []}
+    for snippet in item.snippets:
+        base = {'file': ctx.snippets_path.name, 'line': snippet.line,
+                'page_sha256': snippet.page_sha256, 'checked_at': snippet.checked_at}
+        observed = snippet.fetched_at or at
+        reason = snippet.rejection
+        if reason is None and branch is None:
+            reason = 'ambiguous_branch' if item.branch in ambiguous else 'unknown_branch'
+        reason = reason or source_rejection
+        if reason:
+            ref = w['item_id'] + ':' + deterministic_id(base)
+            candidate_id = _add_candidate(db, w, subject, 'snippet', None, None, 'unverified',
+                                          'third_party', snippet.source_url, None, base, ref, observed)
+            db.execute("UPDATE candidates SET verdict='rejected', verdict_reason=? WHERE cand_id=?",
+                       (reason, candidate_id))
             continue
-        for m in _AGE.finditer(text):
-            add('min_age', int(m[1] or m[2]), 'years', 'fact', text[max(0, m.start()-40):m.end()+40][:240],
-                {**base, 'column': col, 'char_offsets': [m.start(), m.end()]}, f'csv:{line}:{col}:age:{m.start()}')
+        quote = snippet.quote
+        for match in _snippet_matches(quote):
+            locator = {**base, **match['locator']}
+            if match['field'] == 'bath_composition':
+                baths[match['ambiguous']].append(({**match, 'quote': quote}, locator, observed))
+                continue
+            key = (match['field'], dumps(match['value']))
+            previous = matches.get(key)
+            if previous is None or (not match['ambiguous'], observed) > (not previous[0]['ambiguous'], previous[2]):
+                matches[key] = (match, locator, observed)
+
+    for match, locator, observed in matches.values():
+        add(match, locator, observed, locator)
+    # Keep ambiguous bath matches out of the verified union.
+    if bath_matches := baths[False] or baths[True]:
+        first, locator, _ = bath_matches[0]
+        value = sorted({word for match, _, _ in bath_matches for word in match['value']})
+        locators = [loc for _, loc, _ in bath_matches]
+        lines = sorted({loc['line'] for loc in locators})
+        add({**first, 'value': value}, {**locator, 'lines': lines},
+            max(observed for _, _, observed in bath_matches), locators)
+        for match, locator, observed in bath_matches:
+            add({**match, 'field': 'bath_presence'}, locator, observed, locator)
 
 def _active_obs_verdict(ctx, obs, raw, venue):
     if raw is None:
@@ -359,9 +516,10 @@ def _extract_active_item(ctx, w):
 
 def extract(ctx, cursor):
     """Reuse hanset_active observations (rule extractor fields.py) and run the same deterministic
-    rules over the curated CSV text. No model calls; no AI-filled values."""
+    rules over the curated CSV text and official snippets."""
     db, n = ctx.db, 0
-    items = db.execute('SELECT * FROM work_items WHERE seq>? AND changed IS NOT NULL ORDER BY seq LIMIT ?', (int(cursor or 0), ctx.batch)).fetchall()
+    items = db.execute("""SELECT * FROM work_items WHERE seq>? AND changed IS NOT NULL
+        AND origin!='official_snippet' ORDER BY seq LIMIT ?""", (int(cursor or 0), ctx.batch)).fetchall()
     csv_rows = _load_csv_rows(ctx)
     for w in items:
         if w['origin'] == 'active_store' and ctx.active is not None:
@@ -370,6 +528,14 @@ def extract(ctx, cursor):
             line, row = csv_rows[w['item_id']]
             _extract_csv_item(db, w, line, row)
         cursor = w['seq']; n += 1
+    if ctx.snippets:
+        branches = _snippet_branches(ctx)
+        for w in db.execute("SELECT * FROM work_items WHERE origin='official_snippet' ORDER BY seq").fetchall():
+            if item := ctx.snippets.get(w['item_id']):
+                # A stable item ID can have new validation, source ownership, or locator metadata.
+                db.execute('DELETE FROM candidates WHERE item_id=?', (w['item_id'],))
+                _extract_snippet_item(ctx, w, item, branches)
+                n += 1
     return str(cursor or 0), n
 
 # 5. entity resolution --------------------------------------------------------
@@ -452,27 +618,76 @@ def evidence_verify(ctx, cursor):
 # 7. state update ------------------------------------------------------------
 def state_update(ctx, cursor):
     db, n = ctx.db, 0
-    exclusions = _close_inapplicable_facts(db, onto.now_iso(ctx.clock))
+    at = onto.now_iso(ctx.clock)
+    exclusions = _close_inapplicable_facts(db, at)
     non_venue_ids = {bid for bid, reason in exclusions.items() if reason == 'not_a_venue'}
-    items = db.execute('''SELECT DISTINCT w.item_id, w.seq, w.fetched_at FROM work_items w JOIN candidates c USING(item_id)
-        WHERE w.seq>? ORDER BY w.seq LIMIT ?''', (int(cursor or 0), ctx.batch)).fetchall()
+    items = db.execute('''SELECT DISTINCT w.item_id, w.seq, w.fetched_at, w.origin FROM work_items w JOIN candidates c USING(item_id)
+        WHERE w.seq>? AND w.origin!='official_snippet' ORDER BY w.seq LIMIT ?''', (int(cursor or 0), ctx.batch)).fetchall()
     for w in items:
         if db.execute("SELECT 1 FROM candidates WHERE item_id=? AND (verdict IS NULL)", (w['item_id'],)).fetchone():
             break  # upstream not finished for this item; resume next cycle
         _apply_work_item(db, w, ctx.clock, non_venue_ids=non_venue_ids)
         cursor = w['seq']; n += 1
+    n += _apply_snippet_facts(ctx, at, ctx.snippets, non_venue_ids)
     reconcile_placeholders(db, ctx.clock, exclusions=exclusions)
     onto.refresh_conflicts(db, ctx.clock)
     return str(cursor or 0), n
 
-def _apply_work_item(db, w, clock, extra_slots=(), skip_slots=(), *, non_venue_ids=()):
+def _apply_snippet_facts(ctx, at, snippets, non_venue_ids):
+    """Reconcile current snippets and their withdrawn slots within one transaction."""
+    db, n = ctx.db, 0
+    items = db.execute("""SELECT w.*, EXISTS(SELECT 1 FROM candidates c WHERE c.item_id=w.item_id
+        AND verdict IS NULL) AS pending FROM work_items w WHERE origin='official_snippet' ORDER BY seq""").fetchall()
+    pages = {w['item_id']: w['canonical_url'] for w in items}
+    history, open_slots, prior_starts = {}, defaultdict(set), defaultdict(dict)
+    for fact in db.execute("""SELECT entity_id, attribute, source_url, origin_ref, effective_from, effective_to
+        FROM facts WHERE origin_ref GLOB 'official_snippet:*:*'"""):
+        item_id = fact['origin_ref'].rsplit(':', 1)[0]
+        slot = (fact['entity_id'], fact['attribute'], fact['source_url'])
+        end = fact['effective_to']
+        history[item_id] = max(history.get(item_id, ''), end or '')
+        starts = prior_starts[pages[item_id]]
+        starts[slot[:2]] = max(starts.get(slot[:2], ''), end or fact['effective_from'])
+        if fact['effective_to'] is None:
+            open_slots[item_id].add(slot)
+
+    replacements = defaultdict(dict)
+    for w in items:
+        item_id = w['item_id']
+        if item_id not in snippets or w['pending']:
+            continue
+        item = w
+        if item_id in history and not open_slots[item_id]:
+            # Returning evidence opens a fresh period after the previous withdrawal.
+            item = {**dict(w), 'fetched_at': max(at, history[item_id], w['fetched_at'])}
+        applied = _apply_work_item(db, item, ctx.clock, non_venue_ids=non_venue_ids,
+                                   prior_starts=prior_starts[w['canonical_url']], removed_at=at)
+        open_slots[item_id].difference_update(applied)
+        for slot, created in applied.items():
+            if created:
+                start = db.execute('SELECT effective_from FROM facts WHERE fact_id=?', (created[0],)).fetchone()[0]
+                starts = replacements[w['canonical_url']]
+                starts[slot[:2]] = min(starts.get(slot[:2], start), start)
+        n += 1
+
+    for w in items:
+        item_id = w['item_id']
+        if item_id in snippets and w['pending']:
+            continue
+        for eid, attr, url in sorted(open_slots[item_id]):
+            end = replacements[w['canonical_url']].get((eid, attr), at)
+            onto.apply_snapshot(db, eid, attr, url, [], at=end, clock=ctx.clock, snippet_id=item_id)
+    return n
+
+def _apply_work_item(db, w, clock, extra_slots=(), skip_slots=(), *, non_venue_ids=(),
+                     prior_starts=None, removed_at=None):
     """Apply every accepted candidate of one work item through the temporal state machine.
     extra_slots are (entity_id, attribute, source_url) slots the item used to feed: they get an
     empty snapshot when the new rules no longer produce a value, closing the old facts."""
     groups = {}
     for c in db.execute("SELECT * FROM candidates WHERE item_id=? AND verdict='accepted'", (w['item_id'],)):
         if not c['branch_id'] or c['branch_id'] in non_venue_ids: continue
-        for etype, kind, q, attr, value, unit in onto.map_field(c['field'], json.loads(c['value_json']) if c['value_json'] else None):
+        for etype, kind, q, attr, value, unit in _map_candidate(c, w):
             if value is None: continue
             eid = onto.subject_entity(db, c['branch_id'], etype, kind, q, clock)
             groups.setdefault((eid, attr, c['source_url']), []).append(dict(value=value, unit=unit or c['unit'],
@@ -480,10 +695,21 @@ def _apply_work_item(db, w, clock, extra_slots=(), skip_slots=(), *, non_venue_i
                 quote=c['quote'], origin_ref=c['origin_ref'], collected_at=c['observed_at']))
     for key in extra_slots:
         groups.setdefault(key, [])
+    snippet_id = w['item_id'] if w['origin'] == 'official_snippet' else None
+    applied = {}
     for (eid, attr, url), values in groups.items():
         if (eid, attr, url) in skip_slots:
             continue
-        onto.apply_snapshot(db, eid, attr, url, values, at=w['fetched_at'], clock=clock)
+        at = max(w['fetched_at'], (prior_starts or {}).get((eid, attr), ''))
+        applied[eid, attr, url] = onto.apply_snapshot(db, eid, attr, url, values, at=at, clock=clock,
+                                                     snippet_id=snippet_id, removed_at=removed_at)
+    return applied
+
+def _map_candidate(candidate, work_item):
+    field = candidate['field']
+    if field == 'bath_composition' and work_item['origin'] == 'official_snippet':
+        field = 'bath_layout'
+    return onto.map_field(field, json.loads(candidate['value_json']) if candidate['value_json'] else None)
 
 def _item_slots(db, w, clock, *, accepted_only=True, non_venue_ids=()):
     """Slots (entity, attribute, source_url) this item currently feeds with accepted values."""
@@ -494,7 +720,7 @@ def _item_slots(db, w, clock, *, accepted_only=True, non_venue_ids=()):
     verdict_filter = " AND verdict='accepted'" if accepted_only else ""
     for c in db.execute("SELECT * FROM candidates WHERE item_id=?" + verdict_filter, (w['item_id'],)).fetchall():
         if not c['branch_id'] or c['branch_id'] in non_venue_ids: continue
-        for etype, kind, q, attr, value, unit in onto.map_field(c['field'], json.loads(c['value_json']) if c['value_json'] else None):
+        for etype, kind, q, attr, value, unit in _map_candidate(c, w):
             if value is None: continue
             out.add((onto.subject_entity(db, c['branch_id'], etype, kind, q, clock), attr, c['source_url']))
     return out
@@ -511,7 +737,7 @@ def reextract(ctx):
         raise
 
 def _reextract(ctx):
-    """Re-run CSV extraction and active-store relevance checks under the CURRENT rules (run this after
+    """Re-run curated extraction and active-store relevance checks under the CURRENT rules (run this after
     changing extraction/classification rules; change_detect only processes changed items, so an
     existing DB would otherwise keep the old values). Old candidate rows are re-derived, then the
     state machine closes superseded open facts with correction history — nothing is deleted.
@@ -520,23 +746,32 @@ def _reextract(ctx):
         raise FileNotFoundError(f'CSV not found: {ctx.csv_path}')
     db = ctx.db
     csv_rows = _load_csv_rows(ctx)
-    items = [w for w in db.execute("SELECT * FROM work_items WHERE origin='verified_csv' ORDER BY seq").fetchall()
-             if w['item_id'] in csv_rows]
+    snippets = snippet_input.load(ctx.snippets_path)
+    branches = _csv_branches(csv_rows)
+    at = onto.now_iso(ctx.clock)
+    _register_snippets(db, snippets, at)
+    if snippets:
+        _discover_csv_branches(db, branches, at)
+    snippet_branches = _snippet_branches(ctx)
+    items = [w for w in db.execute("SELECT * FROM work_items WHERE origin IN ('verified_csv','official_snippet') ORDER BY seq").fetchall()
+             if w['origin'] == 'official_snippet' or w['item_id'] in csv_rows]
     if ctx.active is not None:
         ctx._active_docs = {}
         items.extend(db.execute("SELECT * FROM work_items WHERE origin='active_store' ORDER BY seq").fetchall())
         items.sort(key=lambda w: w['seq'])
-    at = onto.now_iso(ctx.clock)
     slots = {}
     for w in items:
-        slots[w['item_id']] = _item_slots(db, w, ctx.clock)
+        if w['origin'] != 'official_snippet':
+            slots[w['item_id']] = _item_slots(db, w, ctx.clock)
         db.execute('DELETE FROM candidates WHERE item_id=?', (w['item_id'],))
         if w['item_id'] in csv_rows:
             line, row = csv_rows[w['item_id']]
             _extract_csv_item(db, w, line, row)
+        elif w['item_id'] in snippets:
+            _extract_snippet_item(ctx, w, snippets[w['item_id']], snippet_branches)
         elif w['origin'] == 'active_store':
             _extract_active_item(ctx, w)
-    db.execute('UPDATE candidates SET branch_id=(SELECT branch_id FROM candidate_branches b WHERE b.subject_ref=candidates.subject_ref) WHERE branch_id IS NULL')
+    entity_resolution(ctx, None)
     while evidence_verify(ctx, None)[1]:
         pass  # verify in batches until every re-derived candidate has a verdict
     exclusions = _close_inapplicable_facts(db, at)
@@ -554,21 +789,24 @@ def _reextract(ctx):
                 if key not in latest or rank > latest[key][0]:
                     latest[key] = (rank, w['item_id'])
     for w in items:
+        if w['origin'] == 'official_snippet':
+            continue
         skip = {key for key in current_slots.get(w['item_id'], ()) if latest[key][1] != w['item_id']}
         _apply_work_item(db, {**dict(w), 'fetched_at': at}, ctx.clock,
                          extra_slots=slots[w['item_id']] | current_slots.get(w['item_id'], set()),
                          skip_slots=skip, non_venue_ids=non_venue_ids)
+    _apply_snippet_facts(ctx, at, snippets, non_venue_ids)
     reconcile_placeholders(db, ctx.clock, exclusions=exclusions)
     onto.refresh_conflicts(db, ctx.clock)
     recompute_views(ctx, None)
     quality_check(ctx, None)
     result = {'items': len(items), 'candidates': sum(db.execute('SELECT count(*) FROM candidates WHERE item_id=?', (w['item_id'],)).fetchone()[0] for w in items)}
     if ctx.active is None:
-        result['candidates'] = db.execute("SELECT count(*) FROM candidates WHERE item_id IN (SELECT item_id FROM work_items WHERE origin='verified_csv')").fetchone()[0]
+        result['candidates'] = db.execute("SELECT count(*) FROM candidates WHERE item_id IN (SELECT item_id FROM work_items WHERE origin IN ('verified_csv','official_snippet'))").fetchone()[0]
     if ctx.active is not None:
         result['origins'] = {origin: {'items': sum(w['origin'] == origin for w in items),
             'candidates': sum(db.execute('SELECT count(*) FROM candidates WHERE item_id=?', (w['item_id'],)).fetchone()[0] for w in items if w['origin'] == origin)}
-            for origin in ('verified_csv', 'active_store')}
+            for origin in ('verified_csv', 'active_store', 'official_snippet')}
         result['active_rejections'] = dict(db.execute("SELECT verdict_reason, count(*) FROM candidates JOIN work_items USING(item_id) WHERE origin='active_store' AND verdict='rejected' GROUP BY verdict_reason").fetchall())
     return result
 

@@ -6,6 +6,7 @@ import json
 import uuid
 from pathlib import Path
 from hanset_active.util.timeutil import kst_now
+from .snippets import DEFAULT_SNIPPETS
 from .stages import STAGES, Ctx
 
 MAX_ATTEMPTS = 3
@@ -32,12 +33,13 @@ class ProcessLock:
     def __exit__(self, *a):
         fcntl.flock(self.f, fcntl.LOCK_UN); self.f.close()
 
-def run_once(db, active, *, csv_path, lock_path, clock=None, stages=None, faults=None, admission=None, structured_only=False):
+def run_once(db, active, *, csv_path, lock_path, snippets_path=DEFAULT_SNIPPETS, clock=None, stages=None,
+             faults=None, admission=None, structured_only=False):
     run_id = uuid.uuid4().hex
     stats = {}
     with nullcontext(admission) if admission is not None else ProcessLock(lock_path):
         db.execute('INSERT INTO daemon_runs VALUES (?,?,NULL,?,NULL)', (run_id, kst_now(clock).isoformat(), 'running')); db.commit()
-        ctx = Ctx(db, active, csv_path=csv_path, run_id=run_id, clock=clock)
+        ctx = Ctx(db, active, csv_path=csv_path, snippets_path=snippets_path, run_id=run_id, clock=clock)
         ctx.structured_only = structured_only
         state = 'ok'
         for name, fn in (stages or STAGES):

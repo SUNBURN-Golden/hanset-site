@@ -798,6 +798,7 @@ def test_facts_only_rules_keep_grounding_and_do_not_reach_twin(case):
             assert not active.execute(f'SELECT 1 FROM {table}').fetchone()
         with closing(twin_connect(':memory:')) as twin:
             _, state, counts = run_once(twin, active, csv_path=path.with_name('absent.csv'),
+                                        snippets_path=path.with_name('absent.jsonl'),
                                         lock_path=settings.twin_dir / 'daemon.lock', clock=clock,
                                         structured_only=True)
             assert state == 'ok' and counts['incremental_fetch'] == 0

@@ -113,7 +113,9 @@ A rules-only commit stores only matched fields. Exact-authorized own-domain
 evidence follows the existing manual promotion policy. Third-party evidence
 stays `미확인` unless it meets the existing independent-agreement policy.
 `extraction_method` and `rules_version` on the claim record extractor
-provenance. The opening-hours rules exclude HYROX heats, waves, and other
+provenance. Fields version 1.11.0 recognizes `1일권` and `타투` across the
+collector's model grounding, active evaluation and evidence validation, and
+twin CSV extraction. The opening-hours rules exclude HYROX heats, waves, and other
 race timetables within the same clause.
 
 `counts.rules_fallback` counts pages covered by rules in this invocation,

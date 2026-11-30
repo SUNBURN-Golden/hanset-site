@@ -41,7 +41,7 @@ def test_roundup_policy_reextract(env, monkeypatch, path, tag):
     monkeypatch.setattr(stages, '_active_obs_verdict', lambda *args: None)
     assert run()[1] == 'ok'
     monkeypatch.setattr(stages, '_active_obs_verdict', original)
-    stages.reextract(stages.Ctx(twin, a.db, csv_path=csv, run_id='fixed'))
+    stages.reextract(stages.Ctx(twin, a.db, csv_path=csv, snippets_path=csv.with_name('snippets.jsonl'), run_id='fixed'))
     rows = list(twin.execute('SELECT * FROM candidates'))
     for row in rows:
         if row['quote'] in ('운영시간: 24시간 운영', '온탕', '습식'):

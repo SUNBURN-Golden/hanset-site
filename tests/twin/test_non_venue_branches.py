@@ -119,7 +119,8 @@ def test_legacy_periods_close_without_replaying_article_evidence(env, monkeypatc
             assert run()[1] == 'ok'
         else:
             assert cli_main(['reextract', '--twin-dir', str(csv.parent / 'twin'),
-                             '--csv', str(csv), '--active-db', str(a.path)]) == 0
+                             '--csv', str(csv), '--snippets', str(csv.with_name('snippets.jsonl')),
+                             '--active-db', str(a.path)]) == 0
 
     update()
     read_periods = lambda: {row['fact_id']: row for row in twin.execute(
