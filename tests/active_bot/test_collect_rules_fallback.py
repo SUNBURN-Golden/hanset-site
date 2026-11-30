@@ -1,5 +1,6 @@
 """Web outage and recovery using synthetic pages and provider responses."""
 import json
+import re
 import sqlite3
 from contextlib import closing
 from datetime import datetime
@@ -7,8 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from hanset_active.cli import main
 from hanset_active.collect import CollectError, web_extraction
 from hanset_active.collect.changes import eligible
+from hanset_active.collect.daily_metrics import DailyMetrics
 from hanset_active.collect.ground import normalize
 from hanset_active.collect.service import run_promote, run_report, run_status, run_web
 from hanset_active.collect.store import (
@@ -339,6 +342,154 @@ def test_record_rules_reconciliation_matrix(tmp_path):
         assert record(db, **row, disposition='applied', claims=[]) == ('duplicate', [])
         claim = read_claims(db)[0]
         assert claim['claim_id'] == ids[0] and claim['reconciliation'] == 'model_confirmed'
+        for statement in ('UPDATE claim_reconciliations SET at=at', 'DELETE FROM claim_reconciliations'):
+            with pytest.raises(sqlite3.IntegrityError, match='immutable_reconciliation'), db:
+                db.execute(statement)
+
+
+@pytest.mark.parametrize('has_current_claim', (False, True))
+def test_same_content_reconciles_facts_only_hyrox_heats(case, monkeypatch, has_current_claim):
+    settings, path, fixture_url, pages, clock = case
+    url = fixture_url.replace('/visit', '/event/fixture')
+    targets = json.loads(path.read_text())
+    targets['targets'][0]['official_urls'] = [url]
+    path.write_text(json.dumps(targets))
+    pages[url] = pages.pop(fixture_url).split('\n')[0]
+    pages[url] += '\nHYROX MEN HEAT 8:30 - 11:00\nHYROX DOUBLES WAVE 12:00 - 13:00'
+    if has_current_claim:
+        pages[url] += '\n1일권 20,000원'
+    down = Session(Response(429, b'{}'))
+    metrics = DailyMetrics(settings.data_dir.parent, settings, clock, testing=True)
+
+    def unverified_total():
+        day = kst_now(clock).date()
+        metrics._capture(day)
+        return json.loads(metrics._path(day).read_text())['unverified_total']
+
+    with closing(active_connect(settings.active_dir / 'active.sqlite3')) as active:
+        def collect():
+            return run_web(settings, targets_path=path, clock=clock, testing=True,
+                           admission=SimpleNamespace(db=active), qwen_session=down)
+
+        fields = web_extraction.fields
+        with monkeypatch.context() as legacy:
+            legacy.setattr(fields, 'VERSION', '1.9.0')
+            legacy.setattr(fields, 'EVENT_SCHEDULE_CUE', re.compile(r'(?!)'))
+            result = collect()
+            assert result['counts']['claims'] == 2 + has_current_claim, result['pages']
+        assert unverified_total() == 2 + has_current_claim
+        with closing(connect(settings.data_dir)) as db, db:
+            before = {claim['claim_id']: claim for claim in read_claims(db)}
+            assert all(claim['quote'] == '' for claim in before.values())
+            # Older stores have claim versions but lack the receipt's last rule version.
+            db.execute('UPDATE receipts SET rules_version=NULL')
+
+        clock.sleep(86400)
+        result = collect()
+        assert result['counts']['claims'] == 0
+        assert {'url': url, 'disposition': 'rules_reconciled'} in result['pages']
+        with closing(connect_readonly(settings.data_dir)) as db:
+            current = read_claims(db)
+            assert current == [claim for claim in before.values() if claim['field'] == 'price_day_pass']
+            assert {claim['claim_id'] for claim in read_claims(db, include_superseded=True)} == before.keys()
+            assert {tuple(row) for row in db.execute('''
+                SELECT claim_id,disposition,extractor,rules_version,reason FROM claim_reconciliations
+            ''')} == {(cid, 'superseded', 'rules', fields.VERSION, 'rules_version_changed')
+                      for cid, claim in before.items() if claim['field'] == 'hours'}
+            assert tuple(db.execute('SELECT disposition,rules_version FROM receipts').fetchone()) == (
+                'rules_only', fields.VERSION)
+        assert unverified_total() == int(has_current_claim)
+        clock.sleep(86400)
+        assert all(page['disposition'] != 'rules_reconciled' for page in collect()['pages'])
+
+
+def test_new_content_retires_live_claims_from_the_same_source_and_venue(tmp_path):
+    url = 'https://hyrox.com/event/fixture'
+    at = kst_now(FakeClock()).isoformat()
+    rule = web_extraction.rule_claims([{'text': '1일권 20,000원', 'offset': 0}])[0]
+    row = dict(kind='web', url=url, text_hash=digest('fixture'), venue_id='sample',
+               venue_key='sample', seen_at=at, claims=[rule], source_type='third_party')
+    root = tmp_path / 'ig'
+    with closing(connect(root)) as db:
+        _, [first] = record(db, **row, disposition='rules_only')
+        assert record(db, **row, disposition='applied') == ('applied', [])
+        _, [other_venue] = record(db, **(row | {'venue_id': 'other', 'venue_key': 'other',
+                                               'text_hash': digest('other')}), disposition='applied')
+        _, [other_url] = record(db, **(row | {'url': url + '/other'}), disposition='applied')
+        updated = row | {'text_hash': digest('new content')}
+        _, [latest] = record(db, **updated, disposition='applied')
+        assert {claim['claim_id'] for claim in read_claims(db)} == {latest, other_venue, other_url}
+        assert {claim['claim_id'] for claim in read_claims(db, include_superseded=True)} == {
+            first, latest, other_venue, other_url}
+        assert [tuple(r) for r in db.execute('''
+            SELECT disposition,reason FROM claim_reconciliations WHERE claim_id=? ORDER BY reconciliation_id
+        ''', (first,))] == [('model_confirmed', None), ('superseded', 'newer_content')]
+        assert record(db, **updated, disposition='applied') == ('duplicate', [])
+        assert record(db, **(updated | {'text_hash': digest('empty'), 'claims': []}),
+                      disposition='applied') == ('empty_extraction', [])
+        assert {claim['claim_id'] for claim in read_claims(db)} == {other_venue, other_url}
+        assert record(db, **(row | {'seen_at': '2026-11-30T07:00:00+09:00'}), disposition='applied') == ('duplicate', [])
+        claims = {claim['claim_id']: claim for claim in read_claims(db)}
+        assert claims.keys() == {first, other_venue, other_url}
+        assert claims[first]['confirmed_at'] == at
+
+
+def test_reconciliation_schema_upgrade_and_readonly_report(tmp_path, monkeypatch, capsys):
+    root = tmp_path / 'ig'
+    monkeypatch.setenv('HANSET_IG_DIR', str(root))
+    monkeypatch.setenv('HANSET_DEEPSEEK_MODEL', 'irrelevant-to-review')
+    assert main(['collect', 'reconcile-report']) == 0
+    assert json.loads(capsys.readouterr().out)['live_claims'] == []
+    assert not root.exists()
+    url = 'https://source.example.test/visit'
+    rule = web_extraction.rule_claims([{'text': '1일권 20,000원', 'offset': 0}])[0]
+    old = dict(kind='web', url=url, text_hash=digest('old'), venue_id='sample', venue_key='sample',
+               seen_at=kst_now(FakeClock()).isoformat(), claims=[rule | {'rules_version': '1.9.0'}])
+    with closing(connect(root)) as db:
+        _, [first] = record(db, **old, disposition='rules_only')
+        _, [retired] = record(db, **(old | {'url': url + '/retired'}), disposition='rules_only')
+        record(db, **(old | {'url': url + '/retired', 'claims': []}), disposition='applied')
+        record(db, **(old | {'url': url + '/model'}), disposition='applied')
+        # Recreate the prior table layout with its model-only constraint and immutable triggers.
+        db.executescript('''
+            ALTER TABLE claim_reconciliations RENAME TO rebuilt;
+            CREATE TABLE claim_reconciliations (
+                claim_id TEXT PRIMARY KEY REFERENCES claims(claim_id),
+                disposition TEXT NOT NULL CHECK (disposition IN ('model_confirmed','superseded')),
+                at TEXT NOT NULL, source_receipt_id TEXT NOT NULL REFERENCES receipts(receipt_id),
+                extractor TEXT NOT NULL CHECK (extractor = 'model'), rules_version TEXT
+            );
+            INSERT INTO claim_reconciliations
+                SELECT claim_id,disposition,at,source_receipt_id,extractor,rules_version FROM rebuilt;
+            DROP TABLE rebuilt;
+            CREATE TRIGGER claim_reconciliations_immutable_delete BEFORE DELETE ON claim_reconciliations
+            BEGIN SELECT RAISE(ABORT, 'immutable_reconciliation'); END;
+        ''')
+        before = tuple(db.execute('SELECT * FROM claim_reconciliations').fetchone())
+        assert before[0] == retired
+
+    snapshot = {p.name: p.read_bytes() for p in root.iterdir()}
+    assert main(['collect', 'reconcile-report']) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report == {
+        'state': 'ok', 'current_rules_version': web_extraction.fields.VERSION,
+        'outdated_live_rules_claims': 1,
+        'live_claims': [{'rules_version': None, 'extraction_method': 'model', 'count': 1},
+                        {'rules_version': '1.9.0', 'extraction_method': 'rules', 'count': 1}],
+    }
+    assert {p.name: p.read_bytes() for p in root.iterdir()} == snapshot
+
+    for _ in range(2):
+        with closing(connect(root)) as db:
+            assert tuple(db.execute('''
+                SELECT claim_id,disposition,at,source_receipt_id,extractor,rules_version,reason
+                FROM claim_reconciliations
+            ''').fetchone()) == (*before, None)
+            assert not db.execute('PRAGMA foreign_key_check').fetchall()
+    with closing(connect(root)) as db:
+        assert record(db, **(old | {'claims': []}), disposition='rules_only') == ('rules_reconciled', [])
+        assert {tuple(r) for r in db.execute('SELECT claim_id,extractor FROM claim_reconciliations')} == {
+            (retired, 'model'), (first, 'rules')}
         for statement in ('UPDATE claim_reconciliations SET at=at', 'DELETE FROM claim_reconciliations'):
             with pytest.raises(sqlite3.IntegrityError, match='immutable_reconciliation'), db:
                 db.execute(statement)

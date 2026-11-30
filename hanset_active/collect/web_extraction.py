@@ -14,7 +14,8 @@ from .ground import FIELDS, INSTRUCTION, parse_items, payload_items, quote_patte
 from .normalize import stable_json
 from .safety import evidence_rejection, remove_personal_text
 from .store import (FULL_HASH_VERSION, digest, read_claims, record,
-                    remember_web_target_observation, stored_receipt, validated_authorization, web_receipt)
+                    remember_web_target_observation, restore_model_receipt, stored_receipt,
+                    validated_authorization, web_receipt)
 from .web_grants import record_receipt_scope
 
 _SENTENCE_END = re.compile(r'\n|[.!?。](?=\s|[가-힣])')
@@ -182,9 +183,8 @@ class WebExtraction:
     def _rules_fallback(self, row, documents, reason):
         try:
             claims = rule_claims(documents)
-            if claims:
-                self._commit(row, claims, disposition='rules_only', reason=reason)
-                return
+            self._commit(row, claims, disposition='rules_only', reason=reason)
+            return
         except (CollectError, sqlite3.Error, ValueError, TypeError, KeyError):
             self.rejections['rules_fallback_error'] = self.rejections.get('rules_fallback_error', 0) + 1
         self._pending(row, reason)
@@ -210,7 +210,7 @@ class WebExtraction:
         if stored_as == 'binding_changed':
             self._pending(row, 'source_binding_changed')
             return
-        if stored_as == 'no_rule_claims':
+        if stored_as == 'no_rule_claims' or (disposition == 'rules_only' and not claims and stored_as == 'duplicate'):
             self._pending(row, reason)
             return
         receipt = stored_receipt(self.db, 'web', row['url'], row['content_hash'])
@@ -241,13 +241,15 @@ class WebExtraction:
         venue = row['venue_id'], row['venue_key']
         same_venue = venue == (receipt['venue_id'], receipt['venue_key'])
         same_binding = same_venue and row['final_url'] == receipt['final_url'] and authorization == stored_auth
-        claims = (read_claims(self.db, receipt_id=receipt['receipt_id'])
-                  if not rules_only and (authorization or not receipt['hash_version']) else [])
-        if not receipt['hash_version'] and claims:
-            # Legacy receipts rely on their immutable claim venue IDs.
-            same_binding = all((claim['venue_id'], claim['venue_key']) == venue for claim in claims)
         auth_json = json.dumps(authorization) if authorization else None
         with self.db:
+            if unchanged and same_binding and row['url'] == receipt['source_url'] and receipt['disposition'] == 'applied':
+                restore_model_receipt(self.db, receipt['receipt_id'], row['venue_id'], row['seen_at'])
+            claims = (read_claims(self.db, receipt_id=receipt['receipt_id'])
+                      if not rules_only and (authorization or not receipt['hash_version']) else [])
+            if not receipt['hash_version'] and claims:
+                # Legacy receipts rely on their immutable claim venue IDs.
+                same_binding = all((claim['venue_id'], claim['venue_key']) == venue for claim in claims)
             self.db.execute('''UPDATE receipts SET binding_current=0
                 WHERE source_kind='web' AND requested_url=? AND binding_current=1
                 AND hash_version=? AND (venue_id IS NOT ? OR venue_key IS NOT ?
@@ -267,4 +269,4 @@ class WebExtraction:
                                     (key, text_hash, receipt['receipt_id']))
             runtime.complete_web(self.ledger, self.state.data['day'], key, disposition)
         self.counts['unchanged' if unchanged else 'committed'] += 1
-        self.observe_page(row['url'], 'rules_only' if rules_only else disposition)
+        self.observe_page(row['url'], receipt['disposition'] if rules_only and unchanged else disposition)

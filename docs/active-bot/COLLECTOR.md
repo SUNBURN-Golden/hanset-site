@@ -113,9 +113,8 @@ A rules-only commit stores only matched fields. Exact-authorized own-domain
 evidence follows the existing manual promotion policy. Third-party evidence
 stays `미확인` unless it meets the existing independent-agreement policy.
 `extraction_method` and `rules_version` on the claim record extractor
-provenance. Fields version 1.10.0 recognizes `1일권` and `타투` across the
-collector's model grounding, active evaluation and evidence validation, and
-twin CSV extraction.
+provenance. Fields version 1.10.0 excludes HYROX heats, waves, and other race
+timetables from venue opening hours.
 
 `counts.rules_fallback` counts pages covered by rules in this invocation,
 including repeats. It is available in the run JSON and status. The run keeps
@@ -123,8 +122,20 @@ the outage reason and remains `partial` even when `counts.pending` is zero.
 Rules-only receipts defer change observations and baselines until model
 coverage. When a valid model pass arrives for the same source binding, it
 confirms matching claim IDs, adds any new claims, and supersedes omitted rule
-claims. Superseded claims remain historical evidence and are excluded from
-current assessment and change detection. Daily `claims_new` metrics still use
+claims. A rules pass on unchanged content also supersedes omitted claims when
+the receipt was evaluated with an older rules version, including when the new
+pass yields zero claims. Matching claim IDs and their original extraction
+versions are preserved. A new content receipt supersedes earlier live claims
+for the same source kind, URL, and venue. If previously model-extracted
+content returns on the same source binding, its evidence resumes with the
+original claim IDs and confirmation dates.
+
+`python -m hanset_active collect reconcile-report` reads the local store and
+prints JSON with live counts grouped by extraction method and rules version,
+plus the number of live rule claims whose original version differs from the
+current version. Superseded claims remain available as historical evidence and
+are excluded from current assessment, promotion, change detection, and daily
+`unverified_total`. Daily `claims_new` metrics still use
 the receipt creation date, so any new model claims on an upgraded receipt are
 attributed to the original rules day.
 

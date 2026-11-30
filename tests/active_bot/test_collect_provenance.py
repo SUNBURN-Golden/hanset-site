@@ -186,7 +186,8 @@ def test_later_summary_does_not_overwrite_evidence(tmp_path, monkeypatch):
     assert {row['quote'] for row in rows} == {QUOTE_A, QUOTE_B}
     assert len({row['claim_id'] for row in rows}) == 2
     report = run_report(settings, clock=_clock())
-    assert {item['hours'] for item in report['conflicts'][0]['values']} == {'09:00-17:00', '12:00-20:00'}
+    assert [claim['quote'] for claim in report['claims']] == [QUOTE_B]
+    assert report['conflicts'] == []
     _no_choice(report)
 
 

@@ -211,12 +211,14 @@ def test_offline_cli_ignores_model_config_and_dry_run_writes_nothing(tmp_path, m
 
 
 def test_latest_conflicting_observation_holds_previous_clean_topics(store):
-    from hanset_active.collect.store import read_claims
+    from hanset_active.collect.store import digest, read_claims
     db, root = store
     observe(db, 'closures')
     observe(db, 'closures', FIXTURES['closures']['after'], 2)
     assert exported(db, root)['viral_topics.jsonl']
-    claims = [c for c in read_claims(db) if c['field'] == 'closures']
+    claim, = read_claims(db)
+    before = FIXTURES['closures']['before']
+    claims = [claim, {**claim, 'claim_id': digest('conflicting fixture claim'), 'value': before, 'quote': before}]
     observe(db, 'closures', day=3, claims_override=claims)
     files = exported(db, root)
     assert files['viral_topics.jsonl'] == b''
