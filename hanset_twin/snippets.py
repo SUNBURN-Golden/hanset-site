@@ -4,11 +4,11 @@ from datetime import date
 import json
 import re
 
+from hanset_active.collect.safety import contains_personal_data
 from hanset_active.config import REPO_ROOT
 from hanset_active.crawl_policy import is_korean_news, is_naver
 from hanset_active.db import deterministic_id
 from hanset_active.discover.candidates import public_url
-from hanset_active.util.pii import strip_pii
 from hanset_active.util.urls import canonicalize, is_denied
 
 DEFAULT_SNIPPETS = REPO_ROOT / 'data' / 'verified' / 'official_snippets.jsonl'
@@ -79,12 +79,14 @@ def _parse_line(raw, line):
     page_hash = (page_hash.lower() if isinstance(page_hash, str)
                  and re.fullmatch(r'[0-9a-fA-F]{64}', page_hash) else None)
     source_url, rejection = _source(url)
-    if rejection is None:
+    if contains_personal_data(quote):
+        rejection = 'pii_rejected'
+    elif rejection is None:
         if 'negative' in row:
             rejection = 'unsupported_negative'
         elif len(quote) > 240:
             rejection = 'quote_too_long'
-        elif not strip_pii(quote).strip():
+        elif not quote.strip():
             rejection = 'no_quote'
         elif not checked_at:
             rejection = 'invalid_checked_at'

@@ -79,6 +79,10 @@ def test_explicit_cold_mentions_give_cold_bath(text):
 def test_no_cold_plunge_without_an_explicit_cold_bath(text):
     assert '냉탕' not in bath_tokens(text)
 
+@pytest.mark.parametrize('text', ['냉온탕은 없습니다', '냉탕은 없어요', '냉·온탕이 미운영', '냉탕도 없어요'])
+def test_negated_baths_yield_no_evidence(text):
+    assert extract(text) == []
+
 def test_rapid_cold_plunge_never_inferred_from_cold_baths():
     for text in ('hot/cold baths available', 'Four hot baths, one cold', 'cold plunge 12°C'):
         assert not any(r['field'] == 'rapid_cold_plunge' for r in extract(text))
@@ -103,3 +107,11 @@ def test_unrelated_cold_words_are_not_baths(text):
 def test_tattoo_patch_mention_alone_is_not_permission():
     assert not any(r['field'] == 'tattoo_policy' for r in extract('Tattoo patches for sale'))
     assert ('tattoo_policy', 'not_allowed') in fields('Tattoos not admitted even with a patch')
+
+
+def test_entry_restriction_window_is_not_opening_hours():
+    from hanset_active.extract import fields
+    quote = '<법적보호자> 동반없는 만 19세 미만 청소년은 22:00 ~ 05:00까지 입장을 제한'
+    assert not [r for r in fields.extract(quote) if r['field'] == 'hours']
+    assert [r for r in fields.extract('운영시간 22:00 ~ 05:00')
+            if r['field'] == 'hours']

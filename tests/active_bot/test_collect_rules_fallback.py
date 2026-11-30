@@ -60,7 +60,7 @@ def test_reported_outage_commits_evidence_and_retains_retry(case, monkeypatch):
         for claim in claims:
             assert [claim[key] for key in ('extraction_method', 'rules_version', 'receipt_disposition',
                                           'evidence_origin', 'evidence_role', 'verbatim_source')] == [
-                'rules', '1.11.0', 'rules_only', 'web_verbatim', 'page_span', 1,
+                'rules', '1.11.1', 'rules_only', 'web_verbatim', 'page_span', 1,
             ]
             assert claim['model_confirmed'] is False and not eligible(claim)
             start, end = claim['locator']['char_offsets']

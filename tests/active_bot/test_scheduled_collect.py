@@ -750,6 +750,7 @@ def test_guarded_active_persists_only_validated_evidence_and_twin_holds_missing(
                 with db:
                     db.execute("UPDATE observations SET locator='{}' WHERE obs_id=(SELECT min(obs_id) FROM observations)")
                 _, status, _ = run_once(twin, db, csv_path=settings.data_dir / 'absent.csv',
+                                        snippets_path=settings.data_dir / 'absent.jsonl',
                                         lock_path=settings.twin_dir / 'daemon.lock', clock=clock,
                                         stages=stages, structured_only=True)
                 assert status == 'ok'

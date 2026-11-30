@@ -1,11 +1,12 @@
 """Explicit bilingual field rules. Offsets refer to sanitized input text."""
 import re
 from ..util.pii import strip_pii
-VERSION = '1.11.0'
+VERSION = '1.11.1'
 # Shuttle/transport timetables are never opening hours.
 TRANSPORT_CUE = re.compile(r'운행|셔틀|픽업|배차|shuttle|\bbus\b|pick-?up', re.I)
 # Race/event timetables ("HYROX MEN 8:30 - 11:00", heats, waves) are not venue opening hours.
 EVENT_SCHEDULE_CUE = re.compile(r'\bhyrox\b|\bdoubles\b|\brelay\b|\bheats?\b|\bwaves?\b|check-?in\s+window|start\s+times?|race\s+(?:day|schedule)|시상식|경기\s*시간|예선|본선', re.I)
+RESTRICTION_CUE = re.compile(r'^[^\n.!?]{0,8}?(?:입장|출입|이용)\s*(?:을|를)?\s*(?:제한|금지|불가)|^[^\n.!?]{0,8}?(?:entry|admission)\s+(?:is\s+)?(?:restricted|not\s+allowed)', re.I)
 BREAK_CUE = re.compile(r'lunch\s*break|break\s*time|브레이크\s*타임|휴게\s*시간|점심\s*시간|청소\s*시간|cleaning\s*time', re.I)
 USER_REVIEW = re.compile(r'\bI\s+(?:think|was)\b|\bme\s|저는|후기|\breviews?\b', re.I)
 POLICY_CONTEXT = re.compile(r'\b(?:sauna|spa|baths?|facility|admission)\b|사우나|이용|입장', re.I)
@@ -104,6 +105,9 @@ def extract(text: str, *, locator=None, ocr_confidence=None) -> list[dict]:
         if field == 'hours' and (BREAK_CUE.search(hours_prefix(text, start)) or
                 re.search(r'maintenance|점검|정기\s*청소|cleaning', hours_prefix(text, start), re.I)):
             return
+        # "22:00 ~ 05:00까지 입장을 제한" is an entry restriction, not opening hours.
+        if field == 'hours' and RESTRICTION_CUE.search(text[end:end + 30]):
+            return
         line_start=text.rfind('\n',0,start)+1
         line_end=text.find('\n',end)
         evidence_start=max(line_start,start-50)
@@ -182,7 +186,7 @@ def extract(text: str, *, locator=None, ocr_confidence=None) -> list[dict]:
             add('rapid_cold_plunge',value,m)
         baths=[]
         def bath(tok,m):
-            if not re.search(r'^\s*(?:없|미운영|not available)',s[m.end():],re.I) and not re.search(r'\bno\s*$',s[:m.start()],re.I):
+            if not re.search(r'^\s*(?:[은는이가도]\s*)?(?:없|미운영|not available)', s[m.end():], re.I) and not re.search(r'\bno\s*$', s[:m.start()], re.I):
                 baths.append((tok,m))
         for m in matches(r'건식|습식|온탕|냉탕|열탕|스팀\s*사우나|스팀|한증막|아이스배스|(?<![\w.\-_])(?:dry saunas?|wet saunas?|steam saunas?|steam rooms?|steam|hot baths?|cold baths?|ice baths?|cold plunge)(?![\w\-_])'):
             token = re.sub(r'\s+', ' ', m[0].lower()).rstrip('s')

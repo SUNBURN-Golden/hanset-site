@@ -92,7 +92,7 @@ def excluded_branches(db):
             yield bid, name, reason
 
 def map_field(field, value):
-    """Active-bot field -> list of (entity_type, kind, qualifiers, attribute, value, unit)."""
+    """Evidence field -> list of (entity_type, kind, qualifiers, attribute, value, unit)."""
     out = []
     if field in ('name', 'address', 'website'):
         out.append(('branch', None, {}, field, value, None))
@@ -114,12 +114,14 @@ def map_field(field, value):
         out.append(('facility', 'cold_plunge', {}, 'temperature_c', value, 'C'))
     elif field == 'rapid_cold_plunge':
         out.append(('facility', 'rapid_cold_plunge', {}, 'exists', bool(value), None))
-    elif field == 'bath_composition' and isinstance(value, list):
+    elif field in ('bath_composition', 'bath_layout', 'bath_presence') and isinstance(value, list):
         value = sorted({'습식' if word == '스팀' else word for word in value})
-        out.append(('facility', 'layout', {}, 'bath_list', value, None))
-        for word in value:
-            if word in BATH_WORDS:
-                out.append(('facility', BATH_WORDS[word], {}, 'exists', True, None))
+        if field != 'bath_presence':
+            out.append(('facility', 'layout', {}, 'bath_list', value, None))
+        if field != 'bath_layout':
+            for word in value:
+                if word in BATH_WORDS:
+                    out.append(('facility', BATH_WORDS[word], {}, 'exists', True, None))
     elif field == 'foreigner_policy':
         out.append(('usage_condition', 'foreigner', {}, 'policy', value, None))
     elif field == 'tattoo_policy':
