@@ -49,6 +49,7 @@ def env(tmp_path):
     csv = tmp_path / 'saunas.csv'; csv.write_text(CSV_HEAD)
     twin = connect(tmp_path / 'twin' / 'twin.sqlite3')
     def run(**kw):
+        kw.setdefault('snippets_path', tmp_path / 'snippets.jsonl')
         return run_once(twin, open_active_readonly(a.path), csv_path=csv, lock_path=tmp_path / 'twin' / 'lock', **kw)
     def load(rows):
         csv.write_text(CSV_HEAD + ''.join(rows))
@@ -260,7 +261,7 @@ def test_reextract_reclassifies_prices_without_data_loss(env, monkeypatch):
     old = open_facts(twin, bid, 'price_plan', 'listed_price', 'amount')
     assert len(old) == 1 and old[0]['effective_to'] is None
     monkeypatch.undo()  # new rules ship
-    result = reextract(Ctx(twin, None, csv_path=csv, run_id='rex'))
+    result = reextract(Ctx(twin, None, csv_path=csv, snippets_path=csv.with_name('snippets.jsonl'), run_id='rex'))
     assert result['items'] == 1 and result['candidates'] >= 1
     closed = twin.execute('''SELECT f.* FROM facts f JOIN entities e USING(entity_id) WHERE e.parent_id=? AND e.kind='listed_price'
         AND f.attribute='amount' AND f.effective_to IS NOT NULL''', (bid,)).fetchall()
@@ -271,7 +272,7 @@ def test_reextract_reclassifies_prices_without_data_loss(env, monkeypatch):
     assert q_rapid_cold_foreigner_day_pass(twin, date(2026, 10, 27))[0]['criteria']['day_pass'] == 'yes'
     # idempotent: a second run changes nothing
     n_before = twin.execute('SELECT count(*), sum(effective_to IS NOT NULL) FROM facts').fetchone()
-    reextract(Ctx(twin, None, csv_path=csv, run_id='rex2'))
+    reextract(Ctx(twin, None, csv_path=csv, snippets_path=csv.with_name('snippets.jsonl'), run_id='rex2'))
     assert tuple(twin.execute('SELECT count(*), sum(effective_to IS NOT NULL) FROM facts').fetchone()) == tuple(n_before)
 
 def test_reextract_closes_removed_values_as_evidence_removed(env, monkeypatch):
@@ -288,7 +289,7 @@ def test_reextract_closes_removed_values_as_evidence_removed(env, monkeypatch):
     bid = branch_id(twin, 'Tattoo Demo Spa')
     assert [json.loads(r['value_json']) for r in open_facts(twin, bid, 'usage_condition', 'tattoo', 'policy')] == ['allowed']
     monkeypatch.undo()  # hardened rules: "not listed" boilerplate yields nothing
-    reextract(Ctx(twin, None, csv_path=csv, run_id='rex'))
+    reextract(Ctx(twin, None, csv_path=csv, snippets_path=csv.with_name('snippets.jsonl'), run_id='rex'))
     closed = twin.execute('''SELECT f.* FROM facts f JOIN entities e USING(entity_id) WHERE e.parent_id=? AND e.kind='tattoo'
         AND f.attribute='policy' AND f.effective_to IS NOT NULL''', (bid,)).fetchall()
     assert len(closed) == 1 and closed[0]['closed_reason'] == 'evidence_removed' and closed[0]['superseded_by'] is None
@@ -306,6 +307,7 @@ def test_reextract_cli(env, capsys, tmp_path):
     load([csv_line('Terma Spa Demo', price='15000', note='일반 주중 ₩15,000')])
     assert run()[1] == 'ok'
     rc = cli_main(['reextract', '--twin-dir', str(tmp_path / 'twin'), '--csv', str(csv),
+                   '--snippets', str(tmp_path / 'snippets.jsonl'),
                    '--active-db', str(tmp_path / 'missing.sqlite3')])
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
@@ -344,7 +346,7 @@ def test_reextract_is_atomic_on_failure(env, monkeypatch):
         raise RuntimeError('synthetic failure')
     monkeypatch.setattr(stages, 'evidence_verify', fail)
     with pytest.raises(RuntimeError, match='synthetic failure'):
-        reextract(Ctx(twin, None, csv_path=csv, run_id='rex'))
+        reextract(Ctx(twin, None, csv_path=csv, snippets_path=csv.with_name('snippets.jsonl'), run_id='rex'))
     assert [tuple(r) for r in twin.execute('SELECT * FROM candidates ORDER BY cand_id')] == before
 
 
@@ -355,8 +357,8 @@ def test_reextract_does_not_replay_obsolete_csv_snapshots(env):
     load([csv_line('History Demo', price='18000', note='adult ₩18,000')])
     assert run()[1] == 'ok'
     bid = branch_id(twin, 'History Demo')
-    reextract(Ctx(twin, None, csv_path=csv, run_id='rex'))
+    reextract(Ctx(twin, None, csv_path=csv, snippets_path=csv.with_name('snippets.jsonl'), run_id='rex'))
     assert [json.loads(r['value_json']) for r in open_facts(twin, bid, 'price_plan', 'day_pass', 'amount')] == [18000]
     before = [tuple(r) for r in twin.execute('SELECT fact_id,effective_to FROM facts ORDER BY fact_id')]
-    reextract(Ctx(twin, None, csv_path=csv, run_id='rex2'))
+    reextract(Ctx(twin, None, csv_path=csv, snippets_path=csv.with_name('snippets.jsonl'), run_id='rex2'))
     assert [tuple(r) for r in twin.execute('SELECT fact_id,effective_to FROM facts ORDER BY fact_id')] == before

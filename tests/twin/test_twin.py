@@ -42,6 +42,7 @@ def env(tmp_path):
     csv = tmp_path / 'saunas.csv'; csv.write_text(CSV_HEAD)
     twin = connect(tmp_path / 'twin' / 'twin.sqlite3')
     def run(**kw):
+        kw.setdefault('snippets_path', tmp_path / 'snippets.jsonl')
         return run_once(twin, open_active_readonly(a.path), csv_path=csv, lock_path=tmp_path / 'twin' / 'lock', **kw)
     return a, twin, run, csv
 
@@ -249,7 +250,7 @@ def test_reextract_closes_legacy_hours_slots(env, monkeypatch):
         assert run()[1] == 'ok'
     old = hours_facts(twin)
     assert len(old) == 3
-    ctx = stages.Ctx(twin, a.db, csv_path=csv, run_id='reextract')
+    ctx = stages.Ctx(twin, a.db, csv_path=csv, snippets_path=csv.with_name('snippets.jsonl'), run_id='reextract')
     stages.reextract(ctx)
     assert all(twin.execute('SELECT effective_to FROM facts WHERE fact_id=?', (r['fact_id'],)).fetchone()[0] for r in old)
     assert not twin.execute("SELECT 1 FROM conflicts WHERE state='open'").fetchone()

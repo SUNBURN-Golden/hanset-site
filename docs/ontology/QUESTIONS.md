@@ -63,18 +63,40 @@ Run Q1: `python3 -m hanset_twin ask --date YYYY-MM-DD`. Summary: `python3 -m han
   "cold bath(s)", 냉탕 and "cold plunge" give `cold_plunge.exists=true` while "cold shower" does not;
   nothing infers `rapid_cold_plunge` unless an explicit rapid-plunge name and presence/absence cue are stated.
 
+## Official page snippets
+
+The twin reads operator-curated `data/verified/official_snippets.jsonl` during `run` and `reextract`.
+Use `--snippets PATH` on both commands to select another file. Use the exact `saunas.csv` or registered
+active-store branch name. Copy up to 240 characters verbatim from its own official page and record the source URL, `checked_at`
+in `YYYY-MM-DD` format, and the SHA-256 of the normalized page text. Omit phone numbers and personal
+data. Do not scrape Instagram or Naver. The twin rejects URLs from these platforms and Korean news
+sites. See the [verified feeds README](../../data/verified/README.md#official-page-snippets-for-the-twin)
+for the input fields.
+
+The twin groups quotes by branch and canonical page URL and uses the latest verification date for
+the work item. Equivalent field values collapse within the group. Bath words from the same page
+form one list with the contributing line numbers in its evidence locator.
+
+Explicit deterministic rule matches can close required-slot placeholders with `evidence_found`.
+The branch's own domain gives `fact` status. Other eligible domains give `source_claim` status.
+The evidence locator records the file, line, page hash, verification date, and rule offsets. Ambiguous
+matches go to review. An omitted mention gives no evidence. The twin reads the local file without
+fetching pages or calling a model.
+
+Run `reextract` after editing or removing snippets to apply the current file and close withdrawn
+evidence in the history. A missing file is treated as empty.
+
 ## Re-extraction after a rule change
 
 `change_detect`/`extract` only process *changed* items, so new rules never reach an existing DB by
 themselves. After changing the deterministic rules (classifier or `fields.py`), run once:
 
 ```bash
-python3 -m hanset_twin reextract [--twin-dir DIR] [--csv saunas.csv]
+python3 -m hanset_twin reextract [--twin-dir DIR] [--csv saunas.csv] [--snippets PATH]
 ```
 
-It re-runs extraction for `verified_csv` work items matching the supplied current CSV and, when the active store is available, every `active_store` work item through the current relevance gate, re-verifies the
+It re-runs extraction for `verified_csv` work items matching the supplied current CSV, the current official snippets, and, when the active store is available, every `active_store` work item through the current relevance gate. It re-verifies the
 re-derived candidates and applies them through the normal state machine: superseded open facts are
 **closed** (`value_change`, or `evidence_removed` when the new rules no longer produce the value)
-with `corrections` history — no fact row is ever deleted. Historical snapshots absent from the supplied CSV are not replayed or treated as withdrawn evidence. The extraction update is atomic and uses the current time for corrections. It is idempotent (a second run without
-rule changes only moves `last_confirmed_at`), refuses to run without the CSV file, and takes the
+with `corrections` history. Historical CSV snapshots remain in the history. The extraction update is atomic and uses the current time for corrections. Repeated runs with the same inputs and rules preserve fact periods. Re-extraction requires the CSV file and takes the
 same process lock as the daemon so it cannot race `run`.

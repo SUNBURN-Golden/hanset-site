@@ -5,6 +5,7 @@ from hanset_active.config import REPO_ROOT
 from hanset_active.util.timeutil import kst_now
 from .store import connect, open_active_readonly, DEFAULT_DIR, DEFAULT_ACTIVE
 from .daemon import run_once, AlreadyRunning, ProcessLock
+from .snippets import DEFAULT_SNIPPETS
 from .stages import Ctx, reextract as reextract_stage
 from . import report
 
@@ -14,13 +15,15 @@ def main(argv=None):
     p.add_argument('--twin-dir', default=str(DEFAULT_DIR))
     p.add_argument('--active-db', default=str(DEFAULT_ACTIVE))
     p.add_argument('--csv', default=str(REPO_ROOT / 'saunas.csv'))
+    p.add_argument('--snippets', default=str(DEFAULT_SNIPPETS))
     p.add_argument('--date', default=None)
     a = p.parse_args(argv)
     db = connect(Path(a.twin_dir) / 'twin.sqlite3')
     if a.cmd == 'run':
         active = open_active_readonly(a.active_db) if Path(a.active_db).exists() else None
         try:
-            run_id, state, stats = run_once(db, active, csv_path=a.csv, lock_path=Path(a.twin_dir) / 'daemon.lock')
+            run_id, state, stats = run_once(db, active, csv_path=a.csv, snippets_path=a.snippets,
+                                           lock_path=Path(a.twin_dir) / 'daemon.lock')
         except AlreadyRunning:
             print('already_running'); return 0
         print(json.dumps({'run_id': run_id, 'state': state, 'stats': stats}))
@@ -34,7 +37,7 @@ def main(argv=None):
             with ProcessLock(Path(a.twin_dir) / 'daemon.lock'):
                 db.execute('INSERT INTO daemon_runs VALUES (?,?,NULL,?,NULL)',
                            (run_id, kst_now().isoformat(), 'running'))
-                result = reextract_stage(Ctx(db, active, csv_path=a.csv, run_id=run_id))
+                result = reextract_stage(Ctx(db, active, csv_path=a.csv, snippets_path=a.snippets, run_id=run_id))
                 db.execute("UPDATE daemon_runs SET finished_at=?, state='ok', stats=? WHERE run_id=?",
                            (kst_now().isoformat(), json.dumps(result), run_id))
         except AlreadyRunning:

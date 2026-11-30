@@ -22,9 +22,21 @@ def connect(path):
     db.execute('PRAGMA foreign_keys=ON')
     db.execute('CREATE TABLE IF NOT EXISTS schema_version(version TEXT PRIMARY KEY, applied_at TEXT)')
     for sql in sorted((Path(__file__).parent / 'migrations').glob('*.sql')):
-        if not db.execute('SELECT 1 FROM schema_version WHERE version=?', (sql.name,)).fetchone():
-            db.executescript('BEGIN IMMEDIATE;\n' + sql.read_text() +
-                f"\nINSERT INTO schema_version VALUES ('{sql.name}','{kst_now().isoformat()}');\nCOMMIT;")
+        if db.execute('SELECT 1 FROM schema_version WHERE version=?', (sql.name,)).fetchone():
+            continue
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute('SELECT 1 FROM schema_version WHERE version=?', (sql.name,)).fetchone():
+                continue
+            script = sql.read_text(encoding='utf-8')
+            start = 0
+            for index, char in enumerate(script):
+                if char == ';' and sqlite3.complete_statement(script[start:index + 1]):
+                    db.execute(script[start:index + 1])
+                    start = index + 1
+            if script[start:].strip():
+                db.execute(script[start:])
+            db.execute('INSERT INTO schema_version VALUES (?,?)', (sql.name, kst_now().isoformat()))
     return db
 
 def open_active_readonly(path):

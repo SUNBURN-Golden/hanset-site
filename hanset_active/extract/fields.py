@@ -1,7 +1,7 @@
 """Explicit bilingual field rules. Offsets refer to sanitized input text."""
 import re
 from ..util.pii import strip_pii
-VERSION = '1.10.0'
+VERSION = '1.11.0'
 # Shuttle/transport timetables are never opening hours.
 TRANSPORT_CUE = re.compile(r'운행|셔틀|픽업|배차|shuttle|\bbus\b|pick-?up', re.I)
 # Race/event timetables ("HYROX MEN 8:30 - 11:00", heats, waves) are not venue opening hours.
@@ -190,6 +190,8 @@ def extract(text: str, *, locator=None, ocr_confidence=None) -> list[dict]:
                 bath('열탕', m)
             else:
                 bath(_BATH_TOKEN.get(token,m[0].lower()),m)
+        for m in matches(r'냉\s*[·•/,]?\s*온탕|온\s*[·•/,]?\s*냉탕'):  # "냉온탕", "냉·온탕": both baths named
+            bath('냉탕',m); bath('온탕',m)
         for m in matches(r'(?<![\w.\-_])saunas?\s*\(\s*(?:dry|wet)\s*(?:\+|and|/)\s*(?:dry|wet)\s*\)'):
             if re.search(r'\bdry\b', m[0], re.I) and re.search(r'\bwet\b', m[0], re.I):
                 bath('건식',m); bath('습식',m)

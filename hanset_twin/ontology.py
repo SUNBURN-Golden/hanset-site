@@ -165,11 +165,14 @@ def ensure_placeholder(db, entity_id, attribute, at, clock=None):
         (fid, entity_id, attribute, slot, vhash(None), json.dumps({'reason': 'no_evidence'}), at, at, now_iso(clock)))
     return fid
 
-def apply_snapshot(db, entity_id, attribute, source_url, values, *, at, clock=None):
+def apply_snapshot(db, entity_id, attribute, source_url, values, *, at, clock=None, snippet_id=None):
     """values: list of dicts(value, unit, status, source_type, locator, quote, origin_ref).
     One snapshot = everything one source document says about one slot at time `at`.
-    Differences against the open period close the old facts and append new ones."""
+    Differences against the open period close the old facts and append new ones.
+    A curated snippet work item has its own scope so its evidence can be withdrawn independently."""
     slot = _slot(entity_id, attribute, source_url)
+    if snippet_id is not None:
+        slot = deterministic_id('snippet_slot', slot, snippet_id)
     by_hash = {}
     for v in values:
         by_hash.setdefault(vhash(dumps(v['value'])), v)
@@ -177,6 +180,11 @@ def apply_snapshot(db, entity_id, attribute, source_url, values, *, at, clock=No
         'SELECT * FROM facts WHERE slot_key=? AND effective_to IS NULL', (slot,))}
     new_hashes = set(by_hash) - set(open_rows)
     gone = set(open_rows) - set(by_hash)
+    revisions = {h for h in by_hash.keys() & open_rows.keys()
+                 if snippet_id is not None and (by_hash[h]['origin_ref'], by_hash[h]['status'])
+                 != (open_rows[h]['origin_ref'], open_rows[h]['status'])}
+    new_hashes |= revisions
+    gone |= revisions
     at = _bump(db, slot, at) if new_hashes else at
     created = []
     for h in sorted(new_hashes):
@@ -188,20 +196,23 @@ def apply_snapshot(db, entity_id, attribute, source_url, values, *, at, clock=No
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
             (fid, entity_id, attribute, slot, dumps(v['value']), h, v.get('unit'), v['status'], source_url, v['source_type'],
              dumps(v['locator']), (v.get('quote') or None) and v['quote'][:240], v['origin_ref'], v['collected_at'], at,
-             'internal_review_only' if v['source_type'] == 'verified_csv' else 'public_page_factual', retention, at, now_iso(clock)))
+             'internal_review_only' if v['source_type'] == 'verified_csv' else 'public_page_factual',
+             retention, at if snippet_id is None else v['collected_at'], now_iso(clock)))
         created.append(fid)
     successor = created[0] if len(created) == 1 else None
     for h in gone:
         old = open_rows[h]
-        reason = 'value_change' if by_hash else 'evidence_removed'
+        reason = 'value_change' if by_hash and h not in revisions else 'evidence_removed'
+        closed_at = max(at, old['effective_from'])
         db.execute('UPDATE facts SET effective_to=?, superseded_by=?, closed_reason=? WHERE fact_id=?',
-                   (at, successor, reason, old['fact_id']))
+                   (closed_at, successor, reason, old['fact_id']))
         for fid in created or [None]:
             db.execute('INSERT OR IGNORE INTO corrections VALUES (?,?,?,?,?,?,?)',
                        (deterministic_id('corr', old['fact_id'], fid), entity_id, attribute,
-                        old['fact_id'], fid, reason, at))
-    for h in set(by_hash) & set(open_rows):
-        db.execute('UPDATE facts SET last_confirmed_at=? WHERE fact_id=?', (at, open_rows[h]['fact_id']))
+                        old['fact_id'], fid, reason, closed_at))
+    for h in (by_hash.keys() & open_rows.keys()) - revisions:
+        db.execute('UPDATE facts SET last_confirmed_at=? WHERE fact_id=?',
+                   (at if snippet_id is None else by_hash[h]['collected_at'], open_rows[h]['fact_id']))
     if created:  # evidence arrived: close the unverified placeholder for this attribute
         for ph in db.execute("SELECT fact_id, effective_from FROM facts WHERE entity_id=? AND attribute=? AND status='unverified' AND effective_to IS NULL",
                              (entity_id, attribute)).fetchall():
@@ -216,7 +227,7 @@ def refresh_conflicts(db, clock=None):
     at = now_iso(clock)
     seen = set()
     rows = db.execute('''SELECT entity_id, attribute, json_group_array(fact_id) ids, count(DISTINCT value_hash) n,
-        count(DISTINCT slot_key) slots FROM facts WHERE effective_to IS NULL AND value_json IS NOT NULL
+        count(DISTINCT source_url) sources FROM facts WHERE effective_to IS NULL AND value_json IS NOT NULL
         GROUP BY entity_id, attribute HAVING n>1''').fetchall()
     for r in rows:
         ids = sorted(json.loads(r['ids']))
@@ -226,7 +237,7 @@ def refresh_conflicts(db, clock=None):
                 continue
         cid = deterministic_id('conflict', r['entity_id'], r['attribute'], ids)
         seen.add(cid)
-        reason = 'same_source_multiple_values' if r['slots'] == 1 else 'sources_disagree'
+        reason = 'same_source_multiple_values' if r['sources'] == 1 else 'sources_disagree'
         db.execute('INSERT OR IGNORE INTO conflicts VALUES (?,?,?,?,?,?,?,?)',
                    (cid, r['entity_id'], r['attribute'], json.dumps(ids), reason, 'open', at, at))
         if reason == 'same_source_multiple_values':
