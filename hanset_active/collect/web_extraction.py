@@ -73,33 +73,36 @@ def answer_batch(router, documents, *, split=True):
 
 
 def rule_claims(documents):
-    """Keep safe rule matches with quote spans in the sanitized page."""
+    """Return grounded matches and whether all rule matches could be kept."""
     claims = {}
+    complete = True
     credentials = secrets()
     for document in documents:
         piece, offset = document['text'], document['offset']
         for rule in fields.extract(piece):
             field, value, quote = rule['field'], rule['value'], rule['quote']
             if field not in FIELDS or rule['ambiguous'] or not valid_claim_value(field, value):
+                complete = False
                 continue
             value_json = stable_json(value)
             if not 0 < len(quote) <= 240 or evidence_rejection(quote + '\n' + value_json, credentials):
-                continue
-            identity = field, value_json
-            if identity in claims:
+                complete = False
                 continue
             start, end = rule['locator']['char_offsets']
             if not 0 <= start < end <= len(piece):
+                complete = False
                 continue
             for location in re.finditer(quote_pattern(quote), piece):
                 if location.start() <= start < end <= location.end():
-                    claims[identity] = {
+                    claims.setdefault((field, value_json), {
                         'field': field, 'value': value, 'quote': quote,
                         'locator': {'char_offsets': [offset + location.start(), offset + location.end()]},
                         'rule_id': rule['rule_id'], 'rules_version': rule['rule_version'],
-                    }
+                    })
                     break
-    return list(claims.values())
+            else:
+                complete = False
+    return list(claims.values()), complete
 
 
 class WebExtraction:
@@ -181,8 +184,8 @@ class WebExtraction:
 
     def _rules_fallback(self, row, documents, reason):
         try:
-            claims = rule_claims(documents)
-            self._commit(row, claims, disposition='rules_only', reason=reason)
+            claims, complete = rule_claims(documents)
+            self._commit(row, claims, disposition='rules_only', reason=reason, rules_complete=complete)
             return
         except (CollectError, sqlite3.Error, ValueError, TypeError, KeyError):
             self.rejections['rules_fallback_error'] = self.rejections.get('rules_fallback_error', 0) + 1
@@ -198,14 +201,15 @@ class WebExtraction:
         self.counts['pending'] += 1
         self.observe_page(row['url'], 'pending_extraction')
 
-    def _commit(self, row, claims, *, disposition='applied', reason=None):
+    def _commit(self, row, claims, *, disposition='applied', reason=None, rules_complete=True):
         stored_as, ids = record(
             self.db, kind='web', url=row['url'], text_hash=row['content_hash'],
             disposition=disposition, claims=claims, venue_id=row['venue_id'], venue_key=row['venue_key'],
             seen_at=row['seen_at'], clock=self.state.clock, requested_url=row['requested_url'],
             final_url=row['final_url'], authorization=row['source_authorization'], domains=row['domains'],
             hash_version=FULL_HASH_VERSION, testing=row['_testing'], facts_only=row.get('_facts_only', False),
-            identity_mode=row.get('identity_mode'), grant_scope=row.get('grant_scope'), parent_url=row.get('parent_url'))
+            identity_mode=row.get('identity_mode'), grant_scope=row.get('grant_scope'), parent_url=row.get('parent_url'),
+            rules_complete=rules_complete)
         if stored_as == 'binding_changed':
             self._pending(row, 'source_binding_changed')
             return

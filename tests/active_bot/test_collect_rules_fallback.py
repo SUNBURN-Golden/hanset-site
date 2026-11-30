@@ -18,6 +18,7 @@ from hanset_active.collect.store import (
     FULL_HASH_VERSION, connect, connect_readonly, digest, read_claims, recent_unchanged_web_targets,
     record, web_receipt,
 )
+from hanset_active.collect.targets import canonical_requested_url
 from hanset_active.db import connect as active_connect
 from hanset_active.util.timeutil import FakeClock, kst_now
 from tests.active_bot.test_collect_deepseek import KEY, Response, Session, _envelope, enable_qwen
@@ -169,7 +170,8 @@ def test_rule_adapter_locates_the_match_occurrence_and_filters_evidence(monkeypa
         return [row for row in extract(text) if row['locator']['char_offsets'][0] >= len(repeated)]
 
     monkeypatch.setattr(web_extraction.fields, 'extract', later_occurrence)
-    claims = web_extraction.rule_claims([{'text': piece, 'offset': offset}])
+    claims, complete = web_extraction.rule_claims([{'text': piece, 'offset': offset}])
+    assert not complete
     start = offset + len(repeated) + 1
     assert {claim['field'] for claim in claims} == {'bath_composition', 'cold_bath_temp_c'}
     assert all(claim['locator']['char_offsets'] == [start, start + len(repeated)] for claim in claims)
@@ -180,8 +182,12 @@ def test_rules_only_replay_and_upgrade_keep_claim_ids_and_candidate_links(case, 
     pages[url] += '\n샤워실 이용 가능'
     # Simulate a field being omitted by the older rule pass while present on the page.
     fallback = web_extraction.rule_claims
-    monkeypatch.setattr(web_extraction, 'rule_claims',
-                        lambda docs: [row for row in fallback(docs) if row['field'] != 'showers'])
+
+    def legacy_claims(documents):
+        claims, complete = fallback(documents)
+        return [claim for claim in claims if claim['field'] != 'showers'], complete
+
+    monkeypatch.setattr(web_extraction, 'rule_claims', legacy_claims)
     down = Session(Response(429, b'{}'))
     first = run_web(settings, targets_path=path, clock=clock, testing=True, qwen_session=down)
     assert first['counts']['claims'] == 4
@@ -319,14 +325,23 @@ def test_recovery_after_receipt_commit_with_no_runtime_index(case, monkeypatch):
         assert json.loads(db.execute('SELECT values_json FROM web_change_observations').fetchone()[0]) == []
 
 
-def test_record_rules_reconciliation_matrix(tmp_path):
+@pytest.fixture
+def rule_receipt():
     url = 'https://source.example.test/visit'
-    at = kst_now(FakeClock()).isoformat()
-    rule = web_extraction.rule_claims([{'text': '1일권 20,000원', 'offset': 0}])[0]
+    (rule,), complete = web_extraction.rule_claims([{'text': '1일권 20,000원', 'offset': 0}])
+    assert complete
+    return dict(kind='web', url=url, text_hash=digest('fixture'), venue_id='sample', venue_key='sample',
+                hash_version=FULL_HASH_VERSION, seen_at=kst_now(FakeClock()).isoformat(), claims=[rule],
+                disposition='rules_only')
+
+
+def test_record_rules_reconciliation_matrix(tmp_path, rule_receipt):
+    row = dict(rule_receipt)
+    rule, = row.pop('claims')
+    row.pop('disposition')
+    url = row['url']
     auth = {'source_identity': url, 'requested_url': url, 'final_url': url, 'target_fingerprint': digest(url)}
-    row = dict(kind='web', url=url, text_hash=digest('fixture'), venue_id='sample', venue_key='sample',
-               final_url=url, hash_version=FULL_HASH_VERSION, seen_at=at, authorization=auth,
-               domains=['example.test'])
+    row.update(final_url=url, authorization=auth, domains=['example.test'])
     with closing(connect(tmp_path / 'ig')) as db:
         assert record(db, **row, disposition='rules_only', claims=[]) == ('no_rule_claims', [])
         assert not db.execute('SELECT 1 FROM receipts').fetchone()
@@ -403,86 +418,184 @@ def test_same_content_reconciles_facts_only_hyrox_heats(case, monkeypatch, has_c
         assert all(page['disposition'] != 'rules_reconciled' for page in collect()['pages'])
 
 
-def test_new_content_with_no_rule_claims_supersedes_old_hours(case):
+@pytest.mark.parametrize('rejection', ('quote_mismatch', 'invalid_offsets', 'store_rejection'))
+def test_incomplete_rules_pass_keeps_all_older_claims(case, monkeypatch, rejection):
+    settings, path, url, pages, clock = case
+    pages[url] += '\n운영시간 06:00-22:00\n샤워실 이용 가능'
+    down = Session(Response(429, b'{}'))
+    fields = web_extraction.fields
+    extract = fields.extract
+    rule_claims = web_extraction.rule_claims
+
+    def collect():
+        return run_web(settings, targets_path=path, clock=clock, testing=True, qwen_session=down)
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(fields, 'VERSION', '1.9.0')
+        legacy.setattr(fields, 'extract', lambda text: [r for r in extract(text) if r['field'] != 'showers'])
+        assert collect()['counts']['claims'] == 5
+
+    def revised(text):
+        for rule in extract(text):
+            if rule['field'] == 'hours':
+                continue
+            if rule['field'] == 'price_day_pass' and rejection == 'quote_mismatch':
+                rule['quote'] = 'Missing fixture text'
+            if rule['field'] == 'price_day_pass' and rejection == 'invalid_offsets':
+                rule['locator'] = {'char_offsets': [-1, 2]}
+            yield rule
+
+    def rejected_at_write(documents):
+        claims, complete = rule_claims(documents)
+        assert complete
+        for claim in claims:
+            if claim['field'] == 'price_day_pass':
+                claim['quote'] = ''
+        return claims, complete
+
+    clock.sleep(86400)
+    with monkeypatch.context() as partial:
+        partial.setattr(fields, 'extract', revised)
+        if rejection == 'store_rejection':
+            partial.setattr(web_extraction, 'rule_claims', rejected_at_write)
+        assert collect()['counts']['claims'] == 1
+    with closing(connect_readonly(settings.data_dir)) as db:
+        assert {claim['field'] for claim in read_claims(db)} == {
+            'hours', 'price_day_pass', 'bath_composition', 'cold_bath_temp_c', 'tattoo_policy', 'showers',
+        }
+        assert not db.execute('SELECT 1 FROM claim_reconciliations').fetchone()
+        assert db.execute('SELECT rules_version FROM receipts').fetchone()[0] == '1.9.0'
+
+    clock.sleep(86400)
+    monkeypatch.setattr(fields, 'extract', lambda text: [r for r in extract(text) if r['field'] != 'hours'])
+    assert {'url': url, 'disposition': 'rules_reconciled'} in collect()['pages']
+    with closing(connect_readonly(settings.data_dir)) as db:
+        assert [tuple(r) for r in db.execute('''
+            SELECT c.field,x.disposition,x.reason FROM claim_reconciliations x JOIN claims c USING (claim_id)
+        ''')] == [('hours', 'superseded', 'rules_version_changed')]
+
+
+@pytest.mark.parametrize('has_claim', (False, True))
+def test_rules_revisit_keeps_earlier_receipts_live(case, has_claim):
     settings, path, url, pages, clock = case
     down = Session(Response(429, b'{}'))
     intro = 'Visitor information for the facilities. ' * 5
-    pages[url] = intro + '\n운영시간 06:00-22:00'
-    first = run_web(settings, targets_path=path, clock=clock, testing=True, qwen_session=down)
-    assert first['counts']['claims'] == 1
-    with closing(connect_readonly(settings.data_dir)) as db:
-        hours, = read_claims(db)
-        assert hours['field'] == 'hours'
-
+    opening_hours = intro + '\n운영시간 06:00-22:00'
+    pages[url] = opening_hours
+    assert run_web(settings, targets_path=path, clock=clock, testing=True,
+                   qwen_session=down)['counts']['claims'] == 1
     clock.sleep(86400)
-    pages[url] = intro + '\n시설 이용 안내'
+    pages[url] = intro + ('\n1일권 20,000원' if has_claim else '\n시설 이용 안내')
     second = run_web(settings, targets_path=path, clock=clock, testing=True, qwen_session=down)
-    assert second['counts']['claims'] == 0 and second['counts']['rules_fallback'] == 1
-    assert {'url': url, 'disposition': 'rules_only'} in second['pages']
+    assert second['counts']['claims'] == int(has_claim)
+    assert second['counts']['pending'] == int(not has_claim)
+    clock.sleep(86400)
+    pages[url] = opening_hours
+    assert run_web(settings, targets_path=path, clock=clock, testing=True,
+                   qwen_session=down)['counts']['unchanged'] == 1
     with closing(connect_readonly(settings.data_dir)) as db:
-        assert not read_claims(db)
-        original, = read_claims(db, include_superseded=True)
-        assert original['claim_id'] == hours['claim_id'] and original['superseded']
-        assert tuple(db.execute('''
-            SELECT x.extractor,x.reason,r.disposition,r.content_hash
-            FROM claim_reconciliations x JOIN receipts r ON r.receipt_id=x.source_receipt_id
-        ''').fetchone()) == ('rules', 'rules_newer_content', 'rules_only',
-                             digest(web_extraction.page_text(pages[url]).replace('\n', ' ')))
-
-
-def test_new_rules_content_uses_canonical_url_and_venue_binding(tmp_path):
-    url = 'https://source.example.test/visit'
-    rule = web_extraction.rule_claims([{'text': '운영시간 06:00-22:00', 'offset': 0}])[0]
-    row = dict(kind='web', url=url, text_hash=digest('old content'), claims=[rule],
-               venue_id='sample', venue_key='sample', seen_at='2026-11-23T04:15:00+09:00')
-    with closing(connect(tmp_path / 'ig')) as db:
-        _, [first] = record(db, **row, disposition='rules_only')
-        _, [model] = record(db, **(row | {'text_hash': digest('model content'),
-                                         'seen_at': '2026-11-23T05:00:00+09:00'}), disposition='applied')
-        _, [other_id] = record(db, **(row | {'venue_id': 'other', 'text_hash': digest('other id')}),
-                               disposition='rules_only')
-        _, [other_key] = record(db, **(row | {'venue_key': 'other', 'text_hash': digest('other key')}),
-                                disposition='rules_only')
-        _, [other_url] = record(db, **(row | {'url': url + '/other'}), disposition='rules_only')
+        assert {claim['field'] for claim in read_claims(db)} == (
+            {'hours', 'price_day_pass'} if has_claim else {'hours'})
+        assert db.execute('SELECT count(*) FROM receipts').fetchone()[0] == 1 + has_claim
         assert not db.execute('SELECT 1 FROM claim_reconciliations').fetchone()
 
-        updated = row | {'url': url + '/', 'text_hash': digest('new content'),
-                         'seen_at': '2026-11-23T06:00:00+09:00', 'claims': []}
-        assert record(db, **updated, disposition='rules_only') == ('rules_only', [])
-        assert record(db, **updated, disposition='rules_only') == ('duplicate', [])
-        assert {claim['claim_id'] for claim in read_claims(db)} == {model, other_id, other_key, other_url}
-        assert [tuple(r) for r in db.execute('''
-            SELECT x.claim_id,x.disposition,x.extractor,x.reason,r.requested_url,r.source_url
-            FROM claim_reconciliations x JOIN receipts r ON r.receipt_id=x.source_receipt_id
-        ''')] == [(first, 'superseded', 'rules', 'rules_newer_content', url, url + '/')]
 
-
-def test_rules_content_supersedes_only_strictly_earlier_observations(tmp_path):
-    rule = web_extraction.rule_claims([{'text': '운영시간 06:00-22:00', 'offset': 0}])[0]
-    row = dict(kind='web', url='https://source.example.test/visit', claims=[rule],
-               venue_id='sample', venue_key='sample', disposition='rules_only')
+def test_rules_never_supersede_model_confirmed_claims(tmp_path, monkeypatch, rule_receipt):
+    rule, = rule_receipt['claims']
+    row = rule_receipt | {'claims': [rule | {'rules_version': '1.9.0'}]}
+    monkeypatch.setattr(web_extraction.fields, 'VERSION', '1.10.0')
     with closing(connect(tmp_path / 'ig')) as db:
-        _, [first] = record(db, **row, text_hash=digest('first'), seen_at='2026-11-23T04:15:00+09:00')
-        _, [older] = record(db, **row, text_hash=digest('older'), seen_at='2026-11-22T19:14:59.999999+00:00')
-        assert {claim['claim_id'] for claim in read_claims(db)} == {first, older}
+        _, [claim_id] = record(db, **row)
+        assert record(db, **(row | {'disposition': 'applied'})) == ('applied', [])
+        assert record(db, **(row | {'claims': []})) == ('duplicate', [])
+        new_receipt = row | {'text_hash': digest('new content'), 'claims': [],
+                             'seen_at': '2026-11-24T04:15:00+09:00'}
+        assert record(db, **new_receipt) == ('no_rule_claims', [])
+        claim, = read_claims(db)
+        assert claim['claim_id'] == claim_id and claim['extraction_method'] == 'rules' and claim['model_confirmed']
+        assert [tuple(r) for r in db.execute('SELECT claim_id,disposition,extractor FROM claim_reconciliations')] == [
+            (claim_id, 'model_confirmed', 'model')]
 
-        _, [equal] = record(db, **row, text_hash=digest('equal'), seen_at='2026-11-22T19:15:00+00:00')
-        assert {claim['claim_id'] for claim in read_claims(db)} == {first, equal}
-        assert [tuple(r) for r in db.execute('SELECT claim_id,reason FROM claim_reconciliations')] == [
-            (older, 'rules_newer_content')]
+
+@pytest.mark.parametrize('encoded_separator', (False, True))
+def test_delayed_rules_commit_keeps_different_receipts_live(tmp_path, rule_receipt, encoded_separator):
+    url = rule_receipt['url'] + '/hours'
+    other_url = url.replace('/hours', '%2Fhours') if encoded_separator else url
+    assert canonical_requested_url(url) == canonical_requested_url(other_url)
+    row = rule_receipt | {'url': url}
+    with closing(connect(tmp_path / 'ig')) as db:
+        _, [first] = record(db, **(row | {'seen_at': '2026-11-23T03:15:00+09:00'}))
+        assert record(db, **(row | {'seen_at': '2026-11-23T05:15:00+09:00'})) == ('duplicate', [])
+        _, [delayed] = record(db, **(row | {'url': other_url, 'text_hash': digest('prior content'),
+                                           'seen_at': '2026-11-23T04:15:00+09:00'}))
+        assert {claim['claim_id'] for claim in read_claims(db)} == {first, delayed}
+        assert not db.execute('SELECT 1 FROM claim_reconciliations').fetchone()
 
 
-def test_reconciliation_schema_upgrade_and_readonly_report(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize('next_version', ('1.10.0', '1.11.0'))
+def test_reproduced_claim_is_restored(tmp_path, monkeypatch, rule_receipt, next_version):
+    fields = web_extraction.fields
+    rule, = rule_receipt['claims']
+    with closing(connect(tmp_path / 'ig')) as db:
+        _, [claim_id] = record(db, **(rule_receipt | {'claims': [rule | {'rules_version': '1.9.0'}]}))
+        monkeypatch.setattr(fields, 'VERSION', '1.10.0')
+        assert record(db, **(rule_receipt | {'claims': []})) == ('rules_reconciled', [])
+        assert not read_claims(db)
+
+        monkeypatch.setattr(fields, 'VERSION', next_version)
+        reproduced = rule_receipt | {'claims': [rule | {'rules_version': next_version}]}
+        assert record(db, **reproduced) == ('rules_reconciled', [])
+        assert record(db, **reproduced) == ('duplicate', [])
+        claim, = read_claims(db)
+        assert claim['claim_id'] == claim_id and claim['rules_version'] == '1.9.0'
+        assert claim['reconciliation'] == 'restored' and not claim['model_confirmed'] and not claim['superseded']
+        assert [tuple(r) for r in db.execute('''
+            SELECT claim_id,disposition,rules_version,reason FROM claim_reconciliations ORDER BY reconciliation_id
+        ''')] == [(claim_id, 'superseded', '1.10.0', 'rules_version_changed'),
+                  (claim_id, 'restored', next_version, 'rules_claim_reproduced')]
+
+
+def test_append_only_schema_upgrade_preserves_reconciliation_ids_and_reasons(tmp_path, monkeypatch, rule_receipt):
+    root = tmp_path / 'ig'
+    fields = web_extraction.fields
+    rule, = rule_receipt['claims']
+    with closing(connect(root)) as db:
+        _, [claim_id] = record(db, **(rule_receipt | {'claims': [rule | {'rules_version': '1.9.0'}]}))
+        monkeypatch.setattr(fields, 'VERSION', '1.10.0')
+        assert record(db, **(rule_receipt | {'claims': []})) == ('rules_reconciled', [])
+        schema = db.execute("SELECT sql FROM sqlite_master WHERE name='claim_reconciliations'").fetchone()[0]
+        # Recreate the earlier append-only layout, which did not accept restorations.
+        with db:
+            db.execute('ALTER TABLE claim_reconciliations RENAME TO rebuilt')
+            db.execute(schema.replace(",'restored'", ''))
+            db.execute('''INSERT INTO claim_reconciliations
+                SELECT 7,claim_id,disposition,at,source_receipt_id,extractor,rules_version,reason FROM rebuilt''')
+            db.execute('DROP TABLE rebuilt')
+
+    with closing(connect(root)) as db:
+        before = tuple(db.execute('SELECT * FROM claim_reconciliations').fetchone())
+        assert before[0] == 7 and before[-1] == 'rules_version_changed'
+        assert not read_claims(db)
+        assert record(db, **(rule_receipt | {'claims': [rule | {'rules_version': fields.VERSION}]})) == (
+            'rules_reconciled', [])
+        rows = [tuple(row) for row in db.execute('SELECT * FROM claim_reconciliations ORDER BY reconciliation_id')]
+        assert rows[0] == before
+        assert rows[1][:3] == (8, claim_id, 'restored')
+        assert not db.execute('PRAGMA foreign_key_check').fetchall()
+
+
+def test_reconciliation_schema_upgrade_and_readonly_report(tmp_path, monkeypatch, capsys, rule_receipt):
     root = tmp_path / 'ig'
     monkeypatch.setenv('HANSET_IG_DIR', str(root))
     monkeypatch.setenv('HANSET_DEEPSEEK_MODEL', 'irrelevant-to-review')
     assert main(['collect', 'reconcile-report']) == 0
     assert json.loads(capsys.readouterr().out)['live_claims'] == []
     assert not root.exists()
-    url = 'https://source.example.test/visit'
-    rule = web_extraction.rule_claims([{'text': '1일권 20,000원', 'offset': 0}])[0]
-    old = dict(kind='web', url=url, text_hash=digest('old'), venue_id='sample', venue_key='sample',
-               seen_at=kst_now(FakeClock()).isoformat(), claims=[rule | {'rules_version': '1.9.0'}])
+    old = dict(rule_receipt)
+    old.pop('disposition')
+    url = old['url']
+    rule, = old['claims']
+    old['claims'] = [rule | {'rules_version': '1.9.0'}]
     with closing(connect(root)) as db:
         _, [first] = record(db, **old, disposition='rules_only')
         _, [retired] = record(db, **(old | {'url': url + '/retired'}), disposition='rules_only')
@@ -551,8 +664,10 @@ def test_facts_only_rules_keep_grounding_and_do_not_reach_twin(case):
         with closing(connect_readonly(settings.data_dir)) as db:
             claims = read_claims(db)
             assert len(claims) == 4
-            expected = {claim['field']: claim for claim in web_extraction.rule_claims(
-                list(web_extraction.fragments(web_extraction.page_text(pages[url]))))}
+            rules, complete = web_extraction.rule_claims(
+                list(web_extraction.fragments(web_extraction.page_text(pages[url]))))
+            assert complete
+            expected = {claim['field']: claim for claim in rules}
             for claim in claims:
                 rule = expected[claim['field']]
                 assert claim['quote'] == '' and claim['source_url'] == url
