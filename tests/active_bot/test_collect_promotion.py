@@ -165,8 +165,7 @@ def test_duplicate_or_unapproved_sources_cannot_vote_twice(setup, variant):
     if variant == 'wrong_venue': rows[1]['venue_key'] = 'another'
     result = run_promote(settings, policy_path=policy(settings, *rows), clock=clock)
     assert result['state'] == 'ok' and result['fact_candidates'] == []
-    assert len(result['claims']) == (1 if variant == 'same_page' else 2)
-    assert len(persisted(settings)['claims']) == 2
+    assert len(result['claims']) == 2
     active_connect(settings.active_dir / 'active.sqlite3').close()
     (settings.data_dir / 'promotion_policy.json').write_bytes(policy(settings, *rows).read_bytes())
     result = run_web(settings, clock=clock, testing=True)
@@ -180,22 +179,18 @@ def test_conflicts_keep_revisions_and_rank_observed_instants_and_ties(setup):
     latest = add(settings, A, value={**HOURS, 'hours': '10:00-18:00'}, seen='2026-11-09T05:00:00+00:00', text_hash='revision')
     tied = add(settings, B, value=HOURS, seen='2026-11-09T14:00:00+09:00')
     invalid = add(settings, C, value=HOURS, seen='invalid')
-    stale_url = 'https://delta.test/hours'
-    stale = add(settings, stale_url, value=HOURS, seen='2026-01-01T12:00:00+09:00')
-    path = policy(settings, approval(A), approval(B), approval(stale_url))
-    result = run_promote(settings, policy_path=path, clock=clock)
+    result = run_promote(settings, policy_path=policy(settings, approval(A), approval(B)), clock=clock)
     conflict = result['conflicts'][0]
     assert conflict['state'] == '확인 필요' and conflict['date_basis'] == 'seen_at'
-    assert set(conflict['claim_ids']) == {stale, latest, tied, invalid}
-    assert old in {row[0] for row in persisted(settings)['claims']}
+    assert set(conflict['claim_ids']) == {old, latest, tied, invalid}
     assert set(conflict['newest_claim_ids']) == {latest, tied}
     observations = {item['claim_id']: item for item in conflict['observations']}
-    assert observations[stale]['freshness'] == '오래됨'
+    assert observations[old]['freshness'] == '오래됨'
     assert observations[invalid]['freshness'] == 'unranked' and observations[invalid]['is_newest'] is False
     assert result['fact_candidates'][0]['review_state'] == 'needs_confirmation'
     before = persisted(settings)
     clock.sleep(100 * 24 * 60 * 60)
-    repeated = run_promote(settings, policy_path=path, clock=clock)
+    repeated = run_promote(settings, policy_path=policy(settings, approval(A), approval(B)), clock=clock)
     assert repeated['changed_candidates'] == 0 and persisted(settings) == before
 
 
@@ -496,8 +491,7 @@ def test_already_complete_web_recovers_agreement_and_newer_conflict(setup, monke
     default.write_text('fixture-private-invalid-policy')
     assert web()['promotion'] == {'reason': 'promotion_policy_invalid'}
     assert persisted(settings)['fact_candidates'] == []
-    extra = 'https://delta.test/hours'
-    path = policy(settings, approval(A), approval(B), approval(extra))
+    path = policy(settings, approval(A), approval(B))
     monkeypatch.setenv('HANSET_COLLECT_PROMOTION_POLICY', str(path))
     recovered = web()
     assert recovered['state'] == 'already_complete'
@@ -507,7 +501,6 @@ def test_already_complete_web_recovers_agreement_and_newer_conflict(setup, monke
     assert web()['promotion'] == {'reason': 'ok', 'changed_candidates': 0}
     assert persisted(settings) == snapshot and len(answer.calls) == 1
 
-    add(settings, extra)
     later = add(settings, B, value={**HOURS, 'hours': '10:00-18:00'}, seen='2026-11-10T10:00:00+09:00')
     assert web()['promotion'] == {'reason': 'ok', 'changed_candidates': 1}
     report = run_report(settings, policy_path=path, clock=clock)

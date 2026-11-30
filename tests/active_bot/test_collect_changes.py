@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from hanset_active.collect import changes, store as claim_store
+from hanset_active.collect import changes
 from hanset_active.collect.config import CollectSettings
 from hanset_active.collect.service import run_detect_changes, run_export_changes, run_report
 from hanset_active.collect.store import connect, connect_readonly, digest, read_claims, record
@@ -152,8 +152,7 @@ def test_detector_failure_is_pending_and_retry_exactly_once(store, monkeypatch):
         patch.setattr(changes, '_derive', fail)
         _, result = observe(db, value=FIXTURES['hours']['after'], day=2)
     assert result['reason'] == 'detector_error'
-    assert len(read_claims(db)) == 1 and events(db) == []
-    assert len(read_claims(db, include_superseded=True)) == 2
+    assert len(read_claims(db)) == 2 and events(db) == []
     assert changes.change_report(db)['pending_observations'] == 1
     assert changes.process_pending(db, [TARGET])['processed'] == 1
     assert len(events(db)) == 1
@@ -184,12 +183,10 @@ def test_bootstrap_exact_unambiguous_provenance_and_rebaseline(store):
     assert changes.change_report(db)['pending_observations'] == 0
 
 
-def test_ambiguous_bootstrap_waits_for_observation(store, monkeypatch):
+def test_ambiguous_bootstrap_waits_for_observation(store):
     db, _ = store
     observe(db, detect=False)
-    with monkeypatch.context() as legacy:
-        legacy.setattr(claim_store, '_supersede_other_receipts', lambda *_: None)
-        observe(db, value=FIXTURES['hours']['after'], day=2, detect=False)
+    observe(db, value=FIXTURES['hours']['after'], day=2, detect=False)
     db.execute("DELETE FROM web_change_metadata WHERE key='bootstrap_version'")
     db.commit()
     changes.bootstrap_baselines(db, [TARGET])

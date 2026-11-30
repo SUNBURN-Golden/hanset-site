@@ -123,12 +123,12 @@ Rules-only receipts defer change observations and baselines until model
 coverage. When a valid model pass arrives for the same source binding, it
 confirms matching claim IDs, adds any new claims, and supersedes omitted rule
 claims. A rules pass on unchanged content also supersedes omitted claims when
-the receipt was evaluated with an older rules version, including when the new
-pass yields zero claims. Matching claim IDs and their original extraction
-versions are preserved. A new content receipt supersedes earlier live claims
-for the same source kind, URL, and venue. If previously model-extracted
-content returns on the same source binding, its evidence resumes with the
-original claim IDs and confirmation dates.
+live claims on the rules-only receipt were extracted with an older rules
+version. Matching claim IDs and their original extraction versions are
+preserved. A rules-only commit of different web content supersedes live
+rules-extracted claims for the same canonical requested URL, venue ID, and
+venue key when those claims have a strictly earlier observation time. Both
+cases can record supersessions when the current pass yields zero claims.
 
 `python -m hanset_active collect reconcile-report` reads the local store and
 prints JSON with live counts grouped by extraction method and rules version,

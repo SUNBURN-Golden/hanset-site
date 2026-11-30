@@ -403,35 +403,73 @@ def test_same_content_reconciles_facts_only_hyrox_heats(case, monkeypatch, has_c
         assert all(page['disposition'] != 'rules_reconciled' for page in collect()['pages'])
 
 
-def test_new_content_retires_live_claims_from_the_same_source_and_venue(tmp_path):
-    url = 'https://hyrox.com/event/fixture'
-    at = kst_now(FakeClock()).isoformat()
-    rule = web_extraction.rule_claims([{'text': '1일권 20,000원', 'offset': 0}])[0]
-    row = dict(kind='web', url=url, text_hash=digest('fixture'), venue_id='sample',
-               venue_key='sample', seen_at=at, claims=[rule], source_type='third_party')
-    root = tmp_path / 'ig'
-    with closing(connect(root)) as db:
+def test_new_content_with_no_rule_claims_supersedes_old_hours(case):
+    settings, path, url, pages, clock = case
+    down = Session(Response(429, b'{}'))
+    intro = 'Visitor information for the facilities. ' * 5
+    pages[url] = intro + '\n운영시간 06:00-22:00'
+    first = run_web(settings, targets_path=path, clock=clock, testing=True, qwen_session=down)
+    assert first['counts']['claims'] == 1
+    with closing(connect_readonly(settings.data_dir)) as db:
+        hours, = read_claims(db)
+        assert hours['field'] == 'hours'
+
+    clock.sleep(86400)
+    pages[url] = intro + '\n시설 이용 안내'
+    second = run_web(settings, targets_path=path, clock=clock, testing=True, qwen_session=down)
+    assert second['counts']['claims'] == 0 and second['counts']['rules_fallback'] == 1
+    assert {'url': url, 'disposition': 'rules_only'} in second['pages']
+    with closing(connect_readonly(settings.data_dir)) as db:
+        assert not read_claims(db)
+        original, = read_claims(db, include_superseded=True)
+        assert original['claim_id'] == hours['claim_id'] and original['superseded']
+        assert tuple(db.execute('''
+            SELECT x.extractor,x.reason,r.disposition,r.content_hash
+            FROM claim_reconciliations x JOIN receipts r ON r.receipt_id=x.source_receipt_id
+        ''').fetchone()) == ('rules', 'rules_newer_content', 'rules_only',
+                             digest(web_extraction.page_text(pages[url]).replace('\n', ' ')))
+
+
+def test_new_rules_content_uses_canonical_url_and_venue_binding(tmp_path):
+    url = 'https://source.example.test/visit'
+    rule = web_extraction.rule_claims([{'text': '운영시간 06:00-22:00', 'offset': 0}])[0]
+    row = dict(kind='web', url=url, text_hash=digest('old content'), claims=[rule],
+               venue_id='sample', venue_key='sample', seen_at='2026-11-23T04:15:00+09:00')
+    with closing(connect(tmp_path / 'ig')) as db:
         _, [first] = record(db, **row, disposition='rules_only')
-        assert record(db, **row, disposition='applied') == ('applied', [])
-        _, [other_venue] = record(db, **(row | {'venue_id': 'other', 'venue_key': 'other',
-                                               'text_hash': digest('other')}), disposition='applied')
-        _, [other_url] = record(db, **(row | {'url': url + '/other'}), disposition='applied')
-        updated = row | {'text_hash': digest('new content')}
-        _, [latest] = record(db, **updated, disposition='applied')
-        assert {claim['claim_id'] for claim in read_claims(db)} == {latest, other_venue, other_url}
-        assert {claim['claim_id'] for claim in read_claims(db, include_superseded=True)} == {
-            first, latest, other_venue, other_url}
+        _, [model] = record(db, **(row | {'text_hash': digest('model content'),
+                                         'seen_at': '2026-11-23T05:00:00+09:00'}), disposition='applied')
+        _, [other_id] = record(db, **(row | {'venue_id': 'other', 'text_hash': digest('other id')}),
+                               disposition='rules_only')
+        _, [other_key] = record(db, **(row | {'venue_key': 'other', 'text_hash': digest('other key')}),
+                                disposition='rules_only')
+        _, [other_url] = record(db, **(row | {'url': url + '/other'}), disposition='rules_only')
+        assert not db.execute('SELECT 1 FROM claim_reconciliations').fetchone()
+
+        updated = row | {'url': url + '/', 'text_hash': digest('new content'),
+                         'seen_at': '2026-11-23T06:00:00+09:00', 'claims': []}
+        assert record(db, **updated, disposition='rules_only') == ('rules_only', [])
+        assert record(db, **updated, disposition='rules_only') == ('duplicate', [])
+        assert {claim['claim_id'] for claim in read_claims(db)} == {model, other_id, other_key, other_url}
         assert [tuple(r) for r in db.execute('''
-            SELECT disposition,reason FROM claim_reconciliations WHERE claim_id=? ORDER BY reconciliation_id
-        ''', (first,))] == [('model_confirmed', None), ('superseded', 'newer_content')]
-        assert record(db, **updated, disposition='applied') == ('duplicate', [])
-        assert record(db, **(updated | {'text_hash': digest('empty'), 'claims': []}),
-                      disposition='applied') == ('empty_extraction', [])
-        assert {claim['claim_id'] for claim in read_claims(db)} == {other_venue, other_url}
-        assert record(db, **(row | {'seen_at': '2026-11-30T07:00:00+09:00'}), disposition='applied') == ('duplicate', [])
-        claims = {claim['claim_id']: claim for claim in read_claims(db)}
-        assert claims.keys() == {first, other_venue, other_url}
-        assert claims[first]['confirmed_at'] == at
+            SELECT x.claim_id,x.disposition,x.extractor,x.reason,r.requested_url,r.source_url
+            FROM claim_reconciliations x JOIN receipts r ON r.receipt_id=x.source_receipt_id
+        ''')] == [(first, 'superseded', 'rules', 'rules_newer_content', url, url + '/')]
+
+
+def test_rules_content_supersedes_only_strictly_earlier_observations(tmp_path):
+    rule = web_extraction.rule_claims([{'text': '운영시간 06:00-22:00', 'offset': 0}])[0]
+    row = dict(kind='web', url='https://source.example.test/visit', claims=[rule],
+               venue_id='sample', venue_key='sample', disposition='rules_only')
+    with closing(connect(tmp_path / 'ig')) as db:
+        _, [first] = record(db, **row, text_hash=digest('first'), seen_at='2026-11-23T04:15:00+09:00')
+        _, [older] = record(db, **row, text_hash=digest('older'), seen_at='2026-11-22T19:14:59.999999+00:00')
+        assert {claim['claim_id'] for claim in read_claims(db)} == {first, older}
+
+        _, [equal] = record(db, **row, text_hash=digest('equal'), seen_at='2026-11-22T19:15:00+00:00')
+        assert {claim['claim_id'] for claim in read_claims(db)} == {first, equal}
+        assert [tuple(r) for r in db.execute('SELECT claim_id,reason FROM claim_reconciliations')] == [
+            (older, 'rules_newer_content')]
 
 
 def test_reconciliation_schema_upgrade_and_readonly_report(tmp_path, monkeypatch, capsys):
@@ -490,6 +528,12 @@ def test_reconciliation_schema_upgrade_and_readonly_report(tmp_path, monkeypatch
         assert record(db, **(old | {'claims': []}), disposition='rules_only') == ('rules_reconciled', [])
         assert {tuple(r) for r in db.execute('SELECT claim_id,extractor FROM claim_reconciliations')} == {
             (retired, 'model'), (first, 'rules')}
+        assert record(db, **old, disposition='applied') == ('applied', [])
+        assert [tuple(r) for r in db.execute('''
+            SELECT extractor,disposition FROM claim_reconciliations WHERE claim_id=? ORDER BY reconciliation_id
+        ''', (first,))] == [('rules', 'superseded'), ('model', 'model_confirmed')]
+        assert [claim['reconciliation'] for claim in read_claims(db) if claim['claim_id'] == first] == [
+            'model_confirmed']
         for statement in ('UPDATE claim_reconciliations SET at=at', 'DELETE FROM claim_reconciliations'):
             with pytest.raises(sqlite3.IntegrityError, match='immutable_reconciliation'), db:
                 db.execute(statement)
