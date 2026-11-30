@@ -243,7 +243,7 @@ def test_legacy_readonly_migration_and_nulls_untouched(setup):
     assert promoted['fact_candidates'] == [] and promoted['conflicts'][0]['state'] == '확인 필요'
     db = connect(settings.data_dir)
     row = tuple(db.execute("SELECT * FROM claims WHERE claim_id='legacy'").fetchone())
-    assert row[:len(before)] == before and row[len(before):] == (None,) * 6
+    assert row[:len(before)] == before and row[len(before):] == (None,) * 7
     assert db.execute('SELECT COUNT(*) FROM fact_candidates').fetchone()[0] == 0
     db.close()
 

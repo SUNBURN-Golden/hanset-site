@@ -40,6 +40,16 @@ def test_day_pass_cue_is_explicit_and_preserves_ambiguity():
     assert len(ambiguous) == 2 and all(row['ambiguous'] for row in ambiguous)
 
 
+@pytest.mark.parametrize('separator', [',', ';', '，', '；'])
+def test_race_cue_does_not_block_hours_in_a_separate_clause(separator):
+    text = f'HYROX classes by appointment{separator} sauna opening hours 06:00-22:00'
+    assert fields(text) == [('hours', {'hours': '06:00-22:00', 'scope': 'unspecified', 'facility': 'sauna'})]
+
+
+def test_hyrox_heat_is_not_opening_hours():
+    assert fields('HYROX MEN 8:30 - 11:00') == []
+
+
 @pytest.mark.parametrize('text,value', [
     ('Tattoos not admitted.', 'not_allowed'),
     ('문신·피부병 환자 출입금지', 'not_allowed'),
