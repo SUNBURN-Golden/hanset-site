@@ -30,16 +30,27 @@ def test_classify_branch_preserves_real_saunas():
     ('서울 스파는 어디? 주말 특집', None),
     ('서울 스파 세 곳! 주말 특집', None),
     ('Spa Page', WIKI),
-    ('강남 프리미엄 스파', 'https://www.discoverseoulpass.com/spa'),
-    ('Spa Page', 'https://english.visitseoul.net/spa'),
 ])
-def test_classify_article_and_portal_branches(name, website):
+def test_classify_article_branches(name, website):
     assert onto.classify_branch(name, website) == 'not_a_venue'
+
+
+@pytest.mark.parametrize('name,website', [
+    ('강남 프리미엄 스파', 'https://www.discoverseoulpass.com/app/main'),
+    ('Spa Page', 'https://english.visitseoul.net/spa'),
+    ('VOC Spa', 'https://www.klook.com/activity/1'),
+])
+def test_portal_website_alone_never_closes_a_branch(name, website):
+    # Real venues are often imported with a directory/portal URL; that alone is not evidence.
+    assert onto.classify_branch(name, website) is None
+
+
+def test_crossfit_affiliate_listing_is_not_sauna_not_article():
+    assert onto.classify_branch('CrossFit Hannam', 'https://www.crossfit.com/affiliate/123') == 'not_sauna'
 
 
 def test_daemon_seeds_required_slots_only_for_saunas(env):
     a, twin, run, _ = env
-    a.venue('portal', '강남 프리미엄 스파', 'https://www.discoverseoulpass.com/spa')
     a.venue('article', '서울 찜질방 추천 BEST 3, 추위를 녹이는 겨울 이색 데이트 장소', '')
     a.db.execute("UPDATE venues SET state='closed' WHERE venue_key='article'")
     a.db.commit()
@@ -52,7 +63,7 @@ def test_daemon_seeds_required_slots_only_for_saunas(env):
     assert [tuple(r) for r in rows] == [('Spa Lei', len(onto.REQUIRED_SLOTS))]
     report = summary(twin, date(2026, 11, 30))
     assert report['non_venue_branches'] == {
-        'count': 2, 'names': ['강남 프리미엄 스파', '서울 찜질방 추천 BEST 3, 추위를 녹이는 겨울 이색 데이트 장소'],
+        'count': 1, 'names': ['서울 찜질방 추천 BEST 3, 추위를 녹이는 겨울 이색 데이트 장소'],
     }
     assert report['q1_excluded_branches'] == ['CrossFit Hannam']
     assert report['q1']['branches'] == 1

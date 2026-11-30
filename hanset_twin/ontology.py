@@ -4,7 +4,6 @@ import re
 from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 from hanset_active.db import deterministic_id
-from hanset_active.extract.validation import portals
 from hanset_active.util.timeutil import kst_now
 from hanset_active.util.urls import registrable_domain
 from .store import dumps, vhash
@@ -51,8 +50,15 @@ _ARTICLE_TITLE = re.compile(
 )
 
 def classify_branch(name, website=None, *, directory_name_confirmed=False):
-    """Identify page titles and non-sauna businesses from branch metadata."""
+    """Identify page titles and non-sauna businesses from branch metadata.
+
+    Only unambiguous signals close evidence: an article/listicle title as the branch name, or an
+    encyclopedia article as the branch website. A portal or directory website alone is NOT enough
+    (real venues are often imported from directory listings), so it never closes claims here.
+    CrossFit gyms are checked first so an affiliate listing never turns a gym into 'not_a_venue'."""
     name = name or ''
+    if 'crossfit' in name.lower():
+        return 'not_sauna'
     if _ARTICLE_TITLE.search(name):
         return 'not_a_venue'
     if website:
@@ -62,17 +68,8 @@ def classify_branch(name, website=None, *, directory_name_confirmed=False):
             host = parsed.hostname
         except ValueError:
             host = None
-        if host:
-            domain = registrable_domain(host)
-            if domain in ('wikipedia.org', 'discoverseoulpass.com'):
-                return 'not_a_venue'
-            # Directory imports can use the directory root as a fallback website
-            # even when a venue-specific listing confirms the branch name.
-            directory_home = directory_name_confirmed and parsed.path in ('', '/') and not parsed.query
-            if domain in portals() and not directory_home:
-                return 'not_a_venue'
-    if 'crossfit' in name.lower():
-        return 'not_sauna'
+        if host and registrable_domain(host) == 'wikipedia.org':
+            return 'not_a_venue'
     return None
 
 def excluded_branches(db):
