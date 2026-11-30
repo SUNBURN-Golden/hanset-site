@@ -1,11 +1,13 @@
 import csv
 import json
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 
 from hanset_active.util.hashing import content_hash
+from hanset_active.util.timeutil import FakeClock
 from hanset_twin import snippets, stages, store
 from hanset_twin.cli import main
 from tests.twin.test_twin import CSV_HEAD, env, hours_facts  # noqa: F401 (fixture)
@@ -157,13 +159,48 @@ def test_snippet_source_classification(env, tmp_path, monkeypatch, website, sour
     assert fact['source_type'] == ('own_site' if status == 'fact' else 'third_party')
 
 
+@pytest.mark.parametrize('host', [
+    'veltra.com', 'www.booking.com', 'kr.agoda.com', 'klook.com', 'kr.trip.com', 'booking.naver.com',
+])
+def test_marketplace_website_never_grants_ownership(env, tmp_path, host):
+    _, db, run, csv_path = env
+    url = f'https://{host}/sauna'
+    write_branches(csv_path, {'name': BRANCH, 'website': url})
+    path = tmp_path / 'snippets.jsonl'
+    write_snippets(path, snippet(source_url=url))
+    assert run(snippets_path=path)[1] == 'ok'
+    if host == 'booking.naver.com':
+        assert db.execute("SELECT verdict_reason FROM candidates WHERE field='snippet'").fetchone()[0] == 'denied_source'
+        assert not hours_facts(db)
+    else:
+        (fact,) = hours_facts(db)
+        assert (fact['source_type'], fact['status']) == ('third_party', 'source_claim')
+
+
+@pytest.mark.parametrize('property_path, source_type', [
+    ('seoul-grand-hyatt-example/fitness', 'own_site'),
+    ('seoul-grand-hyatt-example-annex/fitness', 'third_party'),
+    ('other-property/fitness', 'third_party'),
+])
+def test_property_path_is_required_even_when_only_one_branch_uses_the_host(env, tmp_path, property_path, source_type):
+    _, db, run, csv_path = env
+    root = 'https://www.hyatt.com/en-US/hotel/south-korea/'
+    write_branches(csv_path, {'name': BRANCH, 'website': root + 'seoul-grand-hyatt-example'})
+    path = tmp_path / 'snippets.jsonl'
+    write_snippets(path, snippet(source_url=root + property_path))
+    assert run(snippets_path=path)[1] == 'ok'
+    (fact,) = hours_facts(db)
+    assert fact['source_type'] == source_type
+
+
 @pytest.mark.parametrize('branch, evidence_url, source_type', [
     ('Stay Omyo', 'https://www.harpersbazaar.co.kr/article/example', 'third_party'),
     ('Grand Josun Jeju', 'https://gjb.josunhotel.com/sauna', 'third_party'),
     ('Signiel Busan', 'https://LOTTEHOTEL.COM/busan-signiel', 'own_site'),
     ('Signiel Busan', 'https://lottehotel.com/busan-signiel/en/facilities/sauna', 'own_site'),
     ('Signiel Busan', 'https://lottehotel.com/busan-signiel-other/sauna', 'third_party'),
-    ('Lotte Hotel Jeju', 'https://lottehotel.com/busan-signiel', 'third_party'),
+    ('Lotte Hotel Jeju', 'https://lottehotel.com/busan-signiel', None),
+    ('Stay Omyo', 'https://lottehotel.com/busan-signiel', None),
 ])
 def test_hostname_and_shared_branch_path_determine_ownership(env, tmp_path, branch, evidence_url, source_type):
     active, db, run, csv_path = env
@@ -175,20 +212,28 @@ def test_hostname_and_shared_branch_path_determine_ownership(env, tmp_path, bran
     path = tmp_path / 'snippets.jsonl'
     write_snippets(path, snippet(branch=branch, source_url=evidence_url))
     assert run(snippets_path=path)[1] == 'ok'
+    if source_type is None:
+        assert not hours_facts(db)
+        assert tuple(db.execute("SELECT verdict, verdict_reason FROM candidates WHERE field='snippet'").fetchone()) == (
+            'rejected', 'other_branch_page')
+        return
     (fact,) = hours_facts(db)
     assert fact['source_type'] == source_type
     assert fact['status'] == ('fact' if source_type == 'own_site' else 'source_claim')
 
 
-@pytest.mark.parametrize('origin', ['csv', 'active'])
+@pytest.mark.parametrize('origin', ['csv', 'active', 'both'])
 def test_duplicate_branch_names_are_rejected(env, tmp_path, origin):
     active, db, run, csv_path = env
     if origin == 'csv':
         row = {'name': BRANCH, 'website': URL}
         write_branches(csv_path, row, row)
-    else:
+    elif origin == 'active':
         active.venue('first', BRANCH, URL)
         active.venue('second', BRANCH, 'https://other.example/sauna')
+    else:
+        write_branches(csv_path, {'name': BRANCH, 'website': URL})
+        active.venue('second', BRANCH, URL + '-annex')
     path = tmp_path / 'snippets.jsonl'
     write_snippets(path, snippet())
     assert run(snippets_path=path)[1] == 'ok'
@@ -197,8 +242,21 @@ def test_duplicate_branch_names_are_rejected(env, tmp_path, origin):
     assert not hours_facts(db)
 
 
+def test_matching_csv_and_active_websites_keep_the_csv_branch(env, tmp_path):
+    active, db, run, csv_path = env
+    write_branches(csv_path, {'name': BRANCH, 'website': URL})
+    active.venue('alpha', BRANCH, 'http://www.hotel-alpha.example/sauna/')
+    path = tmp_path / 'snippets.jsonl'
+    write_snippets(path, snippet())
+    assert run(snippets_path=path)[1] == 'ok'
+    assert tuple(db.execute("SELECT verdict, subject_ref FROM candidates WHERE field='hours'").fetchone()) == (
+        'accepted', 'csv:' + BRANCH)
+
+
 @pytest.mark.parametrize('personal_text', [
     '-'.join(('010', '0000', '0000')),
+    '-'.join(('010', '0000', '0000')) + '으로',
+    '-'.join(('02', '000', '0000')) + '에',
     '@'.join(('fixture', 'example.invalid')),
     'hanset@soulbound.co.kr',
     '담당자: 홍길동',
@@ -244,6 +302,56 @@ def test_snippet_rejections(env, tmp_path, overrides, reason):
     assert not db.execute("SELECT 1 FROM facts WHERE attribute IN ('open_hours','amount') AND value_json IS NOT NULL").fetchone()
 
 
+@pytest.mark.parametrize('change, reason', [
+    ({'negative': {'field': 'bath_presence'}}, 'unsupported_negative'),
+    ({'page_sha256': ''}, 'invalid_page_sha256'),
+    ({'quote': '냉탕은 제공하지 않습니다'}, None),
+])
+def test_run_withdraws_invalidated_bath_presence(env, tmp_path, change, reason):
+    _, db, run, csv_path = env
+    write_branches(csv_path, {'name': BRANCH, 'website': URL})
+    path = tmp_path / 'snippets.jsonl'
+    evidence = snippet('냉탕 제공')
+    write_snippets(path, evidence)
+    assert run(snippets_path=path)[1] == 'ok'
+    presence = """SELECT f.* FROM facts f JOIN entities e USING(entity_id)
+                  WHERE attribute='exists' AND kind='cold_plunge' AND status='fact'"""
+    (original,) = db.execute(presence).fetchall()
+    assert json.loads(original['value_json']) is True
+
+    write_snippets(path, {**evidence, **change})
+    clock = FakeClock(datetime.fromisoformat('2026-10-22T12:00:00+09:00'))
+    assert run(snippets_path=path, clock=clock)[1] == 'ok'
+    (closed,) = db.execute(presence).fetchall()
+    assert (closed['fact_id'], closed['effective_to'], closed['closed_reason']) == (
+        original['fact_id'], '2026-10-22T12:00:00+09:00', 'evidence_removed')
+    assert db.execute("SELECT 1 FROM facts WHERE entity_id=? AND attribute='exists' AND status='unverified' AND effective_to IS NULL",
+                      (closed['entity_id'],)).fetchone()
+    if reason:
+        assert db.execute("SELECT verdict_reason FROM candidates WHERE field='snippet'").fetchone()[0] == reason
+
+
+def test_run_refreshes_checked_at_and_locator_in_the_existing_period(env, tmp_path):
+    _, db, run, csv_path = env
+    write_branches(csv_path, {'name': BRANCH, 'website': URL})
+    path = tmp_path / 'snippets.jsonl'
+    evidence = snippet()
+    write_snippets(path, evidence)
+    assert run(snippets_path=path)[1] == 'ok'
+    (original,) = hours_facts(db)
+
+    evidence.update(checked_at='2026-10-21')
+    write_snippets(path, evidence)
+    assert run(snippets_path=path)[1] == 'ok'
+    (confirmed,) = hours_facts(db)
+    assert (confirmed['fact_id'], confirmed['effective_from'], confirmed['collected_at'], confirmed['effective_to']) == (
+        original['fact_id'], original['effective_from'], original['collected_at'], None)
+    assert confirmed['last_confirmed_at'] == '2026-10-21T00:00:00+09:00'
+    assert json.loads(confirmed['evidence_locator'])['checked_at'] == evidence['checked_at']
+    assert tuple(db.execute("SELECT observed_at, origin_ref FROM candidates WHERE field='hours'").fetchone()) == (
+        confirmed['last_confirmed_at'], confirmed['origin_ref'])
+
+
 def test_reextract_replaces_and_withdraws_snippet_evidence(env, tmp_path):
     _, db, run, csv_path = env
     write_branches(csv_path, {'name': BRANCH, 'website': URL, 'source_url': URL, 'notes': 'Sauna 06:00-22:00'})
@@ -254,13 +362,17 @@ def test_reextract_replaces_and_withdraws_snippet_evidence(env, tmp_path):
     assert run(snippets_path=path)[1] == 'ok'
     ctx = stages.Ctx(db, None, csv_path=csv_path, snippets_path=path, run_id='reextract')
     initial = db.execute("SELECT item_id FROM work_items WHERE origin='official_snippet'").fetchone()[0]
+    original = next(row for row in hours_facts(db) if row['status'] == 'fact')
 
     evidence.update(checked_at='2026-10-21')
     write_snippets(path, evidence, age)
     stages.reextract(ctx)
     assert [r[0] for r in db.execute("SELECT item_id FROM work_items WHERE origin='official_snippet'")] == [initial]
     revised = next(row for row in hours_facts(db) if row['status'] == 'fact' and row['effective_to'] is None)
-    assert revised['collected_at'] == revised['last_confirmed_at'] == '2026-10-21T00:00:00+09:00'
+    assert revised['fact_id'] == original['fact_id']
+    assert revised['collected_at'] == original['collected_at']
+    assert revised['last_confirmed_at'] == '2026-10-21T00:00:00+09:00'
+    assert json.loads(revised['evidence_locator'])['checked_at'] == '2026-10-21'
 
     write_snippets(path, snippet('Sauna 07:00-21:00'), age)
     stages.reextract(ctx)
@@ -289,12 +401,13 @@ def test_run_replacement_closes_slots_missing_from_new_quote(env, tmp_path, monk
 
     def fail_on_first_replacement(db, entity_id, attribute, source_url, values, **kwargs):
         nonlocal withdrawals
-        if kwargs.get('snippet_id') and attribute == 'open_hours':
-            if not values:
-                assert db.execute('SELECT effective_to FROM facts WHERE fact_id=?', (initial['open_hours'],)).fetchone()[0] is None
-                withdrawals += 1
-            elif withdrawals == 1:
-                raise RuntimeError('retry replacement after closing old snippet slots')
+        if kwargs.get('snippet_id') and attribute == 'open_hours' and not values:
+            assert db.execute('SELECT effective_to FROM facts WHERE fact_id=?', (initial['open_hours'],)).fetchone()[0] is None
+            withdrawals += 1
+            result = apply(db, entity_id, attribute, source_url, values, **kwargs)
+            if withdrawals == 1:
+                raise RuntimeError('retry replacement after closing an old snippet slot')
+            return result
         return apply(db, entity_id, attribute, source_url, values, **kwargs)
 
     monkeypatch.setattr(stages.onto, 'apply_snapshot', fail_on_first_replacement)
@@ -305,8 +418,26 @@ def test_run_replacement_closes_slots_missing_from_new_quote(env, tmp_path, monk
                 (fid, None, 'evidence_removed') for fid in initial.values()}
     assert {(row['source_type'], json.loads(row['value_json'])) for row in hours_facts(db) if row['effective_to'] is None} == {
         ('verified_csv', '06:00-22:00'), ('own_site', '07:00-21:00')}
+    old, replacement = [row for row in hours_facts(db) if row['source_type'] == 'own_site']
+    assert old['effective_to'] == replacement['effective_from'] == '2026-10-21T00:00:00+09:00'
     (age,) = db.execute("SELECT status FROM facts WHERE attribute='min_age' AND effective_to IS NULL").fetchall()
     assert age['status'] == 'unverified'
+
+
+def test_replacement_cannot_backdate_into_a_closed_period(env, tmp_path):
+    _, db, run, csv_path = env
+    write_branches(csv_path, {'name': BRANCH, 'website': URL})
+    path = tmp_path / 'snippets.jsonl'
+    clock = FakeClock(datetime.fromisoformat('2026-10-22T12:00:00+09:00'))
+    write_snippets(path, snippet())
+    assert run(snippets_path=path, clock=clock)[1] == 'ok'
+    write_snippets(path)
+    assert run(snippets_path=path, clock=clock)[1] == 'ok'
+    write_snippets(path, snippet('Sauna 07:00-21:00', checked_at='2026-10-21'))
+    clock.sleep(3600)
+    assert run(snippets_path=path, clock=clock)[1] == 'ok'
+    old, replacement = hours_facts(db)
+    assert old['effective_to'] == replacement['effective_from'] == '2026-10-22T12:00:00+09:00'
 
 
 @pytest.mark.parametrize('command', ['run', 'reextract'])
