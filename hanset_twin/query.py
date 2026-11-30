@@ -3,6 +3,7 @@
 import json
 import re
 from datetime import date, datetime
+from .ontology import excluded_branches
 
 ANSWERING = ('fact', 'source_claim')
 WEEKDAYS = {'mon': 0, 'tue': 1, 'wed': 2, 'thu': 3, 'fri': 4, 'sat': 5, 'sun': 6,
@@ -85,10 +86,11 @@ def _scope_applies(scope, d):
 
 def q_rapid_cold_foreigner_day_pass(db, today: date):
     """Q1: Which saunas have a rapid-cold plunge and let foreigners in on a day pass today?
-    Branches flagged non_sauna_branch_suspect are excluded (see q1_excluded); hours facts
+    Non-venues and branches flagged non_sauna_branch_suspect are excluded. Hours facts
     flagged maintenance_window_as_hours never count towards open_today."""
     out = []
     excluded = q1_excluded_branch_ids(db)
+    excluded.update(bid for bid, _, reason in excluded_branches(db) if reason == 'not_a_venue')
     flagged_hours = _open_issue_refs(db, 'maintenance_window_as_hours')
     for (bid,) in db.execute("SELECT entity_id FROM entities WHERE entity_type='branch' ORDER BY name").fetchall():
         if bid in excluded:

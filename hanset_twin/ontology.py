@@ -2,8 +2,10 @@
 import json
 import re
 from datetime import datetime, timedelta
+from urllib.parse import urlsplit
 from hanset_active.db import deterministic_id
 from hanset_active.util.timeutil import kst_now
+from hanset_active.util.urls import registrable_domain
 from .store import dumps, vhash
 
 ENTITY_TYPES = ('venue', 'branch', 'facility', 'price_plan', 'hours', 'usage_condition', 'program')
@@ -11,7 +13,7 @@ FACILITY_KINDS = ('dry_sauna', 'wet_sauna', 'sauna', 'kiln_sauna', 'cold_plunge'
                   'ice_bath', 'warm_bath', 'hot_bath', 'layout')
 BATH_WORDS = {'건식': 'dry_sauna', '습식': 'wet_sauna', '스팀': 'wet_sauna', '한증막': 'kiln_sauna',
               '냉탕': 'cold_plunge', '아이스배스': 'ice_bath', '온탕': 'warm_bath', '열탕': 'hot_bath'}
-# Every branch is expected to answer these slots; missing ones stay explicit 'unverified'.
+# Sauna branches are expected to answer these slots; missing ones stay explicit 'unverified'.
 REQUIRED_SLOTS = [
     ('facility', 'sauna', 'temperature_c'), ('facility', 'cold_plunge', 'temperature_c'),
     ('facility', 'rapid_cold_plunge', 'exists'), ('facility', 'warm_bath', 'exists'),
@@ -42,6 +44,52 @@ def add_alias(db, entity_id, alias, lang=None):
 def branch_key(name):
     """Normalisation that KEEPS branch tokens (지점/점/branch) so branches never collapse."""
     return re.sub(r'[^a-z0-9가-힣]', '', (name or '').casefold())
+
+_ARTICLE_TITLE = re.compile(
+    r'\bWikipedia\s*$|추천|\bBEST\s*\d+\b|[?？](?:\s|$)|(?:\S+\s+){2}\S+[!！](?:\s|$)', re.I
+)
+
+def classify_branch(name, website=None, *, directory_name_confirmed=False):
+    """Identify page titles and non-sauna businesses from branch metadata.
+
+    Only unambiguous signals close evidence: an article/listicle title as the branch name, or an
+    encyclopedia article as the branch website. A portal or directory website alone is NOT enough
+    (real venues are often imported from directory listings), so it never closes claims here.
+    CrossFit gyms are checked first so an affiliate listing never turns a gym into 'not_a_venue'."""
+    name = name or ''
+    if 'crossfit' in name.lower():
+        return 'not_sauna'
+    if _ARTICLE_TITLE.search(name):
+        return 'not_a_venue'
+    if website:
+        url = website.strip()
+        try:
+            parsed = urlsplit(url if '://' in url or url.startswith('//') else '//' + url)
+            host = parsed.hostname
+        except ValueError:
+            host = None
+        if host and registrable_domain(host) == 'wikipedia.org':
+            return 'not_a_venue'
+    return None
+
+def excluded_branches(db):
+    """Yield excluded branches using their originating metadata ahead of merged records."""
+    for bid, name, website, confirmed in db.execute('''
+        SELECT e.entity_id, e.name, (
+            SELECT c.website FROM candidate_branches c
+            WHERE c.branch_id=e.entity_id
+            ORDER BY CASE c.resolution WHEN 'csv_seed' THEN 0 WHEN 'new' THEN 1 ELSE 2 END,
+                     c.subject_ref LIMIT 1
+        ), EXISTS (
+            SELECT 1 FROM candidates c
+            WHERE c.branch_id=e.entity_id AND c.field='name' AND c.verdict='accepted'
+              AND c.source_type='official_directory' AND json_extract(c.value_json, '$')=e.name
+        )
+        FROM entities e WHERE e.entity_type='branch' ORDER BY e.name, e.entity_id
+    '''):
+        reason = classify_branch(name, website, directory_name_confirmed=confirmed)
+        if reason:
+            yield bid, name, reason
 
 def map_field(field, value):
     """Active-bot field -> list of (entity_type, kind, qualifiers, attribute, value, unit)."""
