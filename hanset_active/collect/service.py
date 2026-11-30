@@ -790,6 +790,21 @@ def run_report(settings, *, policy_path=None, clock=None):
         return _review_error('state_corrupt')
 
 
+def run_reconcile_report(settings):
+    from .store import connect_readonly, reconcile_report
+    try:
+        db = connect_readonly(settings.data_dir)
+        try:
+            return reconcile_report(db)
+        finally:
+            if db:
+                db.close()
+    except CollectError as error:
+        return {'state': 'error', 'reason': error.reason}
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return {'state': 'error', 'reason': 'state_corrupt'}
+
+
 def run_promote(settings, *, policy_path, dry_run=False, clock=None):
     """Explicit local review gate. Never touches active/twin state or sources."""
     from .promotion_policy import load_policy

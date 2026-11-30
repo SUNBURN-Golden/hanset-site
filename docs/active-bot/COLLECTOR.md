@@ -113,18 +113,30 @@ A rules-only commit stores only matched fields. Exact-authorized own-domain
 evidence follows the existing manual promotion policy. Third-party evidence
 stays `미확인` unless it meets the existing independent-agreement policy.
 `extraction_method` and `rules_version` on the claim record extractor
-provenance. Fields version 1.10.0 recognizes `1일권` and `타투` across the
-collector's model grounding, active evaluation and evidence validation, and
-twin CSV extraction.
+provenance. The opening-hours rules exclude HYROX heats, waves, and other
+race timetables within the same clause.
 
 `counts.rules_fallback` counts pages covered by rules in this invocation,
 including repeats. It is available in the run JSON and status. The run keeps
 the outage reason and remains `partial` even when `counts.pending` is zero.
 Rules-only receipts defer change observations and baselines until model
-coverage. When a valid model pass arrives for the same source binding, it
-confirms matching claim IDs, adds any new claims, and supersedes omitted rule
-claims. Superseded claims remain historical evidence and are excluded from
-current assessment and change detection. Daily `claims_new` metrics still use
+coverage. A model pass confirms matching claim IDs and adds any new claims
+for the same source binding. When every model quote is rejected, the page
+stays pending for retry. An omitted claim can be superseded by a complete
+rules-only pass with zero grounding rejections, the same receipt and source
+binding, and the exact input that produced the claim. The pass must use a
+version newer than the claim's original version and at least as recent as
+every pass that reproduced it, including partial passes. When rules reproduce
+a claim they previously superseded, the collector appends a restoration and
+keeps the claim ID and original extraction version. Each distinct receipt
+keeps its own evidence, including when a page revisits earlier content.
+
+`python -m hanset_active collect reconcile-report` reads the local store and
+prints JSON with live counts grouped by extraction method and rules version,
+plus the number of live rule claims whose original version differs from the
+current version. Superseded claims remain available as historical evidence and
+are excluded from current assessment, promotion, change detection, and daily
+`unverified_total`. Daily `claims_new` metrics still use
 the receipt creation date, so any new model claims on an upgraded receipt are
 attributed to the original rules day.
 

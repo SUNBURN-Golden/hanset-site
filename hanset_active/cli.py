@@ -58,6 +58,7 @@ def parser():
     modes.add_parser('status')
     report = modes.add_parser('report')
     report.add_argument('--policy', type=Path)
+    modes.add_parser('reconcile-report')
     promote = modes.add_parser('promote')
     promote.add_argument('--policy', type=Path, required=True)
     promote.add_argument('--dry-run', action='store_true')
@@ -120,7 +121,7 @@ def _collect_main(args):
     """Dispatch before the active collector opens its store for unrelated commands."""
     from .collect import CollectError
     from .collect.service import _review_error, load_settings, public_result, run_ingest, run_promote, run_report, run_status, run_web
-    review_command = args.collect_command in ('report', 'promote', 'detect-changes', 'export-changes')
+    review_command = args.collect_command in ('report', 'promote', 'detect-changes', 'export-changes', 'reconcile-report')
     try:
         options = {'active_dir': args.data_dir} if args.data_dir else {}
         if review_command:
@@ -143,9 +144,12 @@ def _collect_main(args):
                 result = run_export_changes(settings, as_of=args.as_of)
             print(json.dumps(result, ensure_ascii=False))
             return 0 if result.get('state') == 'ok' else 2
-        elif args.collect_command in ('report', 'promote'):
+        elif args.collect_command in ('report', 'promote', 'reconcile-report'):
             if args.collect_command == 'promote':
                 result = run_promote(settings, policy_path=args.policy, dry_run=args.dry_run)
+            elif args.collect_command == 'reconcile-report':
+                from .collect.service import run_reconcile_report
+                result = run_reconcile_report(settings)
             else:
                 result = run_report(settings, policy_path=args.policy)
             print(json.dumps(result, ensure_ascii=False))
