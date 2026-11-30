@@ -10,16 +10,22 @@ from hanset_active.util.timeutil import kst_now
 DEFAULT_DIR = Path(os.environ.get('HANSET_TWIN_DIR', '/workspace/hanset-data/twin'))
 DEFAULT_ACTIVE = Path(os.environ.get('HANSET_ACTIVE_DIR', '/workspace/hanset-data/active')) / 'active.sqlite3'
 
-def connect(path):
-    if str(path) != ':memory:':
+def connect(path, *, initialize=True):
+    location = str(path)
+    if location != ':memory:':
         resolved = Path(path).resolve()
         if REPO_ROOT in resolved.parents:
             raise ValueError('Twin database must be outside checkout')
-        resolved.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(str(path), timeout=30, isolation_level=None)
+        if initialize:
+            resolved.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            location = resolved.as_uri() + '?mode=rw'
+    db = sqlite3.connect(location, uri=not initialize, timeout=30, isolation_level=None)
     db.row_factory = sqlite3.Row
-    db.execute('PRAGMA journal_mode=WAL')
     db.execute('PRAGMA foreign_keys=ON')
+    if not initialize:
+        return db
+    db.execute('PRAGMA journal_mode=WAL')
     db.execute('CREATE TABLE IF NOT EXISTS schema_version(version TEXT PRIMARY KEY, applied_at TEXT)')
     for sql in sorted((Path(__file__).parent / 'migrations').glob('*.sql')):
         if db.execute('SELECT 1 FROM schema_version WHERE version=?', (sql.name,)).fetchone():

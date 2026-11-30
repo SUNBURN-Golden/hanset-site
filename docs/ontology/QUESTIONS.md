@@ -100,3 +100,21 @@ re-derived candidates and applies them through the normal state machine: superse
 **closed** (`value_change`, or `evidence_removed` when the new rules no longer produce the value)
 with `corrections` history. Historical CSV snapshots remain in the history. The extraction update is atomic and uses the current time for corrections. Repeated runs with the same inputs and rules preserve fact periods. Re-extraction requires the CSV file and takes the
 same process lock as the daemon so it cannot race `run`.
+
+## Purging closed branch facts
+
+Use `purge-closed` on an existing twin database to preview deletion counts for facts closed as
+`not_a_venue` or `not_applicable`. Pass one or both reasons. The JSON reports fact counts by
+reason, corrections to delete, and conflicts to delete or update. Add `--apply` to carry out the purge.
+
+```bash
+python3 -m hanset_twin --twin-dir DIR purge-closed --reason not_a_venue --reason not_applicable
+python3 -m hanset_twin --twin-dir DIR purge-closed --reason not_a_venue --reason not_applicable --apply
+```
+
+Both modes use `daemon.lock`. If a surviving fact points to a target via `superseded_by`, or an
+open conflict, review queue entry, or quality issue references a target, the command exits with a
+JSON error. Apply deletes corrections that reference targets and removes target IDs from resolved
+or obsolete conflicts, deleting conflicts left empty. It restores the original fact-deletion
+trigger and records the reasons and counts in `daemon_runs` in the same transaction. Branch entities
+and their source records remain available for reclassification.

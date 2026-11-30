@@ -23,7 +23,8 @@ superseded_by · closed_reason · rights (`public_page_factual` / `internal_revi
   **closes** the open period (`effective_to` = new `effective_from`, `superseded_by`, `corrections` row) and appends the new fact.
 - Same value re-observed → only `last_confirmed_at` moves.
 - Different sources disagreeing, or one page giving several values → `conflicts` (kept side by side for review; nothing overwritten).
-- Triggers: facts cannot be deleted, values cannot be edited, a closed period cannot be re-opened.
+- Triggers protect facts from deletion during normal operation, prevent editing values, and keep closed periods closed.
+  [Purge maintenance](QUESTIONS.md#purging-closed-branch-facts) covers two branch-classification closure reasons.
 - Missing required slots get an explicit `unverified` placeholder; evidence closes it (`evidence_found`).
 - Ambiguous extractions, unresolved subjects (article/list pages) and same-domain branch candidates go to `review_queue`.
 
