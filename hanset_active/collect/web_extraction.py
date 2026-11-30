@@ -151,7 +151,8 @@ class WebExtraction:
         if not documents:
             self._commit(row, [])
             return
-        page = {'row': row, 'documents': documents, 'remaining': len(documents), 'claims': [], 'errors': []}
+        page = {'row': row, 'documents': documents, 'remaining': len(documents), 'claims': [], 'errors': [],
+                'grounding_rejected': False}
         for document in documents:
             trial = [item for _, item in self.batch] + [document]
             if self.batch and not batches_fit(payload_items(trial)):
@@ -166,6 +167,8 @@ class WebExtraction:
         batch, self.batch = self.batch, []
         documents = [document for _, document in batch]
         for (page, _), (claims, dropped, error) in zip(batch, answer_batch(self.router, documents)):
+            if dropped:
+                page['grounding_rejected'] = True
             for reason in dropped:
                 self.rejections[reason] = self.rejections.get(reason, 0) + 1
             if error:
@@ -178,14 +181,18 @@ class WebExtraction:
                 if terminal:
                     self._pending(page['row'], terminal)
                 elif page['errors']:
-                    self._rules_fallback(page['row'], page['documents'], page['errors'][0])
+                    self._rules_fallback(page['row'], page['documents'], page['errors'][0],
+                                         grounding_rejected=page['grounding_rejected'])
                 else:
-                    self._commit(page['row'], page['claims'])
+                    self._commit(page['row'], page['claims'], grounding_rejected=page['grounding_rejected'])
 
-    def _rules_fallback(self, row, documents, reason):
+    def _rules_fallback(self, row, documents, reason, *, grounding_rejected):
         try:
             claims, complete = rule_claims(documents)
-            self._commit(row, claims, disposition='rules_only', reason=reason, rules_complete=complete)
+            # The receipt hash folds newlines. Rules use the exact fragment text and offsets.
+            input_hash = digest(stable_json(documents))
+            self._commit(row, claims, disposition='rules_only', reason=reason, rules_complete=complete,
+                         rules_input_hash=input_hash, grounding_rejected=grounding_rejected)
             return
         except (CollectError, sqlite3.Error, ValueError, TypeError, KeyError):
             self.rejections['rules_fallback_error'] = self.rejections.get('rules_fallback_error', 0) + 1
@@ -201,7 +208,8 @@ class WebExtraction:
         self.counts['pending'] += 1
         self.observe_page(row['url'], 'pending_extraction')
 
-    def _commit(self, row, claims, *, disposition='applied', reason=None, rules_complete=True):
+    def _commit(self, row, claims, *, disposition='applied', reason=None, rules_complete=True,
+                rules_input_hash=None, grounding_rejected=False):
         stored_as, ids = record(
             self.db, kind='web', url=row['url'], text_hash=row['content_hash'],
             disposition=disposition, claims=claims, venue_id=row['venue_id'], venue_key=row['venue_key'],
@@ -209,9 +217,12 @@ class WebExtraction:
             final_url=row['final_url'], authorization=row['source_authorization'], domains=row['domains'],
             hash_version=FULL_HASH_VERSION, testing=row['_testing'], facts_only=row.get('_facts_only', False),
             identity_mode=row.get('identity_mode'), grant_scope=row.get('grant_scope'), parent_url=row.get('parent_url'),
-            rules_complete=rules_complete)
+            rules_complete=rules_complete, rules_input_hash=rules_input_hash, grounding_rejected=grounding_rejected)
         if stored_as == 'binding_changed':
             self._pending(row, 'source_binding_changed')
+            return
+        if stored_as == 'pending_extraction':
+            self._pending(row, 'model_grounding_rejected')
             return
         if stored_as == 'no_rule_claims' or (disposition == 'rules_only' and not claims and stored_as == 'duplicate'):
             self._pending(row, reason)

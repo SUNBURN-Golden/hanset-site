@@ -252,7 +252,7 @@ def _migrate(db):
     """Add metadata without relabeling existing claim evidence."""
     _add_columns(db, 'claims', {
         'evidence_origin': 'TEXT', 'evidence_role': 'TEXT', 'verbatim_source': 'INTEGER',
-        'locator_json': 'TEXT', 'extraction_method': 'TEXT', 'rules_version': 'TEXT',
+        'locator_json': 'TEXT', 'extraction_method': 'TEXT', 'rules_version': 'TEXT', 'rules_input_hash': 'TEXT',
     })
     new_receipt_keys = _add_columns(db, 'receipts', {
         'final_url': 'TEXT', 'authorization_json': 'TEXT', 'hash_version': 'TEXT',
@@ -292,6 +292,10 @@ def _migrate(db):
         END
     ''')
     _migrate_reconciliations(db)
+    db.execute('''CREATE TABLE IF NOT EXISTS claim_rule_confirmations (
+        claim_id TEXT PRIMARY KEY REFERENCES claims(claim_id),
+        rules_version TEXT NOT NULL
+    )''')
 
 
 def _migrate_reconciliations(db):
@@ -310,6 +314,15 @@ def _migrate_reconciliations(db):
     db.execute(RECONCILIATION_INDEX)
     for trigger in RECONCILIATION_TRIGGERS:
         db.execute(trigger)
+    # Keep the audit row and restore any claim it still hides.
+    db.execute('''INSERT INTO claim_reconciliations
+        (claim_id,disposition,at,source_receipt_id,extractor,reason)
+        SELECT x.claim_id,'restored',?,c.receipt_id,'rules','legacy_cross_receipt_supersession'
+        FROM claim_reconciliations x JOIN claims c USING (claim_id)
+        WHERE x.disposition='superseded' AND x.reason='rules_newer_content'
+          AND NOT EXISTS (SELECT 1 FROM claim_reconciliations newer
+                          WHERE newer.claim_id=x.claim_id AND newer.reconciliation_id>x.reconciliation_id)
+    ''', (kst_now().isoformat(),))
 
 
 def _add_columns(db, table, columns):
@@ -575,30 +588,38 @@ def _older_rules_version(version, current):
             and tuple(map(int, version.split('.'))) < tuple(map(int, current.split('.'))))
 
 
-def _reconcile_rule_claims(db, receipt, kept, *, version, complete, seen_at):
+def _reconcile_rule_claims(db, receipt, kept, *, version, input_hash, complete, seen_at):
     """Reconcile this receipt's history and remove existing claim IDs from kept."""
-    # The last evaluation can be current even when reproduced claims keep their original versions.
-    checked_version = receipt['rules_version']
-    if version is None or _older_rules_version(version, checked_version):
+    if version is None:
         return False
+    checked_version = receipt['rules_version']
+    stale = _older_rules_version(version, checked_version)
     newer = checked_version is None or _older_rules_version(checked_version, version)
     complete_upgrade = newer and complete
     receipt_id = receipt['receipt_id']
     rows = db.execute('''
-        SELECT c.claim_id,c.rules_version,c.extraction_method,x.disposition,x.extractor FROM claims c
+        SELECT c.claim_id,c.rules_version,c.rules_input_hash,c.extraction_method,
+               x.disposition,x.extractor,p.rules_version AS confirmed_version FROM claims c
+        LEFT JOIN claim_rule_confirmations p ON p.claim_id=c.claim_id
         ''' + _LATEST_RECONCILIATION + '''
         WHERE c.receipt_id=?
     ''', (receipt_id,))
-    changes = []
-    for claim_id, original_version, method, disposition, extractor in rows:
+    changes, confirmations = [], []
+    for claim_id, original_version, original_input, method, disposition, extractor, confirmed_version in rows:
         reproduced = kept.pop(claim_id, None) is not None
         if method != 'rules':
             continue
-        if reproduced and disposition == 'superseded' and extractor == 'rules':
-            changes.append((claim_id, 'restored', seen_at, receipt_id, version, 'rules_claim_reproduced'))
-        elif (not reproduced and complete_upgrade and disposition in (None, 'restored')
-              and _older_rules_version(original_version, version)):
+        if reproduced:
+            if _older_rules_version(confirmed_version or original_version, version):
+                confirmations.append((claim_id, version))
+            if not stale and disposition == 'superseded' and extractor == 'rules':
+                changes.append((claim_id, 'restored', seen_at, receipt_id, version, 'rules_claim_reproduced'))
+        elif (complete and not stale and input_hash is not None and input_hash == original_input
+              and disposition in (None, 'restored') and _older_rules_version(original_version, version)
+              and not _older_rules_version(version, confirmed_version)):
             changes.append((claim_id, 'superseded', seen_at, receipt_id, version, 'rules_version_changed'))
+    db.executemany('''INSERT INTO claim_rule_confirmations (claim_id,rules_version) VALUES (?,?)
+        ON CONFLICT(claim_id) DO UPDATE SET rules_version=excluded.rules_version''', confirmations)
     db.executemany('''INSERT INTO claim_reconciliations
         (claim_id,disposition,at,source_receipt_id,extractor,rules_version,reason)
         VALUES (?,?,?,?,'rules',?,?)''', changes)
@@ -610,10 +631,11 @@ def _reconcile_rule_claims(db, receipt, kept, *, version, complete, seen_at):
 def record(db, *, kind, url, text_hash, disposition, claims, venue_id, venue_key, seen_at,
            clock=None, source_type=None, requested_url=None, final_url=None,
            authorization=None, domains=(), hash_version=None, testing=False, facts_only=False, identity_mode=None,
-           grant_scope=None, parent_url=None, rules_complete=True):
+           grant_scope=None, parent_url=None, rules_complete=True, rules_input_hash=None, grounding_rejected=False):
     """Store grounded evidence and return the disposition and newly inserted claim IDs."""
     credentials = secrets()
     if (kind not in ('web', 'instagram') or not _valid_hash(text_hash)
+            or (rules_input_hash is not None and not _valid_hash(rules_input_hash))
             or disposition not in ('applied', 'rules_only')):
         raise CollectError('runtime_error')
     if not venue_identity_safe(venue_id, venue_key, credentials):
@@ -662,13 +684,17 @@ def record(db, *, kind, url, text_hash, disposition, claims, venue_id, venue_key
             if (field not in FIELDS or (hash_version and not valid_claim_value(field, value))
                     or not 0 < len(quote) <= 240
                     or evidence_rejection(quote + '\n' + json.dumps(value, ensure_ascii=False), credentials)):
-                rules_complete = False
+                grounding_rejected = True
                 continue
             claim_id = deterministic_id('collector-claim', receipt_id, field, value)
             kept.setdefault(claim_id, claim)
         if rules_only and not kept and not existing:
             db.commit()
             return 'no_rule_claims', []
+        if kind == 'web' and not rules_only and grounding_rejected and not kept:
+            db.commit()
+            return 'pending_extraction', []
+        rules_complete = rules_complete and not grounding_rejected
         rules_version = None
         if reconcile_rules:
             versions = {claim['rules_version'] for claim in kept.values()} or {fields.VERSION}
@@ -680,7 +706,7 @@ def record(db, *, kind, url, text_hash, disposition, claims, venue_id, venue_key
         stored_as = disposition if kept or rules_only else 'empty_extraction'
         if existing and reconcile_rules:
             if not _reconcile_rule_claims(db, existing, kept, version=rules_version,
-                                          complete=rules_complete, seen_at=seen_at):
+                                          input_hash=rules_input_hash, complete=rules_complete, seen_at=seen_at):
                 db.commit()
                 return 'duplicate', []
             stored_as = 'rules_reconciled'
@@ -689,9 +715,8 @@ def record(db, *, kind, url, text_hash, disposition, claims, venue_id, venue_key
             db.executemany(
                 """INSERT INTO claim_reconciliations
                    (claim_id,disposition,at,source_receipt_id,extractor,rules_version)
-                   VALUES (?,?,?,?,'model',?)""",
-                [(claim_id, 'model_confirmed' if claim_id in kept else 'superseded', seen_at, receipt_id, version)
-                 for claim_id, version in prior])
+                   VALUES (?,'model_confirmed',?,?,'model',?)""",
+                [(claim_id, seen_at, receipt_id, version) for claim_id, version in prior if claim_id in kept])
             db.execute('UPDATE receipts SET disposition=? WHERE receipt_id=?', (stored_as, receipt_id))
             for claim_id, _ in prior:
                 kept.pop(claim_id, None)
@@ -724,13 +749,14 @@ def record(db, *, kind, url, text_hash, disposition, claims, venue_id, venue_key
                     claim_id, receipt_id, venue_id, venue_key, field, value_json, quote,
                     source_url, source_kind, source_type, status, rights, rule_id, seen_at,
                     content_hash, evidence_origin, evidence_role, verbatim_source, locator_json,
-                    extraction_method, rules_version
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    extraction_method, rules_version, rules_input_hash
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (claim_id, receipt_id, venue_id, venue_key, claim['field'],
                  json.dumps(claim['value'], ensure_ascii=False, sort_keys=True), '' if facts_only else claim['quote'],
                  url, kind, source_type, 'source_claim', 'internal_review_only', claim['rule_id'],
                  seen_at, text_hash, origin, role, verbatim, locator_json,
-                 'rules' if rules_only else 'model', claim['rules_version'] if rules_only else None))
+                 'rules' if rules_only else 'model', claim['rules_version'] if rules_only else None,
+                 rules_input_hash if reconcile_rules else None))
         db.commit()
         return stored_as, list(kept)
     except Exception:

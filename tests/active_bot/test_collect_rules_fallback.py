@@ -64,7 +64,7 @@ def test_reported_outage_commits_evidence_and_retains_retry(case, monkeypatch):
         for claim in claims:
             assert [claim[key] for key in ('extraction_method', 'rules_version', 'receipt_disposition',
                                           'evidence_origin', 'evidence_role', 'verbatim_source')] == [
-                'rules', '1.10.0', 'rules_only', 'web_verbatim', 'page_span', 1,
+                'rules', web_extraction.fields.VERSION, 'rules_only', 'web_verbatim', 'page_span', 1,
             ]
             assert claim['model_confirmed'] is False and not eligible(claim)
             start, end = claim['locator']['char_offsets']
@@ -218,16 +218,18 @@ def test_rules_only_replay_and_upgrade_keep_claim_ids_and_candidate_links(case, 
     answers = [
         {'field': 'price_day_pass', 'value': PRICE, 'quote': '1일권 20,000원'},
         {'field': 'showers', 'value': True, 'quote': '샤워실 이용 가능'},
+        {'field': 'tattoo_policy', 'value': 'not_allowed', 'quote': 'Tattoos not admitted'},
     ]
     model = WebModel(lambda items, _: _envelope({'items': [{'index': 0, 'claims': answers}]}))
     clock.sleep(91 * 86400)
     recovered = run_web(settings, targets_path=path, clock=clock, testing=True, qwen_session=model)
     assert recovered['success'] and recovered['collected'] and len(model.calls) == 1
     assert [recovered['counts'][key] for key in ('claims', 'committed', 'pending', 'rules_fallback')] == [1, 1, 0, 0]
+    assert recovered['rejections'] == {'quote_not_in_text': 1}
     with closing(connect_readonly(settings.data_dir)) as db:
         current = {claim['field']: claim for claim in read_claims(db)}
         historical = {claim['field']: claim for claim in read_claims(db, include_superseded=True)}
-        assert set(current) == {'price_day_pass', 'showers'} and len(historical) == 5
+        assert set(current) == originals.keys() | {'showers'} and current == historical
         assert {row['field']: tuple(row) for row in db.execute(
             "SELECT * FROM claims WHERE extraction_method='rules'")} == original_rows
         confirmed = current['price_day_pass']
@@ -235,9 +237,9 @@ def test_rules_only_replay_and_upgrade_keep_claim_ids_and_candidate_links(case, 
         assert confirmed['reconciliation'] == 'model_confirmed' and confirmed['model_confirmed']
         assert confirmed['extraction_method'] == 'rules' and eligible(confirmed)
         assert current['showers']['extraction_method'] == 'model' and current['showers']['model_confirmed']
-        omitted = historical['tattoo_policy']
+        omitted = current['tattoo_policy']
         assert omitted['claim_id'] == originals['tattoo_policy']['claim_id']
-        assert omitted['superseded'] and omitted['superseded_at'] == confirmed['confirmed_at']
+        assert omitted['reconciliation'] is None and not omitted['model_confirmed']
         assert not eligible(omitted)
         upgraded = tuple(db.execute('SELECT * FROM receipts').fetchone())
         assert upgraded[:4] == receipt[:4] and upgraded[4] == 'applied' and upgraded[5:] == receipt[5:]
@@ -259,6 +261,43 @@ def test_rules_only_replay_and_upgrade_keep_claim_ids_and_candidate_links(case, 
     clock.sleep(86400)
     cached = run_web(settings, targets_path=path, clock=clock, testing=True, qwen_session=model)
     assert cached['counts']['unchanged'] == 1 and len(model.calls) == 1
+
+
+@pytest.mark.parametrize('prior_rules', (False, True))
+def test_all_model_quotes_rejected_leaves_receipt_retryable(case, prior_rules):
+    settings, path, url, _, clock = case
+
+    def collect(session):
+        return run_web(settings, targets_path=path, clock=clock, testing=True, qwen_session=session)
+
+    if prior_rules:
+        assert collect(Session(Response(429, b'{}')))['counts']['claims'] == 4
+
+    def respond(_items, attempt):
+        quote = 'Day pass 20000 KRW' if attempt == 1 else '1일권 20,000원'
+        return _envelope({'items': [{'index': 0, 'claims': [
+            {'field': 'price_day_pass', 'value': PRICE, 'quote': quote},
+        ]}]})
+
+    model = WebModel(respond)
+    rejected = collect(model)
+    assert rejected['rejections'] == {'quote_not_in_text': 1}
+    assert {'url': url, 'disposition': 'pending_extraction'} in rejected['pages']
+    with closing(connect_readonly(settings.data_dir)) as db:
+        assert [row[0] for row in db.execute('SELECT disposition FROM receipts')] == (
+            ['rules_only'] if prior_rules else [])
+        assert len(read_claims(db)) == (4 if prior_rules else 0)
+        assert not db.execute('SELECT 1 FROM claim_reconciliations').fetchone()
+    with closing(sqlite3.connect(settings.active_dir / 'collect-runtime.sqlite3')) as db:
+        for table in ('extraction_cache', 'web_completions'):
+            assert not db.execute(f'SELECT 1 FROM {table}').fetchone()
+        assert db.execute('SELECT reason FROM extraction_retries').fetchone()[0] == 'model_grounding_rejected'
+
+    assert collect(model)['success'] and len(model.calls) == 2
+    with closing(connect_readonly(settings.data_dir)) as db:
+        claims = read_claims(db)
+        assert len(claims) == (4 if prior_rules else 1)
+        assert [claim['field'] for claim in claims if claim['model_confirmed']] == ['price_day_pass']
 
 
 def test_binding_change_does_not_upgrade_or_relabel_rule_claims(case):
@@ -319,9 +358,8 @@ def test_recovery_after_receipt_commit_with_no_runtime_index(case, monkeypatch):
     assert not result['collected'] and len(model.calls) == 1
     with closing(connect_readonly(settings.data_dir)) as db:
         assert db.execute('SELECT disposition FROM receipts').fetchone()[0] == 'empty_extraction'
-        assert not read_claims(db)
-        old = read_claims(db, include_superseded=True)
-        assert len(old) == 4 and all(claim['superseded'] for claim in old)
+        claims = read_claims(db)
+        assert len(claims) == 4 and all(claim['reconciliation'] is None for claim in claims)
         assert json.loads(db.execute('SELECT values_json FROM web_change_observations').fetchone()[0]) == []
 
 
@@ -332,7 +370,7 @@ def rule_receipt():
     assert complete
     return dict(kind='web', url=url, text_hash=digest('fixture'), venue_id='sample', venue_key='sample',
                 hash_version=FULL_HASH_VERSION, seen_at=kst_now(FakeClock()).isoformat(), claims=[rule],
-                disposition='rules_only')
+                disposition='rules_only', rules_input_hash=digest('1일권 20,000원'))
 
 
 def test_record_rules_reconciliation_matrix(tmp_path, rule_receipt):
@@ -475,6 +513,60 @@ def test_incomplete_rules_pass_keeps_all_older_claims(case, monkeypatch, rejecti
         ''')] == [('hours', 'superseded', 'rules_version_changed')]
 
 
+def test_same_receipt_with_different_rule_input_preserves_claims(case, monkeypatch):
+    settings, path, url, pages, clock = case
+    intro = 'Visitor information for the facilities. ' * 5
+    event = 'HYROX classes by appointment'
+    hours = '사우나 운영시간 06:00-22:00'
+    pages[url] = f'{intro}\n{event}\n{hours}'
+    down = Session(Response(429, b'{}'))
+
+    def collect():
+        return run_web(settings, targets_path=path, clock=clock, testing=True, qwen_session=down)
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(web_extraction.fields, 'VERSION', '1.9.0')
+        assert collect()['counts']['claims'] == 1
+
+    clock.sleep(86400)
+    pages[url] = f'{intro}\n{event} {hours}'
+    assert collect()['counts']['claims'] == 0
+    with closing(connect_readonly(settings.data_dir)) as db:
+        assert [claim['field'] for claim in read_claims(db)] == ['hours']
+        assert [row[0] for row in db.execute('SELECT rules_version FROM receipts')] == [web_extraction.fields.VERSION]
+        assert not db.execute('SELECT 1 FROM claim_reconciliations').fetchone()
+
+
+def test_delayed_complete_pass_respects_latest_partial_reproduction(tmp_path, monkeypatch, rule_receipt):
+    fields = web_extraction.fields
+    rule, = rule_receipt['claims']
+    with closing(connect(tmp_path / 'ig')) as db:
+        _, [claim_id] = record(db, **(rule_receipt | {'claims': [rule | {'rules_version': '1.9.0'}]}))
+        for version in ('1.12.0', '1.10.0'):
+            record(db, **(rule_receipt | {'claims': [rule | {'rules_version': version}]}), rules_complete=False)
+
+        monkeypatch.setattr(fields, 'VERSION', '1.11.0')
+        record(db, **(rule_receipt | {'claims': []}))
+        assert [claim['claim_id'] for claim in read_claims(db)] == [claim_id]
+
+        monkeypatch.setattr(fields, 'VERSION', '1.12.0')
+        assert record(db, **(rule_receipt | {'claims': []})) == ('rules_reconciled', [])
+        assert not read_claims(db)
+        assert [tuple(row) for row in db.execute('SELECT claim_id,rules_version FROM claim_reconciliations')] == [
+            (claim_id, '1.12.0')]
+
+
+def test_claim_without_original_rule_input_is_not_retired(tmp_path, monkeypatch, rule_receipt):
+    rule, = rule_receipt['claims']
+    with closing(connect(tmp_path / 'ig')) as db:
+        _, [claim_id] = record(db, **(rule_receipt | {
+            'claims': [rule | {'rules_version': '1.9.0'}], 'rules_input_hash': None,
+        }))
+        monkeypatch.setattr(web_extraction.fields, 'VERSION', '1.11.0')
+        record(db, **(rule_receipt | {'claims': []}))
+        assert [claim['claim_id'] for claim in read_claims(db)] == [claim_id]
+
+
 @pytest.mark.parametrize('has_claim', (False, True))
 def test_rules_revisit_keeps_earlier_receipts_live(case, has_claim):
     settings, path, url, pages, clock = case
@@ -584,6 +676,28 @@ def test_append_only_schema_upgrade_preserves_reconciliation_ids_and_reasons(tmp
         assert not db.execute('PRAGMA foreign_key_check').fetchall()
 
 
+def test_migration_restores_legacy_cross_receipt_supersession(tmp_path, rule_receipt):
+    root = tmp_path / 'ig'
+    with closing(connect(root)) as db:
+        _, [old] = record(db, **rule_receipt)
+        _, [new] = record(db, **(rule_receipt | {'text_hash': digest('new content')}))
+        receipts = dict(db.execute('SELECT claim_id,receipt_id FROM claims'))
+        with db:
+            db.execute('''INSERT INTO claim_reconciliations
+                (claim_id,disposition,at,source_receipt_id,extractor,rules_version,reason)
+                VALUES (?,'superseded',?,?,'rules','1.10.0','rules_newer_content')
+            ''', (old, rule_receipt['seen_at'], receipts[new]))
+        assert [claim['claim_id'] for claim in read_claims(db)] == [new]
+
+    for _ in range(2):
+        with closing(connect(root)) as db:
+            assert {claim['claim_id'] for claim in read_claims(db)} == {old, new}
+            assert [tuple(row) for row in db.execute('''
+                SELECT claim_id,disposition,source_receipt_id FROM claim_reconciliations ORDER BY reconciliation_id
+            ''')] == [(old, 'superseded', receipts[new]), (old, 'restored', receipts[old])]
+            assert not db.execute('PRAGMA foreign_key_check').fetchall()
+
+
 def test_reconciliation_schema_upgrade_and_readonly_report(tmp_path, monkeypatch, capsys, rule_receipt):
     root = tmp_path / 'ig'
     monkeypatch.setenv('HANSET_IG_DIR', str(root))
@@ -599,8 +713,12 @@ def test_reconciliation_schema_upgrade_and_readonly_report(tmp_path, monkeypatch
     with closing(connect(root)) as db:
         _, [first] = record(db, **old, disposition='rules_only')
         _, [retired] = record(db, **(old | {'url': url + '/retired'}), disposition='rules_only')
-        record(db, **(old | {'url': url + '/retired', 'claims': []}), disposition='applied')
         record(db, **(old | {'url': url + '/model'}), disposition='applied')
+        with db:
+            db.execute('''INSERT INTO claim_reconciliations
+                (claim_id,disposition,at,source_receipt_id,extractor,rules_version)
+                SELECT claim_id,'superseded',seen_at,receipt_id,'model',rules_version FROM claims WHERE claim_id=?
+            ''', (retired,))
         # Recreate the prior table layout with its model-only constraint and immutable triggers.
         db.executescript('''
             ALTER TABLE claim_reconciliations RENAME TO rebuilt;
