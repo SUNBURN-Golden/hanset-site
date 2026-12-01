@@ -1,6 +1,6 @@
 {
  "version": 1,
- "updated": "2026-10-26",
+ "updated": "2026-12-02",
  "events": [
   {
    "id": "seoul-wellness-travel-week-2026",
@@ -27,6 +27,18 @@
    "source_url": "https://www.setec.or.kr/front/schedule/view.do?sIdx=2259",
    "verified_on": "2026-10-26",
    "price_note": "Free. Oct 29–30 12:00–20:00, Oct 31 10:00–20:00. Marathon bib pickup."
+  },
+  {
+   "id": "hyrox-incheon-2027",
+   "title": "BYD HYROX Incheon",
+   "category": "hyrox",
+   "start": "2027-05-13",
+   "end": "2027-05-16",
+   "city": "Incheon",
+   "venue": "Songdo Convensia, Yeonsu-gu",
+   "official_url": "https://hyrox.com/event/hyrox-incheon/",
+   "source_url": "https://hyrox.com/find-my-race/",
+   "verified_on": "2026-12-02"
   }
  ]
 }
