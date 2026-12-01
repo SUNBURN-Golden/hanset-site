@@ -27,6 +27,9 @@ from .targets import derive_promoted_targets, derive_seed_targets, derive_target
 
 POLICY = 'gap-priority-v1'
 MAX_PLAN_BYTES = 512_000
+# Wall-clock bound for the read-only authorization snapshot (metrics, active and
+# seed-discovery admission). 3s stopped fitting once ~10k discovery seeds existed.
+BOUNDED_READ_SECONDS = 30
 INSTRUCTION = ('Rank only the supplied anonymous venue indices for evidence review. '
                'Prefer useful combinations of unresolved fields within each gap_count group. '
                'Invent nothing. Return only JSON with exactly one key: '
@@ -38,7 +41,7 @@ DIAGNOSTIC_CODES = frozenset({
     'plan_invalid', 'plan_symlink', 'targets_changed', 'removed_targets', 'unplanned_targets',
     'adhoc_targets_local_order', 'ig_window_passed', 'ig_halted_today', 'incomplete_discarded',
     'manual_identity_unmatched', 'manual_identity_ambiguous', 'derived_http_only',
-    'derived_domain_denied', 'derived_suppressed', 'derived_truncated',
+    'derived_domain_denied', 'derived_suppressed', 'derived_truncated', 'unsafe_identity_skipped',
 })
 RANK_REASONS = frozenset({
     'local', 'testing_local', 'model_ranked', 'decision_cached', 'fallback_no_candidates',
@@ -152,7 +155,7 @@ def _readonly(settings, *, bounded=False):
     db = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True,
                          timeout=0.25 if bounded else 5)
     if bounded:
-        deadline = monotonic() + 3
+        deadline = monotonic() + BOUNDED_READ_SECONDS
         db.set_progress_handler(lambda: monotonic() >= deadline, 1000)
     try:
         db.row_factory = sqlite3.Row
@@ -230,6 +233,11 @@ def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bo
                 manual, [t for t, _ in derived], disabled, ownership, notes, seeds=seed_targets,
                 promoted=derive_promoted_targets(promoted, testing=testing),
                 testing=testing, complete=True)
+            # A venue key the plan redaction would rewrite (e.g. a long mixed
+            # alphanumeric page title) would invalidate the whole daily plan.
+            safe = [t for t in authorization if _ident(t)]
+            notes['unsafe_identity_skipped'] += len(authorization) - len(safe)
+            authorization = safe
             notes['derived_truncated'] += max(0, len(authorization) - MAX_TARGETS)
             targets = authorization[:MAX_TARGETS]
         materialized = _snapshot_rows(db, targets, watchlist, now=now,
