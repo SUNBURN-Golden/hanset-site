@@ -895,8 +895,9 @@ def test_sunday_legacy_copy_and_closure_provenance(tmp_path, monkeypatch):
     assert compound.count(WEEKDAY_HOURS + '<small class="fact-source">Checked 2026.11.16') == 2
     assert WEEKDAY_HOURS + ' · Closed Sunday' not in compound
     _, _, branch_rows = sunday_markup(pages, 'fixture-branch')
+    branch_label = B.E("Citizens' Forest branch")
     for row in branch_rows:
-        assert f'<strong>{B.E("Citizens' Forest branch")}:</strong> {B.UNKNOWN}' in row
+        assert f'<strong>{branch_label}:</strong> {B.UNKNOWN}' in row
     for slug, label in (('fixture-reply', 'Sunday status'), ('fixture-conflict', 'Sunday status')):
         page = pages[f'/finder/{slug}/']
         assert page.count('<strong>Sunday:</strong>') == page.count('<th>Sunday</th>') == 1

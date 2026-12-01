@@ -1291,8 +1291,9 @@ def venue_sketch(v, cls="venue-sketch", lazy=True):
     """Hand-drawn venue illustration at static/venue-sketch/<venue_id>.(webp|svg|png); '' if none."""
     for ext in ("webp", "svg", "png"):
         if (SKETCH_DIR / f'{v["slug"]}.{ext}').exists():
+            loading_attr = ' loading="lazy"' if lazy else ''
             return (f'<img class="{cls}" src="/assets/venue-sketch/{v["slug"]}.{ext}" width="1200" height="900"'
-                    f'{" loading=\"lazy\"" if lazy else ""} decoding="async" alt="Hand-drawn illustration of {E(v["title"])}">')
+                    f'{loading_attr} decoding="async" alt="Hand-drawn illustration of {E(v["title"])}">')
     return ""
 
 def venue_contents(v, today, *, show_sunday=False):
@@ -1413,7 +1414,8 @@ def article_html(a):
         m = re.match(r"^Original post: (https://x\.com/\S+)$", blk)
         if m: parts.append(f'<p>Original post: <a href="{E(m.group(1))}" rel="noopener noreferrer">{E(m.group(1).split("//")[1])}</a></p>'); continue
         parts.append(f'<h2>{E(blk[4:].strip())}</h2>' if blk.startswith("### ") else f"<p>{cite(blk)}</p>")
-    summ = "".join(f"<li>{cite(re.sub(r'^\d+\.\s*', '', l.strip()))}</li>" for l in a["3줄 요약"].splitlines() if l.strip())
+    number_prefix = re.compile(r'^\d+\.\s*')
+    summ = "".join(f"<li>{cite(number_prefix.sub('', l.strip()))}</li>" for l in a["3줄 요약"].splitlines() if l.strip())
     refs = []
     for l in a["출처"].splitlines():
         m = re.match(r"^(\d+)\.\s*(.+)$", l.strip())
