@@ -424,6 +424,7 @@ def merge_targets(manual, derived, disabled, ownership, notes, *, seeds=(), prom
 
 def derive_promoted_targets(rows, *, testing=False):
     targets = {}
+    profile = None  # loaded once: thousands of promoted rows re-read the profile otherwise
     for row in rows:
         kind = row['matched_kind']
         if kind == 'venue':
@@ -454,7 +455,10 @@ def derive_promoted_targets(rows, *, testing=False):
             target['scope_domains'].add(domain)
             target['seed_urls'].add(url)
             target['discovery_urls'].add(url)
-        if row['official'] and official_site(url) and url not in target['official_urls']:
+        if row['official'] and url not in target['official_urls']:
+            profile = load_profile() if profile is None else profile
+            if not official_site(url, profile=profile):
+                continue
             target['domains'].add(domain)
             target['official_urls'].append(url)
     return list(targets.values())

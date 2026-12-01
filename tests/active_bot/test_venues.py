@@ -26,6 +26,9 @@ def test_empty_seed_freeze(bot):
     'Seed Spa A 추천', 'Seed Spa A ＢＥＳＴ', 'Seed Spa A top １０', 'Seed Spa A 어디',
     'Seed Spa A 총정리', 'Seed Spa A 후기', 'Seed Spa A？', 'Seed Spa A!',
     '  ３ 곳 Seed Spa A', '5선 Box B', 'Seed Spa A ' * 4 + '후기',
+    'Seed Spa A shootings - Wikipedia', 'Seed Spa A - 나무위키', 'Box B 2026 - Results & Rankings',
+    'Seed Spa A Tickets [2026] - Promos', '4 Example Hotels with a Sauna - Book at Example',
+    'Example Vacation Rentals with a Sauna', 'Seed Spa A Review: An Elevated Visit',
 ])
 def test_article_title_rejected_before_venue_alias_or_seed_writes(bot, name):
     db = bot.db
@@ -43,7 +46,8 @@ def test_article_title_rejected_before_venue_alias_or_seed_writes(bot, name):
 
 
 @pytest.mark.parametrize('name', ['Seed Spa A', 'Box B', 'Seed Spa A Wellness and Recreation Center',
-                                 'Bestwood Sauna', 'Top Floor Sauna', '24 Hours Spa'])
+                                 'Bestwood Sauna', 'Top Floor Sauna', '24 Hours Spa',
+                                 'Example Hotel Daegu', 'Results Fitness', 'Example Spa Land'])
 def test_venue_name_without_article_markers_is_kept(bot, name):
     assert not is_article_title(name)
     assert upsert_venue(bot.db, name)

@@ -20,7 +20,10 @@ def normalize_name(name):
 def seed_target_identity(normalized_name, domain):
     return 'seed:' + str(uuid5(NAMESPACE_URL, f'hanset-collector-seed:{normalized_name}:{domain}'))
 
-_ARTICLE_TITLE = re.compile(r'추천|어디|총정리|후기|[?!]|\bbest\b|\btop\s*\d+|^\d+\s*(?:곳|선)')
+_ARTICLE_TITLE = re.compile(r'추천|어디|총정리|후기|[?!]|\bbest\b|\btop\s*\d+|^\d+\s*(?:곳|선)'
+                            # encyclopedia, booking/OTA and race-result page titles are not venues
+                            r'|wikipedia|위키백과|나무위키|\bresults?\s*(?:&|and)\s*rankings?\b'
+                            r'|\btickets?\s*\[|\bvacation rentals?\b|\bhotels?\s+with\s+an?\b|\bbook\s+at\b|\breview:')
 
 
 def is_article_title(name):

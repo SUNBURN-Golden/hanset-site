@@ -413,3 +413,28 @@ def test_derivation_orders_by_projected_gap_count_and_preserves_manual_urls(env)
     merged = next(t for t in assembly(env)['targets'] if t['venue_id'] == less['venue_id'])
     assert merged['urls'][:2] == less['urls'] + extra['urls']
     assert merged['domains'] == less['domains'] | extra['domains']
+
+
+def test_redaction_unsafe_venue_key_is_skipped_not_plan_invalid(env):
+    # A long mixed alphanumeric key looks like a token to plan redaction; one
+    # such venue must not invalidate the whole daily plan (2026-11-29 regression).
+    settings, clock, db = env
+    good = eligible(db, 1, website='https://venue1.example/hours')
+    bad = eligible(db, 2, website='https://venue2.example/hours')
+    unsafe_key = 'examplefixturevenuepagetitle2026registration::'
+    with db:
+        db.execute('UPDATE venues SET venue_key=? WHERE venue_id=?', (unsafe_key, bad['venue_id']))
+    result = assembly(env)
+    assert [t['venue_id'] for t in result['targets']] == [good['venue_id']]
+    assert all(t['venue_key'] != unsafe_key for t in result['authorization'])
+    assert codes(result)['unsafe_identity_skipped'] == 1
+    outcome = run_plan(settings, clock=clock, ranking='local', testing=True)
+    assert outcome['state'] == 'done', outcome
+    plan = json.loads((settings.data_dir / 'plans' / (outcome['day'] + '.json')).read_text())
+    assert validate_plan(plan, outcome['day'])
+    assert {'code': 'unsafe_identity_skipped', 'count': 1} in plan['diagnostics']
+
+
+def test_bounded_snapshot_allows_large_seed_sets():
+    # 3s aborted every bounded read once ~10k discovery seeds existed (2026-12-02).
+    assert planning.BOUNDED_READ_SECONDS >= 30
