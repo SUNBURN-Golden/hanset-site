@@ -5,7 +5,7 @@ from dataclasses import replace
 import sqlite3
 from uuid import uuid4
 
-from . import checkpoints, datago
+from . import checkpoints, datago, listings
 from .candidates import Candidates, Observation, TRANSITIONS
 from .search import Tavily
 from .web_seeds import WebSeeds
@@ -154,6 +154,8 @@ def _run(settings, db, selected, max_calls, clock, session, tavily_transport, lo
         fetcher.session.close()
         fetcher.session = session
     try:
+        # Before indexing: listing sites must not seed official worldwide venues.
+        listings.refresh(db, fetcher.clock)
         store = Candidates(db, fetcher.clock, profile=settings.profile, testing=settings.testing)
         next_heartbeat = fetcher.clock.monotonic() + 30
 

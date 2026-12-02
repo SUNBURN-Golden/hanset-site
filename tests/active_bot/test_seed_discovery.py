@@ -619,3 +619,56 @@ def test_declined_listing_keeps_official_evidence_internal(env, monkeypatch):
             ('own_site', 'internal_review_only')]
         assert not receipts.execute('SELECT 1 FROM web_change_observations').fetchone()
     assert not (settings.data_dir / 'watchlist-proposals.json').exists()
+
+
+def test_worldwide_listing_site_loses_official_seed_ownership(state, tmp_path, monkeypatch):
+    """A venue website on a worldwide listing domain must not seed every venue on earth."""
+    from hanset_active.discover import listings
+    settings, clock, db = state
+    approved = tmp_path / 'origins.json'
+    approved.write_text(json.dumps(['https://worldlist.test/']))
+    seed(db, approved_sources=approved, clock=clock)
+    local = 'https://worldlist.test/sauna/seoul-seed-spa'
+    foreign = [f'https://worldlist.test/sauna/foreign-{n}' for n in range(60)]
+    urlset = '<urlset>' + ''.join(f'<url><loc>{u}</loc></url>' for u in [local, *foreign]) + '</urlset>'
+    routes = {'https://worldlist.test/robots.txt': response(404),
+              'https://worldlist.test/sitemap.xml': response(body=urlset, content_type='application/xml'),
+              local: page('Seed Spa Seoul', _ADDRESS)}
+    routes.update({u: page(f'Faraway Sauna {chr(65 + n // 26)}{chr(65 + n % 26)}', f'{n} Example Street, Springfield')
+                   for n, u in enumerate(foreign)})
+    calls = transport(monkeypatch, routes)
+    result = invoke(state, ['sitemaps'])
+    assert result['sources']['sitemaps']['status'] == 'ok'
+    walked = [u for u in calls if '/sauna/' in u]
+    assert len(walked) <= 33  # the walk stops at the first checkpoint after detection
+    assert listings.known(db) == {'worldlist.test'}
+    assert db.execute('SELECT count(*) FROM seed_candidate_sources WHERE official=1').fetchone()[0] == 0
+    rejected = db.execute("SELECT count(*) FROM seed_candidates WHERE reject_reason='foreign_listing'").fetchone()[0]
+    assert rejected > listings.FOREIGN_NAME_LIMIT
+    assert db.execute("SELECT count(*) FROM seed_candidates WHERE status='promoted' AND name LIKE 'Faraway%'").fetchone()[0] == 0
+    row = db.execute("""SELECT c.status, c.official_domain, s.fetch_url, s.label_status FROM seed_candidates c
+                        JOIN seed_candidate_sources s ON s.candidate_id=c.id WHERE c.name='Seed Spa Seoul'""").fetchone()
+    assert tuple(row) == ('promoted', None, local, 'source_claim')
+    calls.clear()
+    clock.sleep(7200)
+    invoke(state, ['sitemaps'])
+    assert not [u for u in calls if 'worldlist.test' in u]
+
+
+def test_listing_refresh_demotes_existing_worldwide_seeds(state):
+    from hanset_active.discover import listings
+    settings, clock, db = state
+    store = Candidates(db, clock, profile=settings.profile, testing=True)
+    with db:
+        for n in range(listings.FOREIGN_NAME_LIMIT + 2):
+            url = f'https://atlas.test/gyms/box-{n}'
+            store.record(Observation(f'Faraway Box {n}', 'crossfit_box', 'sitemaps', url, fetch_url=url,
+                                     ownership='venue_page_on_known_site', single_venue=True))
+        store.record(Observation('Own Spa', 'spa', 'sitemaps', _OWN, fetch_url=_OWN,
+                                 ownership='venue_page_on_known_site', single_venue=True))
+    assert listings.refresh(db, clock) == {'atlas.test'}
+    assert listings.refresh(db, clock) == {'atlas.test'}  # remembered after demotion
+    statuses = dict(db.execute('SELECT name, status FROM seed_candidates').fetchall())
+    assert statuses.pop('Own Spa') == 'promoted'
+    assert set(statuses.values()) == {'rejected'}
+    assert db.execute("SELECT official_domain FROM seed_candidates WHERE name='Own Spa'").fetchone()[0] == 'seedspa.test'
