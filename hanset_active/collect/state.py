@@ -90,6 +90,7 @@ class State:
         # Per-run diagnostics only; never part of checkpoint.json.
         self.model_providers = {}
         self.deepseek_skipped = None
+        self.qwen_skipped = None
         self.proxy_heal = None
         self.corrupt = False
         if not self.path.exists():
@@ -167,4 +168,6 @@ class State:
             body['web_egress'] = dict(result['web_egress'])
         if result.get('deepseek_skipped') == 'insufficient_balance':
             body['deepseek_skipped'] = 'insufficient_balance'
+        if result.get('qwen_skipped') == 'insufficient_balance':
+            body['qwen_skipped'] = 'insufficient_balance'
         atomic_json(self.directory / 'status.json', body)

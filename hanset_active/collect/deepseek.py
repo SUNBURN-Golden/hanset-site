@@ -272,6 +272,29 @@ class DeepSeek:
     def reject_last(self):
         runtime.invalid_output(self.state.active_dir, self.last_attempt)
 
+    def _ask_qwen(self, db, key, content, instruction, output):
+        if self.state.qwen_skipped is not None:
+            raise CollectError('model_insufficient_balance')
+        outcome, fresh = runtime.health_observation(db, 'qwen', self.state.clock)
+        recovering = outcome == 'insufficient_balance'
+        if recovering:
+            # Hold the rest of this invocation unless the recovery completion succeeds.
+            self.state.qwen_skipped = 'insufficient_balance'
+            if fresh:
+                raise CollectError('model_insufficient_balance')
+
+        try:
+            answer = self._complete(db, 'qwen', key, content, instruction, output)
+        except CollectError as error:
+            if error.reason == 'model_insufficient_balance':
+                self.state.qwen_skipped = 'insufficient_balance'
+                runtime.remember_health(db, 'qwen', self.state.clock, 'insufficient_balance')
+            raise
+        if recovering:
+            runtime.remember_health(db, 'qwen', self.state.clock, 'healthy')
+            self.state.qwen_skipped = None
+        return answer
+
     def ask(self, documents, *, instruction=INSTRUCTION):
         self.last_attempt = self.last_model = None
         content = encode_payload(documents)
@@ -286,7 +309,7 @@ class DeepSeek:
             reason = 'model_unavailable'
             if primary:
                 try:
-                    return self._complete(db, 'qwen', primary, content, instruction, output)
+                    return self._ask_qwen(db, primary, content, instruction, output)
                 except CollectError as error:
                     if error.reason == 'model_invalid':
                         raise

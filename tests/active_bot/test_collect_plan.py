@@ -357,6 +357,18 @@ def test_run_plan_reports_producing_provider(env, monkeypatch):
     assert validate_plan(plan, plan['day'])
 
 
+def test_standalone_plan_reports_qwen_hold_only_in_result(env, monkeypatch):
+    settings, clock, db = env
+    enable_qwen(monkeypatch)
+    save_targets(settings.data_dir / 'web_targets.json', [venue(db, n) for n in range(2)])
+    primary = Session(Response(402, b'{}'))
+    result = run_plan(settings, clock=clock, planner_session=primary)
+    assert result['state'] == 'done' and result['ranking_reason'] == 'fallback_model_insufficient_balance'
+    assert len(primary.calls) == 1 and result['provider'] == {'qwen': 1}
+    assert result['qwen_skipped'] == 'insufficient_balance'
+    plan = json.loads((settings.data_dir / 'plans' / (result['day'] + '.json')).read_text())
+    assert 'qwen_skipped' not in plan and validate_plan(plan, plan['day'])
+
 
 def test_snapshot_digest_changes_and_planning_is_read_only(env, monkeypatch):
     settings, clock, db = env
@@ -723,3 +735,39 @@ def test_deepseek_balance_latch_is_shared_from_rank_to_web_batches(env, monkeypa
     assert [len(batch) for batch in model.items] == [6, 2]
     assert result['deepseek_skipped'] == 'insufficient_balance'
     assert result['counts']['pending'] == 6 and result['counts']['committed'] == 2
+
+
+def test_qwen_balance_latch_is_shared_from_rank_to_web_batches(env, monkeypatch):
+    from hanset_active.fetcher import FetchResult
+    from tests.active_bot.test_collect_deepseek import healthy
+    from tests.active_bot.test_collect_web import WebModel, _hours_answer
+
+    settings, clock, db = env
+    enable_qwen(monkeypatch)
+    monkeypatch.setenv('DEEPSEEK_API_KEY', KEY)
+    targets = [venue(db, n) for n in range(8)]
+    save_targets(settings.data_dir / 'web_targets.json', targets)
+    page = ('<main>운영시간 06:00-22:00. ' + 'Official venue information. ' * 6 + '</main>').encode()
+    monkeypatch.setattr('hanset_active.collect.service.Fetcher.fetch',
+                        lambda self, url, **kwargs: FetchResult(url, 'ok', status=200,
+                                                                content=page, content_type='text/html'))
+    planning = Session(Response(402, b'{}'))
+    extracting = Session()
+
+    def respond(items, attempt):
+        if attempt == 1:
+            assert 'groups' in items
+            return _envelope({'order': list(reversed(range(8)))})
+        return _hours_answer(items)
+
+    fallback = WebModel(respond)
+    fallback.probe = healthy()
+    planner = DeepSeekRanker(State(settings.data_dir, clock), model=settings.model)
+    result = run_web(settings, clock=clock, testing=True, session=fallback, qwen_session=extracting,
+                     planner=planner, planner_session=planning)
+    assert len(planning.calls) == 1 and not extracting.calls
+    assert len(fallback.probes) == 1 and len(fallback.calls) == 3
+    assert [len(batch) for batch in fallback.items[1:]] == [6, 2]
+    assert result['success'] and result['counts']['committed'] == result['counts']['claims'] == 8
+    assert result['provider'] == {'qwen': 1, 'deepseek': 3}
+    assert result['qwen_skipped'] == 'insufficient_balance'

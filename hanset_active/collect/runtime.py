@@ -59,12 +59,18 @@ def connect(directory):
         raise
 
 
-def health(db, provider, clock):
+def health_observation(db, provider, clock):
+    """Return the stored outcome and whether it is in the six-hour health window."""
     at = kst_now(clock)
-    row = db.execute('''SELECT outcome FROM provider_health
-                         WHERE provider=? AND observed_at>? AND observed_at<=?''',
-                     (provider, (at - timedelta(hours=6)).isoformat(), at.isoformat())).fetchone()
-    return row[0] if row else None
+    row = db.execute('''SELECT outcome, observed_at>? AND observed_at<=?
+                         FROM provider_health WHERE provider=?''',
+                     ((at - timedelta(hours=6)).isoformat(), at.isoformat(), provider)).fetchone()
+    return (row[0], bool(row[1])) if row else (None, False)
+
+
+def health(db, provider, clock):
+    outcome, fresh = health_observation(db, provider, clock)
+    return outcome if fresh else None
 
 
 def remember_health(db, provider, clock, outcome):

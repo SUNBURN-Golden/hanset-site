@@ -104,6 +104,8 @@ def public_result(result):
         out['provider'] = dict(providers)
     if result.get('deepseek_skipped') == 'insufficient_balance':
         out['deepseek_skipped'] = 'insufficient_balance'
+    if result.get('qwen_skipped') == 'insufficient_balance':
+        out['qwen_skipped'] = 'insufficient_balance'
     promotion = result.get('promotion')
     if isinstance(promotion, dict):
         reason, changed = promotion.get('reason'), promotion.get('changed_candidates')
@@ -139,6 +141,8 @@ def _finish(state, body, clock):
     body['provider'] = dict(state.model_providers)
     if state.deepseek_skipped == 'insufficient_balance':
         body['deepseek_skipped'] = 'insufficient_balance'
+    if state.qwen_skipped == 'insufficient_balance':
+        body['qwen_skipped'] = 'insufficient_balance'
     if state.proxy_heal is not None:
         body['proxy_heal'] = dict(state.proxy_heal)
     clean = public_result(body)

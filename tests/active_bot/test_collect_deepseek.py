@@ -17,7 +17,7 @@ from hanset_active.collect.ground import bounded_text, ground
 from hanset_active.collect.state import State
 from hanset_active.config import REPO_ROOT
 from hanset_active.extract import fields as field_rules
-from hanset_active.util.timeutil import FakeClock
+from hanset_active.util.timeutil import FakeClock, kst_now
 
 KEY = 'unit-test-key-value'
 QWEN_KEY = 'unit-test-qwen-key-value'
@@ -275,6 +275,142 @@ def usage(tmp_path):
 
 def healthy():
     return Response(200, b'{"is_available":true,"balance_infos":[{"total_balance":"BALANCE_SENTINEL"}]}')
+
+
+def _qwen_health(tmp_path):
+    with sqlite3.connect(tmp_path / 'active' / 'collect-runtime.sqlite3') as db:
+        return db.execute("SELECT outcome, observed_at FROM provider_health WHERE provider='qwen'").fetchone()
+
+
+@pytest.mark.parametrize('status,code', [(402, None), (429, 'usage_exhausted'), (429, 'quota_exceeded')])
+def test_qwen_balance_failure_stops_dispatch_for_invocation(tmp_path, monkeypatch, status, code):
+    enable_qwen(monkeypatch)
+    body = {'error': {'code': code}} if code else {}
+    qwen = Session(Response(status, json.dumps(body).encode()))
+    state = _state(tmp_path)
+    observed_at = kst_now(state.clock).isoformat()
+    documents = [{'text': 'fixture'}]
+
+    with DeepSeek(state, qwen_session=qwen) as router:
+        with pytest.raises(CollectError, match='^model_insufficient_balance$'):
+            router.ask(documents)
+    state.clock.sleep(6 * 3600)
+    with DeepSeek(state, qwen_session=qwen) as router:
+        for _ in range(2):
+            with pytest.raises(CollectError, match='^model_insufficient_balance$'):
+                router.ask(documents)
+            assert router.last_attempt is None
+
+    assert len(qwen.calls) == 1 and not qwen.probes
+    assert state.qwen_skipped == 'insufficient_balance'
+    assert state.model_providers == {'qwen': 1}
+    assert state.data['budgets']['model_calls'] == 1
+    assert [row[:4] for row in usage(tmp_path)] == [
+        ('qwen', QWEN_MODEL, 'completion', 'model_insufficient_balance')]
+    assert _qwen_health(tmp_path) == ('insufficient_balance', observed_at)
+
+
+@pytest.mark.parametrize('response,error,reason', [
+    (Response(429, b'{}'), None, 'model_rate_limited'),
+    (None, requests.Timeout(), 'model_timeout'),
+])
+def test_qwen_ordinary_transient_failure_leaves_next_completion_eligible(
+        tmp_path, monkeypatch, response, error, reason):
+    enable_qwen(monkeypatch)
+    state = _state(tmp_path)
+    qwen = Session(response, error)
+    documents = [{'text': 'fixture'}]
+    with DeepSeek(state, qwen_session=qwen) as router:
+        with pytest.raises(CollectError, match=f'^{reason}$'):
+            router.ask(documents)
+        qwen.response, qwen.error = _envelope({'ok': True}), None
+        assert router.ask(documents) == {'ok': True}
+    assert len(qwen.calls) == 2
+    assert state.model_providers == {'qwen': 2}
+    assert state.qwen_skipped is None and _qwen_health(tmp_path) is None
+
+
+@pytest.fixture
+def qwen_balance_hold(tmp_path, monkeypatch):
+    enable_qwen(monkeypatch)
+    clock = FakeClock()
+    observed_at = kst_now(clock).isoformat()
+    with DeepSeek(_state(tmp_path, clock), qwen_session=Session(Response(402, b'{}'))) as router:
+        with pytest.raises(CollectError, match='^model_insufficient_balance$'):
+            router.ask([{'text': 'fixture'}])
+    return clock, observed_at
+
+
+def test_qwen_fresh_balance_observation_skips_without_refresh(tmp_path, qwen_balance_hold):
+    clock, observed_at = qwen_balance_hold
+    clock.sleep(6 * 3600 - 1)
+    state = _state(tmp_path, clock)
+    qwen = Session(_envelope({'ok': True}))
+    with DeepSeek(state, qwen_session=qwen) as router:
+        for _ in range(2):
+            with pytest.raises(CollectError, match='^model_insufficient_balance$'):
+                router.ask([{'text': 'fixture'}])
+    assert not qwen.calls and not state.model_providers
+    assert state.qwen_skipped == 'insufficient_balance'
+    assert state.data['budgets']['model_calls'] == len(usage(tmp_path)) == 1
+    assert _qwen_health(tmp_path) == ('insufficient_balance', observed_at)
+
+
+def test_qwen_success_at_expiry_clears_balance_hold(tmp_path, qwen_balance_hold):
+    clock, _ = qwen_balance_hold
+    clock.sleep(6 * 3600)
+    state = _state(tmp_path, clock)
+    qwen = Session(_envelope({'ok': True}))
+    with DeepSeek(state, qwen_session=qwen) as router:
+        assert router.ask([{'text': 'fixture'}]) == {'ok': True}
+        assert state.qwen_skipped is None
+        assert _qwen_health(tmp_path) == ('healthy', kst_now(clock).isoformat())
+        assert router.ask([{'text': 'fixture'}]) == {'ok': True}
+    assert len(qwen.calls) == 2 and not qwen.probes
+    assert state.model_providers == {'qwen': 2}
+
+
+def test_qwen_balance_failure_at_expiry_renews_hold(tmp_path, qwen_balance_hold):
+    clock, _ = qwen_balance_hold
+    clock.sleep(6 * 3600)
+    renewed_at = kst_now(clock).isoformat()
+    qwen = Session(Response(402, b'{}'))
+    for delay in (0, 1):
+        clock.sleep(delay)
+        state = _state(tmp_path, clock)
+        with DeepSeek(state, qwen_session=qwen) as router:
+            for _ in range(2):
+                with pytest.raises(CollectError, match='^model_insufficient_balance$'):
+                    router.ask([{'text': 'fixture'}])
+        assert state.qwen_skipped == 'insufficient_balance'
+        assert state.model_providers == ({'qwen': 1} if delay == 0 else {})
+    assert len(qwen.calls) == 1
+    assert _qwen_health(tmp_path) == ('insufficient_balance', renewed_at)
+
+
+@pytest.mark.parametrize('response,error,reason', [
+    (Response(429, b'{}'), None, 'model_rate_limited'),
+    (None, requests.Timeout(), 'model_timeout'),
+    (_envelope([]), None, 'model_invalid'),
+])
+def test_qwen_other_recovery_failures_hold_only_current_invocation(
+        tmp_path, qwen_balance_hold, response, error, reason):
+    clock, observed_at = qwen_balance_hold
+    clock.sleep(6 * 3600)
+    for _ in range(2):
+        state = _state(tmp_path, clock)
+        qwen = Session(response, error)
+        with DeepSeek(state, qwen_session=qwen) as router:
+            with pytest.raises(CollectError, match=f'^{reason}$'):
+                router.ask([{'text': 'fixture'}])
+            with pytest.raises(CollectError, match='^model_insufficient_balance$'):
+                router.ask([{'text': 'fixture'}])
+        assert len(qwen.calls) == 1 and not qwen.probes
+        assert state.qwen_skipped == 'insufficient_balance'
+        assert state.model_providers == {'qwen': 1}
+        assert _qwen_health(tmp_path) == ('insufficient_balance', observed_at)
+    assert [row[2:4] for row in usage(tmp_path)] == [
+        ('completion', 'model_insufficient_balance'), ('completion', reason), ('completion', reason)]
 
 
 def test_qwen_primary_shape_scaled_and_uncapped(tmp_path, monkeypatch):

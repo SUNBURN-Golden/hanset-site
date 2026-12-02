@@ -1,10 +1,13 @@
 """Independent official-page collection. Instagram is not required."""
 import json
+from contextlib import closing
 
 import pytest
+import requests
 
+from hanset_active.collect import runtime
 from hanset_active.collect.config import CollectSettings
-from hanset_active.collect.service import run_web
+from hanset_active.collect.service import run_status, run_web
 from hanset_active.collect.state import State
 from hanset_active.db import connect
 from hanset_active.locks import RunLock
@@ -493,7 +496,7 @@ def test_malformed_batch_splits_once_and_restart_retries_only_failed_half(tmp_pa
 
 
 @pytest.mark.parametrize('matching', [False, True])
-def test_both_down_and_balance_failure_stops_deepseek(tmp_path, monkeypatch, capsys, matching):
+def test_balance_holds_stop_both_providers_across_batches(tmp_path, monkeypatch, capsys, matching):
     import sqlite3
     from tests.active_bot.test_collect_deepseek import healthy
 
@@ -501,21 +504,37 @@ def test_both_down_and_balance_failure_stops_deepseek(tmp_path, monkeypatch, cap
     monkeypatch.setenv('DEEPSEEK_API_KEY', KEY)
     clock = FakeClock()
     source = None if matching else lambda _: 'Official venue information. ' * 6
-    settings, path, _, _, _ = _fake_workset(tmp_path, monkeypatch, 8, source=source)
-    failing = Session(Response(429, b'PRIVATE_QWEN_BODY'))
+    settings, path, urls, _, _ = _fake_workset(tmp_path, monkeypatch, 8, source=source)
+    failing = Session(Response(402, b'PRIVATE_QWEN_BODY'))
     fallback = Session(Response(402, b'PRIVATE_DEEPSEEK_BODY'), probe=healthy())
     result = run_web(settings, targets_path=path, clock=clock, qwen_session=failing, session=fallback, testing=True)
     assert result['state'] == 'partial' and result['counts']['pending'] == (0 if matching else 8)
     assert result['counts']['rules_fallback'] == (8 if matching else 0)
     assert result['counts']['claims'] == (8 if matching else 0)
-    assert result['deepseek_skipped'] == 'insufficient_balance'
+    status = run_status(settings, clock=clock)
+    for body in (result, status):
+        assert body['qwen_skipped'] == body['deepseek_skipped'] == 'insufficient_balance'
     assert len(fallback.probes) == len(fallback.calls) == 1
-    assert len(failing.calls) == 2 and result['provider'] == {'qwen': 2, 'deepseek': 1}
+    assert len(failing.calls) == 1 and result['provider'] == {'qwen': 1, 'deepseek': 1}
+    assert result['budgets']['model_calls'] == 2
+    assert {page['url']: page['disposition'] for page in result['pages'] if page['url']} == dict.fromkeys(
+        urls, 'rules_only' if matching else 'pending_extraction')
     with sqlite3.connect(settings.active_dir / 'collect-runtime.sqlite3') as db:
-        assert db.execute('SELECT count(*) FROM extraction_retries').fetchone()[0] == 8
+        assert dict(db.execute('SELECT requested_url,reason FROM extraction_retries')) == dict.fromkeys(
+            urls, 'model_insufficient_balance')
+        assert db.execute('SELECT provider,kind,outcome FROM model_usage ORDER BY attempt_id').fetchall() == [
+            ('qwen', 'completion', 'model_insufficient_balance'),
+            ('deepseek', 'probe', 'healthy'),
+            ('deepseek', 'completion', 'model_insufficient_balance'),
+        ]
+    with sqlite3.connect(settings.data_dir / 'collector.sqlite3') as db:
+        assert db.execute("SELECT count(*) FROM receipts WHERE disposition='rules_only'").fetchone()[0] == (
+            8 if matching else 0)
     repaired = WebModel(lambda items, _: _hours_answer(items))
+    clock.sleep(6 * 3600)
     recovered = run_web(settings, targets_path=path, clock=clock, qwen_session=repaired, session=fallback, testing=True)
     assert recovered['success'] and recovered['counts']['committed'] == 8
+    assert 'qwen_skipped' not in recovered
     assert recovered['counts']['rules_fallback'] == 0 and recovered['counts']['claims'] == result['counts']['claims']
     assert not recovered['collected'] and len(repaired.calls) == 2
     with sqlite3.connect(settings.data_dir / 'collector.sqlite3') as db:
@@ -528,6 +547,36 @@ def test_both_down_and_balance_failure_stops_deepseek(tmp_path, monkeypatch, cap
     blob = _stored_text(settings.data_dir) + _stored_text(settings.active_dir) + (output.out + output.err).encode()
     for sentinel in (KEY, QWEN_KEY, 'PRIVATE_QWEN_BODY', 'PRIVATE_DEEPSEEK_BODY', 'BALANCE_SENTINEL'):
         assert sentinel.encode() not in blob
+
+
+def test_deepseek_timeout_with_qwen_held_leaves_page_pending(tmp_path, monkeypatch):
+    import sqlite3
+
+    enable_qwen(monkeypatch)
+    monkeypatch.setenv('DEEPSEEK_API_KEY', KEY)
+    settings, path, urls, _, _ = _fake_workset(tmp_path, monkeypatch, 1)
+    clock = FakeClock()
+    with closing(runtime.connect(settings.active_dir)) as db:
+        runtime.remember_health(db, 'qwen', clock, 'insufficient_balance')
+        runtime.remember_health(db, 'deepseek', clock, 'healthy')
+    qwen = Session()
+    fallback = Session(error=requests.Timeout())
+    result = run_web(settings, targets_path=path, clock=clock, qwen_session=qwen, session=fallback, testing=True)
+
+    assert result['state'] == 'partial' and result['reason'] == 'model_timeout'
+    assert result['qwen_skipped'] == 'insufficient_balance'
+    assert result['provider'] == {'deepseek': 1} and not qwen.calls
+    assert len(fallback.calls) == 1 and not fallback.probes
+    assert result['counts']['pending'] == 1 and result['counts']['rules_fallback'] == 0
+    assert [page for page in result['pages'] if page['url']] == [
+        {'url': urls[0], 'disposition': 'pending_extraction'}]
+    with closing(runtime.connect(settings.active_dir)) as db:
+        assert db.execute('SELECT provider,kind,outcome FROM model_usage').fetchall() == [
+            ('deepseek', 'completion', 'model_timeout')]
+        assert db.execute('SELECT requested_url,reason FROM extraction_retries').fetchall() == [
+            (urls[0], 'model_timeout')]
+    with sqlite3.connect(settings.data_dir / 'collector.sqlite3') as db:
+        assert not db.execute("SELECT 1 FROM receipts WHERE disposition='rules_only'").fetchall()
 
 
 def test_fragment_offsets_full_hash_and_failed_piece_are_page_atomic(tmp_path, monkeypatch):
