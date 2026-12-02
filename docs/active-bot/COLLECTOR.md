@@ -40,6 +40,16 @@ refuses symlinks, checkout files, and invalid keys. Qwen disables thinking,
 omits `response_format`, and accepts a single JSON fence. The collector
 validates the returned JSON locally and discards reasoning.
 
+An insufficient-balance completion, including explicit quota or exhausted-usage
+errors, holds Qwen for the rest of the invocation across ranking and extraction.
+Later invocations skip Qwen while that observation is less than six hours old.
+At six hours, the first eligible completion serves as the recovery attempt.
+A parsed JSON object clears the hold and resumes Qwen routing. Another balance
+error restarts the six-hour window. Any other recovery failure holds Qwen for
+the rest of that invocation and preserves the original observation time, so
+the next invocation can try again. Ordinary rate limits and timeouts leave
+Qwen eligible for the next batch.
+
 When Qwen lacks credentials or reports an operational error, the collector
 can try DeepSeek using `DEEPSEEK_API_KEY`. `HANSET_DEEPSEEK_MODEL` selects
 `deepseek-flash` by default or `deepseek-v4-pro` on the same account. The
@@ -60,7 +70,8 @@ is recorded as `provider_reported`. Unavailable cost is `unknown`. Balances,
 keys, headers, and provider bodies are discarded. Checkpoint budgets are
 cumulative KST-day counters. They do not gate model calls. Status `provider`
 counts dispatched completions in the invocation. Probes appear separately in
-the ledger. `deepseek_skipped: "insufficient_balance"` reports a balance hold.
+the ledger. Run results and status report balance holds as
+`qwen_skipped: "insufficient_balance"` and `deepseek_skipped: "insufficient_balance"`.
 
 ### Web batches and recovery
 

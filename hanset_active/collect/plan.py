@@ -711,6 +711,8 @@ def run_plan(settings, *, ranking='model', clock=None, planner=None, planner_ses
                     'provider': dict(state.model_providers)}
             if state.deepseek_skipped == 'insufficient_balance':
                 result['deepseek_skipped'] = 'insufficient_balance'
+            if state.qwen_skipped == 'insufficient_balance':
+                result['qwen_skipped'] = 'insufficient_balance'
             return result
     except AlreadyRunning:
         return {'state': 'already_running', 'reason': 'already_running', 'auto_publish_to_site': False}
