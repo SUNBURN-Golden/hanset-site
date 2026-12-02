@@ -8,7 +8,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 from bs4 import BeautifulSoup
 from lxml.etree import XMLSyntaxError
 
-from . import checkpoints
+from . import checkpoints, listings
 from .candidates import Observation, address_key, clean_text, name_key, public_url
 from .mentions import names as mentioned_names
 from ..db import deterministic_id
@@ -127,6 +127,7 @@ class WebSeeds:
         self.heartbeat = heartbeat
         self.directory_domains = {registrable_domain(row['url']) for row in self.profile['directories']}
         self.directory_domains.add('hyrox.com')
+        self.listing_domains = listings.known(self.db)
 
     def getter(self, source):
         def get(url, **options):
@@ -165,7 +166,7 @@ class WebSeeds:
     def _ownership(self, url, info, *, via, address_matched=False):
         domain = registrable_domain(url)
         if (info['article'] or info['offsite_claim'] or not info['name'] or domain in self.directory_domains
-                or not official_site(url, profile=self.profile)):
+                or domain in self.listing_domains or not official_site(url, profile=self.profile)):
             return ''
         if address_matched:
             return 'venue_name_and_address'
@@ -321,6 +322,8 @@ class WebSeeds:
         for origin in ordered:
             getter = self.getter('sitemaps')
             domain = registrable_domain(origin)
+            if domain in self.listing_domains:
+                continue
             roots = [origin + '/sitemap.xml']
             robots = getter(origin + '/robots.txt', kind='robots',
                             url_allowed=lambda u: registrable_domain(u) == domain)
@@ -336,6 +339,16 @@ class WebSeeds:
         if 'sitemaps' in self.failed_sources or any(s.startswith('partial:') for s in statuses):
             return counts, 'partial:sitemap_request'
         return counts, 'ok' if statuses else 'skipped:no_known_sites'
+
+    def _listing_detected(self, source, domain, key):
+        """Stop a known-site walk once the domain proves to be a worldwide listing site."""
+        if source != 'sitemaps' or not listings.detect(self.db, domain):
+            return False
+        with self.db:
+            listings.demote(self.db, {domain}, self.clock)
+            checkpoints.save(self.db, source, key, {}, self.clock)
+        self.listing_domains.add(domain)
+        return True
 
     def _sitemap_walk(self, key, roots, *, source='sitemaps', terms=(), directory=None):
         domain = registrable_domain(roots[0])
@@ -372,11 +385,15 @@ class WebSeeds:
                     path = unquote(urlsplit(link).path)
                     if (any(re.search(t, path, re.I) for t in terms) if terms else _TOPICS.search(path)):
                         counts.update(self.record_page(link, source, country_context=True, directory=directory))
+                    if index % 32 == 0 and self._listing_detected(source, domain, key):
+                        return counts, 'skipped:listing_domain'
                     if index % 32 == 0:
                         with self.db:
                             checkpoints.save(self.db, source, key, {
                                 'queue': [(url, index), *queue, *retry], 'completed': sorted(visited)}, self.clock)
             visited.add(url)
+            if self._listing_detected(source, domain, key):
+                return counts, 'skipped:listing_domain'
             with self.db:
                 checkpoints.save(self.db, source, key, {
                     'queue': [*queue, *retry], 'completed': sorted(visited)}, self.clock)
