@@ -672,3 +672,77 @@ def test_listing_refresh_demotes_existing_worldwide_seeds(state):
     assert statuses.pop('Own Spa') == 'promoted'
     assert set(statuses.values()) == {'rejected'}
     assert db.execute("SELECT official_domain FROM seed_candidates WHERE name='Own Spa'").fetchone()[0] == 'seedspa.test'
+
+
+@pytest.mark.parametrize('path,expected', [
+    ('/en-vc/pages/store-wellness-policies', True), ('/zh-hant-cn/pages/a', True), ('/de-ch/', True),
+    ('/fr/theme/spa-hotels', True), ('/jp/facility-service/sauna', True), ('/products/wellness-bra', True),
+    ('/en-us/collections/move', True), ('/sitemap_products_1.xml', True),
+    ('/ko-kr/pages/spa', False), ('/en-kr/pages/spa', False), ('/kr/group/sauna', False), ('/ko/spa', False),
+    ('/en/facilities/sauna', False), ('/sauna', False), ('/spa/seoul', False), ('/id/123/sauna', False),
+    ('/sitemap_pages_1.xml', False), ('/', False),
+])
+def test_non_venue_path_rules(path, expected):
+    from hanset_active.discover import listings
+    assert listings.non_venue_path(path) is expected
+
+
+def test_global_brand_walk_skips_foreign_locales_and_shop_pages(state, tmp_path, monkeypatch):
+    """A global brand site seeds only its Korean/default venue pages, not 100 locale copies or products."""
+    settings, clock, db = state
+    approved = tmp_path / 'origins.json'
+    approved.write_text(json.dumps(['https://brand.test/']))
+    seed(db, approved_sources=approved, clock=clock)
+    locales = ['en-us', 'en-vc', 'zh-hant-cn', 'de-ch', 'fr', 'ko-kr']
+    index = '<sitemapindex>' + ''.join(
+        f'<sitemap><loc>https://brand.test/{loc}/sitemap_pages_1.xml</loc></sitemap>' for loc in locales) + (
+        '<sitemap><loc>https://brand.test/sitemap_products_1.xml</loc></sitemap></sitemapindex>')
+    korean_page = 'https://brand.test/ko-kr/pages/wellness-club-seoul'
+    routes = {'https://brand.test/robots.txt': response(404),
+              'https://brand.test/sitemap.xml': response(body=index, content_type='application/xml'),
+              'https://brand.test/sitemap_products_1.xml': response(
+                  body='<urlset><url><loc>https://brand.test/products/wellness-bra</loc></url></urlset>',
+                  content_type='application/xml'),
+              korean_page: page('Brand Wellness Club Seoul', _ADDRESS)}
+    for loc in locales:
+        pages = [f'https://brand.test/{loc}/pages/wellness-club-seoul' if loc == 'ko-kr'
+                 else f'https://brand.test/{loc}/pages/store-wellness-policies',
+                 f'https://brand.test/{loc}/products/wellness-bra']
+        routes[f'https://brand.test/{loc}/sitemap_pages_1.xml'] = response(
+            body='<urlset>' + ''.join(f'<url><loc>{u}</loc></url>' for u in pages) + '</urlset>',
+            content_type='application/xml')
+        for u in pages:
+            routes.setdefault(u, page('Wellness Bra' if 'products' in u else 'Store Wellness Policies', ''))
+    calls = transport(monkeypatch, routes)
+    result = invoke(state, ['sitemaps'])
+    assert result['sources']['sitemaps']['status'] == 'ok'
+    fetched = [u for u in calls if 'brand.test' in u]
+    assert not [u for u in fetched if '/products/' in u or 'sitemap_products' in u]
+    assert not [u for u in fetched if any(f'/{loc}/' in u for loc in locales if loc != 'ko-kr')]
+    assert korean_page in fetched
+    names = {row[0] for row in db.execute('SELECT name FROM seed_candidates')}
+    assert 'Wellness Bra' not in names and 'Store Wellness Policies' not in names
+
+
+def test_refresh_demotes_existing_shop_and_foreign_locale_seeds(state):
+    from hanset_active.discover import listings
+    settings, clock, db = state
+    store = Candidates(db, clock, profile=settings.profile, testing=True)
+    junk = ['https://brand.test/en-vc/products/wellness-bra', 'https://brand.test/products/wellness-bra-2',
+            'https://brand.test/zh-hant-cn/pages/move-into-wellness']
+    with db:
+        for n, url in enumerate(junk):
+            store.record(Observation(f'Wellness Item {n}', 'spa', 'sitemaps', url, fetch_url=url,
+                                     ownership='venue_page_on_known_site', single_venue=True))
+        store.record(Observation('Own Spa', 'spa', 'sitemaps', _OWN, fetch_url=_OWN,
+                                 ownership='venue_page_on_known_site', single_venue=True))
+    listings.refresh(db, clock)
+    listings.refresh(db, clock)  # idempotent
+    statuses = dict(db.execute('SELECT name, status FROM seed_candidates').fetchall())
+    assert statuses.pop('Own Spa') == 'promoted'
+    assert set(statuses.values()) == {'rejected'}
+    assert {r[0] for r in db.execute("SELECT reject_reason FROM seed_candidates WHERE status='rejected'")} == {
+        listings.NON_VENUE_REASON}
+    assert db.execute("SELECT count(*) FROM seed_candidate_sources WHERE fetch_url LIKE '%brand.test%'").fetchone()[0] == 0
+    # Rows are demoted, not deleted (auditable).
+    assert db.execute('SELECT count(*) FROM seed_candidate_sources').fetchone()[0] == 4
