@@ -359,7 +359,8 @@ class WebSeeds:
         retry, counts, any_map = [], Counter(), False
         while queue:
             url, cursor = queue.popleft()
-            if url in visited:
+            # Also drains foreign-locale sitemaps queued by an older checkpoint.
+            if url in visited or listings.non_venue_path(urlsplit(url).path):
                 continue
             fetched = self.getter(source)(url, kind='sitemap', url_allowed=lambda u: registrable_domain(u) == domain)
             if not fetched.ok:
@@ -376,14 +377,18 @@ class WebSeeds:
             links = [link for link in links if link and registrable_domain(link) == domain]
             if doc['kind'] == 'index':
                 child_terms = directory.get('child_include', ()) if directory else ()
-                queue.extend((child, 0) for child in links if child not in visited and
+                # Foreign-locale copies and shop sitemaps of a global site carry no Korean venue.
+                queue.extend((child, 0) for child in links if child not in visited
+                             and not listings.non_venue_path(urlsplit(child).path) and
                              (not child_terms or any(re.search(t, unquote(child), re.I) for t in child_terms)))
             else:
                 # Save the next offset after each committed group, so interruption
                 # only replays an idempotent tail and traversal continues past it.
                 for index, link in enumerate(links[cursor:], cursor + 1):
                     path = unquote(urlsplit(link).path)
-                    if (any(re.search(t, path, re.I) for t in terms) if terms else _TOPICS.search(path)):
+                    if listings.non_venue_path(path):
+                        pass
+                    elif (any(re.search(t, path, re.I) for t in terms) if terms else _TOPICS.search(path)):
                         counts.update(self.record_page(link, source, country_context=True, directory=directory))
                     if index % 32 == 0 and self._listing_detected(source, domain, key):
                         return counts, 'skipped:listing_domain'
