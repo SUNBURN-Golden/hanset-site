@@ -313,7 +313,7 @@ def test_current_sisu_reply_stays_pending_across_public_surfaces():
         assert f'<strong>{B.E(label)}:</strong> Not confirmed yet' in detail
         assert f'<th>{B.E(label)}</th><td class="unk">Not confirmed</td>' in detail
     assert '<th>Closed on</th><td class="unk">Check before you go</td>' in detail
-    assert 'Finnish sauna' in detail and '14°C cold shower' in detail
+    assert 'Finnish sauna' in detail and 'about 10°C cold shower' in detail
     guide = site.pages['/guides/closed-days-korea/']
     assert 'closed-month' in guide and 'Sisu House' not in guide
     aerial = (B.ROOT / 'static/img/aerial/aerial-sisu-house.svg').read_text(encoding='utf-8')
@@ -414,7 +414,7 @@ REVIEWED_AERIALS = {
     ('aerial-orakai-cheonggyesan', 'orakai-cheonggyesan'):
         "Hand-drawn bird's-eye plan of the basement sauna at Orakai Cheonggyesan Hotel, Seoul: dry and wet saunas, several pools and showers.",
     ('aerial-sisu-house', 'sisu-house'):
-        "Hand-drawn bird's-eye plan of Sisu House in Seoul: a one-person private room with Finnish sauna, warm bath, 14°C cold shower, "
+        "Hand-drawn bird's-eye plan of Sisu House in Seoul: a one-person private room with Finnish sauna, warm bath, about 10°C cold shower, "
         "ice fountain and changing room, plus the touch-care room and check-in.",
     ('aerial-crossfit-super-sapiens', 'crossfit-super-sapiens'):
         "Hand-drawn bird's-eye plan of CrossFit Super Sapiens in Seoul: 1st-floor training floor with rig and barbells, "
@@ -516,7 +516,7 @@ def test_aerial_masters_outline_only_reviewed_facility_labels(monkeypatch):
     preserved = {
         'aerial-spa-haesurang': '7F open-air bath',
         'aerial-heosimcheong': 'Jjimjil (3F)',
-        'aerial-sisu-house': '14°C',
+        'aerial-sisu-house': '~10°C',
     }
     for scene, (draw, title, description) in aerial.SCENES.items():
         labels.clear()
