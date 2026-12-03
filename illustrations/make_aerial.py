@@ -162,14 +162,14 @@ def sisu():
     b += T(80, 240, "2–3F private room (one person)", 30, "start")
     b += zone(90, 270, 330, 360, C["dry"], "Finnish", "sauna", steam=True)
     b += zone(450, 300, 260, 160, C["warm"], "Warm bath", "+ bath salts", 30, r=60)
-    b += zone(450, 490, 260, 140, C["cold"], "Cold shower", "14°C", 30, tc="#fff")
+    b += zone(450, 490, 260, 140, C["cold"], "Cold shower", "~10°C", 30, tc="#fff")
     b += shower(580, 525, True) if False else ""
     b += circ(850, 360, 70, C["jac"], "Ice", "fountain", 26)
     b += zone(740, 470, 250, 160, C["tan"], "Changing", "room", 28)
     b += zone(60, 700, 470, 200, "#f6d6c8", "1.5F Touch care", "ritual first", 30)
     b += zone(560, 700, 460, 200, C["tan"], "1F Check-in", "+ shop", 30)
     b += entrance(840, 910, 170, 60)
-    b += notes(70, 1000, ["① touch care  →  ② warm bath  →  ③ sauna + 14°C cold shower"], 28)
+    b += notes(70, 1000, ["① touch care  →  ② warm bath  →  ③ sauna + ~10°C cold shower"], 28)
     b += notes(70, 1060, ["Booking only · one person per room"], 30)
     return b
 
@@ -223,7 +223,7 @@ SCENES = {
  "aerial-spa-haesurang": (haesurang, "Spa Haesurang, bird's-eye", "Hand-drawn bird's-eye plan of Spa Haesurang's sauna floor in Busan: dry and wet saunas, warm, hot and cold pools, event bath, rows of showers (about 80), powder room and 7F open-air bath."),
  "aerial-heosimcheong": (heosimcheong, "Hurshimchung, bird's-eye", "Hand-drawn bird's-eye plan of the 5th-floor hot-spring baths at Hurshimchung, Busan: longevity, event, celadon, cave, cold, half-body, salt and open-air baths, mini pool, steam and dry saunas, showers and scrub corner, with jjimjil on 3F."),
  "aerial-orakai-cheonggyesan": (orakai, "Orakai Cheonggyesan, bird's-eye", "Hand-drawn bird's-eye plan of the basement sauna at Orakai Cheonggyesan Hotel, Seoul: dry and wet saunas, several pools and showers."),
- "aerial-sisu-house": (sisu, "Sisu House, bird's-eye", "Hand-drawn bird's-eye plan of Sisu House in Seoul: a one-person private room with Finnish sauna, warm bath, 14°C cold shower, ice fountain and changing room, plus the touch-care room and check-in."),
+ "aerial-sisu-house": (sisu, "Sisu House, bird's-eye", "Hand-drawn bird's-eye plan of Sisu House in Seoul: a one-person private room with Finnish sauna, warm bath, about 10°C cold shower, ice fountain and changing room, plus the touch-care room and check-in."),
  "aerial-crossfit-super-sapiens": (supersapiens, "CrossFit Super Sapiens, bird's-eye", "Hand-drawn bird's-eye plan of CrossFit Super Sapiens in Seoul: 1st-floor training floor with rig and barbells, 2nd-floor accessory area, showers and lockers, 3rd-floor tanning and staff room."),
 }
 
