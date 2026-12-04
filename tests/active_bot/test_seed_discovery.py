@@ -216,7 +216,7 @@ def test_license_and_known_sitemap_attach_to_one_identity(state, tmp_path, monke
                 'https://seedspa.test/areas.xml': response(body=sitemap_body, content_type='application/xml'),
                 _OWN: page('Seed Spa A', address)}.get(url, response(404))
 
-    transport(monkeypatch, routes)
+    calls = transport(monkeypatch, routes)
     result = invoke(state, ['licenses', 'sitemaps'])
     assert result['new'] == result['resolved'] == result['promoted'] == result['duplicate'] == 1
     row, = db.execute('SELECT * FROM seed_candidates')
@@ -224,9 +224,13 @@ def test_license_and_known_sitemap_attach_to_one_identity(state, tmp_path, monke
     assert {tuple(row) for row in db.execute('SELECT source_kind, fetch_url FROM seed_candidate_sources')} == {
         ('licenses', None), ('sitemaps', _OWN)}
     before = candidate_state(db)
+    first_fetches = sum(call.startswith(_OWN) for call in calls)
+    assert first_fetches >= 1
     clock.sleep(7200)
     replay = invoke(state, ['licenses', 'sitemaps'])
     assert all(replay[key] == 0 for key in seeds.TRANSITIONS) and candidate_state(db) == before
+    # A page fetched OK within the last week is not re-fetched by the next known-site pass.
+    assert sum(call.startswith(_OWN) for call in calls) == first_fetches
 
 
 def test_alias_hotel_branches_http_only_and_listicle(state):
