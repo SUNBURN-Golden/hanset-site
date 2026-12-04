@@ -1381,6 +1381,8 @@ def feature_body(feat, venues, today):
 # ------------------------------------------------------------------ magazine (articles)
 ARTICLES = [  # newest first; the Magazine index remains available when empty.
     # 2026-10-20: old Wellness Report removed (archived in content/articles/_archive/). New English articles go here.
+    {"slug": "the-cabinet-sauna-story", "file": "the-cabinet-sauna-story.md", "date": "2026-12-04", "category": "Sauna", "lang": "en",
+     "title_en": "The Cabinet", "deck_en": "She leaves her phone and her clothes in a small cabinet. Then she goes in."},
     {"slug": "bryan-johnson-sauna-protocol", "file": "bryan-johnson-sauna-protocol.md", "date": "2026-10-22", "category": "Sauna", "lang": "en",
      "title_en": "Bryan Johnson's Sauna Protocol, Read Closely", "deck_en": "Hot room, ice on the face. Here is what he says, and what the research says."},
 ]
@@ -1395,7 +1397,7 @@ def parse_article(meta):
         if cur is not None: secs[cur].append(line)
     for k in secs: secs[k] = "\n".join(secs[k]).strip()
     keep = ("데크", "본문", "3줄 요약", "출처", "안내 문구")  # 자체 점검 and the video script are intentionally dropped
-    return dict(meta, title=title, **{k: secs[k] for k in keep})
+    return dict(meta, title=title, **{k: secs.get(k, "") for k in keep})  # 3줄 요약 and 출처 are optional (essays)
 
 def cite(text):
     def sub(m):
@@ -1413,6 +1415,9 @@ def article_html(a):
         if not blk: continue
         m = re.match(r"^Original post: (https://x\.com/\S+)$", blk)
         if m: parts.append(f'<p>Original post: <a href="{E(m.group(1))}" rel="noopener noreferrer">{E(m.group(1).split("//")[1])}</a></p>'); continue
+        m = re.match(r"^Image: (/assets/img/magazine/[\w.-]+) \| (.+)$", blk)
+        if m: parts.append(f'<figure class="a-fig"><img src="{E(m.group(1))}" width="960" height="720" loading="lazy" decoding="async" alt="{E(m.group(2))}"></figure>'); continue
+        if blk.startswith("Finder: "): parts.append(f'<p><a href="/finder/">{E(blk[8:].strip())}</a></p>'); continue
         parts.append(f'<h2>{E(blk[4:].strip())}</h2>' if blk.startswith("### ") else f"<p>{cite(blk)}</p>")
     number_prefix = re.compile(r'^\d+\.\s*')
     summ = "".join(f"<li>{cite(number_prefix.sub('', l.strip()))}</li>" for l in a["3줄 요약"].splitlines() if l.strip())
@@ -1430,12 +1435,12 @@ def article_html(a):
             f'<p class="deck">{E(a["deck_en"])}</p><div class="byline">{BYLINE} · {dot(d)}</div>'
             + ('</header><div lang="en">' if a.get("lang") == "en" else
                f'<p class="muted lang-note"><strong>Article in Korean.</strong> The full text below is in Korean.</p></header>'
-               f'<div lang="ko"><p class="ko-title"><strong>{E(a["title"])}</strong></p>') +
-            f'<aside class="summary" aria-label="In brief"><h2 lang="en">In brief</h2><ol>{summ}</ol></aside>'
-            f'<div class="a-body">{"".join(parts)}</div>'
-            f'<section class="refs"><h2 lang="en">Sources</h2><ol>{"".join(refs)}</ol></section>'
-            f'<div class="note">{E(a["안내 문구"])}</div></div>'
-            f'<p><a href="/magazine/">← All articles</a></p></article>')
+               f'<div lang="ko"><p class="ko-title"><strong>{E(a["title"])}</strong></p>')
+            + (f'<aside class="summary" aria-label="In brief"><h2 lang="en">In brief</h2><ol>{summ}</ol></aside>' if summ else "")
+            + f'<div class="a-body">{"".join(parts)}</div>'
+            + (f'<section class="refs"><h2 lang="en">Sources</h2><ol>{"".join(refs)}</ol></section>' if refs else "")
+            + f'<div class="note">{E(a["안내 문구"])}</div></div>'
+            + f'<p><a href="/magazine/">← All articles</a></p></article>')
 
 def build(site, venues, events, today, vevents=(), creators=()):
     by_slug = {v["slug"]: v for v in venues}
