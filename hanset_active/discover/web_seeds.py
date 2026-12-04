@@ -1,5 +1,6 @@
 """Public directory, sitemap and page identity adapters."""
 from collections import Counter, deque
+from datetime import timedelta
 from dataclasses import replace
 import json
 import re
@@ -17,7 +18,9 @@ from ..collect.config import official_site
 from ..extract import sitemap
 from ..util.urls import registrable_domain
 from ..venues import is_article_title, venue_relevant
+from ..util.timeutil import kst_now
 
+RECENT_PAGE_DAYS = 7
 _TOPICS = re.compile(r'사우나|스파|찜질|목욕|온천|크로스핏|하이록스|피트니스|헬스|웰니스|'
                      r'\b(?:sauna|spa|bathhouse|bath|jjimjilbang|wellness|crossfit|hyrox|fitness|gym)\b', re.I)
 _LOCAL_TYPES = {'LocalBusiness', 'SportsActivityLocation', 'ExerciseGym', 'HealthClub',
@@ -128,6 +131,19 @@ class WebSeeds:
         self.directory_domains = {registrable_domain(row['url']) for row in self.profile['directories']}
         self.directory_domains.add('hyrox.com')
         self.listing_domains = listings.known(self.db)
+        self._recent_pages = None
+
+    def _recently_fetched(self, url):
+        """True when a known-site sitemap pass already fetched this page OK in the last week.
+
+        The walk re-ran every page of every known site on each pass (lottehotel.com ~26x/day), burning
+        most of the day's requests on pages whose observations are already recorded idempotently."""
+        if self._recent_pages is None:
+            since = (kst_now(self.clock) - timedelta(days=RECENT_PAGE_DAYS)).isoformat()
+            self._recent_pages = {row[0] for row in self.db.execute(
+                "SELECT url FROM request_log WHERE adapter='seeds:sitemaps' AND kind='body' "
+                "AND status=200 AND transfer_complete=1 AND ts>=?", (since,))}
+        return self.fetcher._audit_url(url, 'body', preserve_encoding=True) in self._recent_pages
 
     def getter(self, source):
         def get(url, **options):
@@ -144,6 +160,8 @@ class WebSeeds:
 
     def page(self, url, source):
         safe = public_url(url, testing=self.store.testing)
+        if safe not in self.cache and source == 'sitemaps' and safe and self._recently_fetched(safe):
+            self.cache[safe] = None
         if safe not in self.cache:
             domain = registrable_domain(safe) if safe else None
             fetched = self.getter(source)(safe, url_allowed=lambda u: registrable_domain(u) == domain) if safe else None
