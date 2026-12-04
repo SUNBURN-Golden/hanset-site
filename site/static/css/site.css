@@ -419,3 +419,4 @@ body{padding-bottom:calc(56px + env(safe-area-inset-bottom))}
 .mag-card h3 a{display:inline-flex;align-items:center;min-height:44px}
 .mag-card h3 a::after{content:"";position:absolute;inset:0;border-radius:inherit}
 .category-search input{height:56px;font-size:clamp(13px,3.6vw,17px);padding:0 20px}
+.article .a-body .a-fig{margin:28px 0}.article .a-body .a-fig img{display:block;width:100%;height:auto;border-radius:6px}
