@@ -12,6 +12,7 @@ from ..util.urls import is_collect_denied, is_denied, is_excluded, literal_priva
 from ..search import tavily as tavily_client
 from ..search.budget import availability as budget_availability
 
+PROVIDER_QUOTA_RETRY_SECONDS = 3600
 DEFAULT_PROVIDERS = ('tavily','nominatim','wikipedia','brave','ddg_html')
 _TAVILY_RECHECK = frozenset({
     'tavily_key_missing', 'tavily_key_invalid', 'tavily_budget_exhausted',
@@ -166,8 +167,13 @@ class Tavily(SearchProvider):
         self.completed=outcome.status=='ok' or outcome.reason=='tavily_invalid_query'
         if outcome.reason=='tavily_run_limit': return []
         if self.public_source and outcome.reason=='tavily_provider_quota':
-            # The invoking run owns the stop flag; the next invocation can
-            # retry without changing accounts or billing configuration.
+            # Park the provider for an hour so schedulers defer search and
+            # directory tasks instead of re-picking them at once (12/05: one
+            # osm directory task re-dispatched a quota-refused query until the
+            # whole 100-request active run budget was gone). The next probe
+            # retries without changing accounts or billing configuration.
+            self.state('inaccessible',outcome.reason,
+                       (kst_now(self.clock)+timedelta(seconds=PROVIDER_QUOTA_RETRY_SECONDS)).isoformat())
             return []
         if outcome.status=='ok':
             self.state('ready','ok')

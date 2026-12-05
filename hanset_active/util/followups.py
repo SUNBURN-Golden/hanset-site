@@ -19,6 +19,9 @@ def allows_followup(venue, url, strategy, portals=None):
     if venue is None: return False
     portals=portal_domains() if portals is None else portals
     venue=dict(venue)
+    # A closed identity (article/encyclopedia/OTA title) has no own site to
+    # follow; its leftover follow-ups once filled 84% of the fetch queue.
+    if venue.get('state')=='closed': return False
     domains=venue.get('domains') or []
     if isinstance(domains,str):
         try: domains=json.loads(domains)
