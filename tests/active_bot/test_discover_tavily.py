@@ -416,3 +416,33 @@ def test_subsequent_news_trial_still_obeys_robots(bot, monkeypatch, private_clie
     get.assert_called_once()
     assert get.call_args.args[0] == 'https://silver.example/robots.txt'
     assert not bot.db.execute('SELECT 1 FROM observations').fetchone()
+
+
+def test_public_quota_parks_tavily_instead_of_draining_the_run(bot, private_client):
+    # 12/05: a quota-refused osm query was re-picked at once until the whole
+    # active run budget went to refused Tavily dispatches (0-5 tasks completed).
+    block_others(bot)
+    profile_for_directory(bot)
+    bot.facts_only = True
+    private_client.return_value = response(status=432)
+    tid = enqueue(bot.db, kind='directory', payload={'kind': 'osm_search', 'url': 'https://unused.example/search'})
+    first = run(bot, initialize=False, max_requests=10)
+    assert first['requests'] == 1 and private_client.call_count == 1
+    state = bot.db.execute("SELECT state,reason,next_at FROM provider_state WHERE provider='tavily'").fetchone()
+    assert (state['state'], state['reason']) == ('inaccessible', 'tavily_provider_quota')
+    parked = kst_now(bot.clock) + timedelta(seconds=3600)
+    assert state['next_at'] == parked.isoformat()
+    assert task(bot, tid)['state'] == 'pending' and task(bot, tid)['attempts'] == 0
+    assert 'tavily' not in usable_providers(bot.db, clock=bot.clock)
+    # Within the hour another run leaves the provider alone.
+    assert run(bot, initialize=False, max_requests=10)['requests'] == 0
+    assert private_client.call_count == 1
+    # After the hour, exactly one probe; still refused, parked again.
+    bot.clock.sleep(3600)
+    assert run(bot, initialize=False, max_requests=10)['requests'] == 1
+    assert private_client.call_count == 2
+    # Credits back: the parked task resumes and finishes the combinations.
+    bot.clock.sleep(3600)
+    private_client.return_value = response()
+    last = run(bot, initialize=False, max_requests=10)
+    assert last['completed'] == 1 and task(bot, tid)['state'] == 'done'

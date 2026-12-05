@@ -393,3 +393,33 @@ def test_news_render_reopen_needs_current_origin_policy(bot, monkeypatch, resume
         news_cache.execute("UPDATE news_robots SET expires_at=? WHERE origin=?", (expiry, origin))
     assert resume(bot.db, bot.clock, news_cache=news_cache) == [domain]
     assert resume(bot.db, bot.clock, news_cache=news_cache) == []
+
+
+def test_closed_venue_followups_are_pruned_and_never_regenerated(bot):
+    # An encyclopedia/OTA title closed as a venue kept ~15k language-counterpart
+    # follow-ups pending (84% of the fetch queue) after the identity closed.
+    from hanset_active.discover.reverse import followups
+    from hanset_active.util.followups import allows_followup
+    closed = upsert_venue(bot.db, 'Example Encyclopedia Entry', website='https://wiki.example/entry')
+    kept_vid = upsert_venue(bot.db, 'Example Sauna', website='https://example.com')
+    with bot.db:
+        bot.db.execute("UPDATE venues SET state='closed' WHERE venue_id=?", (closed,))
+    stale = [enqueue(bot.db, kind='fetch', url=f'https://{lang}.wiki.example/entry', venue_id=closed,
+                     discovered_via='reverse:lang_counterpart') for lang in ('aa', 'bb', 'cc')]
+    stale.append(enqueue(bot.db, kind='fetch', url='https://wiki.example/entry/price', venue_id=closed,
+                         discovered_via='reverse:site_links'))
+    kept = enqueue(bot.db, kind='fetch', url='https://example.com/price', venue_id=kept_vid,
+                   discovered_via='reverse:site_links')
+    result = prune_offsite_followups(bot.db, clock=bot.clock, apply=True)
+    assert result['total'] == 4 and result['by_domain'] == {'wiki.example': 4}
+    states = {r['task_id']: r['state'] for r in bot.db.execute('SELECT task_id,state FROM tasks')}
+    assert all(states[t] == 'dead' for t in stale) and states[kept] == 'pending'
+    venue = bot.db.execute('SELECT * FROM venues WHERE venue_id=?', (closed,)).fetchone()
+    assert not allows_followup(venue, 'https://wiki.example/entry/price', 'site_links')
+    page = {'url': 'https://wiki.example/entry', 'links': [
+        {'url': 'https://dd.wiki.example/entry', 'kind': 'internal', 'text': 'dd', 'hreflang': True},
+        {'url': 'https://wiki.example/entry/price', 'kind': 'internal', 'text': '요금', 'fields': ['price_day_pass']}]}
+    for strategy in ('site_links', 'lang_counterpart'):
+        assert followups(bot.db, venue, 'price_day_pass', [page], strategy=strategy, clock=bot.clock) == []
+    open_venue = bot.db.execute('SELECT * FROM venues WHERE venue_id=?', (kept_vid,)).fetchone()
+    assert allows_followup(open_venue, 'https://example.com/price', 'site_links')

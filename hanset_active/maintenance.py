@@ -14,7 +14,7 @@ from .util.urls import canonicalize, is_denied, is_excluded, registrable_domain
 
 def prune_offsite_followups(db, clock=None, apply=False):
     vias=tuple('reverse:'+s for s in FOCUSED_STRATEGIES); portals=portal_domains()
-    venues={r['venue_id']:dict(r) for r in db.execute('SELECT venue_id,domains,website FROM venues')}
+    venues={r['venue_id']:dict(r) for r in db.execute('SELECT venue_id,domains,website,state FROM venues')}
     rows=[dict(r) for r in db.execute("SELECT * FROM tasks WHERE state='pending' AND discovered_via IN (?,?,?,?)",vias)
         if not allows_followup(venues.get(r['venue_id']),r['url'],r['discovered_via'].split(':',1)[1],portals)]
     if apply:
