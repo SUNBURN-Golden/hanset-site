@@ -33,50 +33,139 @@ NULL origin and are unrecorded, not relabeled.
 
 ## Model routing and accounting
 
-Ranking, web extraction, and desktop summary ingestion start with
-`qwen4-max-preview` on the existing Qwen Token Plan. The loader reads
-`/home/box/.qwen/token_plan_key` or `HANSET_QWEN_KEY_FILE` at runtime. It
-refuses symlinks, checkout files, and invalid keys. Qwen disables thinking,
-omits `response_format`, and accepts a single JSON fence. The collector
-validates the returned JSON locally and discards reasoning.
+Web extraction, including daily and wide collection, and Instagram operator
+summary extraction try DeepSeek, then Codex, then eligible Qwen. Ranking tries
+eligible Qwen, then DeepSeek, then the local order. Both policies use the
+collector clock and skip Qwen until **2026-12-12 00:00 KST**. The scheduled
+active worker and twin use deterministic extraction.
 
-An insufficient-balance completion, including explicit quota or exhausted-usage
-errors, holds Qwen for the rest of the invocation across ranking and extraction.
-Later invocations skip Qwen while that observation is less than six hours old.
-At six hours, the first eligible completion serves as the recovery attempt.
-A parsed JSON object clears the hold and resumes Qwen routing. Another balance
-error restarts the six-hour window. Any other recovery failure holds Qwen for
-the rest of that invocation and preserves the original observation time, so
-the next invocation can try again. Ordinary rate limits and timeouts leave
-Qwen eligible for the next batch.
-
-When Qwen lacks credentials or reports an operational error, the collector
-can try DeepSeek using `DEEPSEEK_API_KEY`. `HANSET_DEEPSEEK_MODEL` selects
-`deepseek-flash` by default or `deepseek-v4-pro` on the same account. The
-DeepSeek fallback requires a healthy result less than six hours old. If
-health is missing or expired, one read-only balance probe checks
-`is_available`. A negative result is reused for six hours. Insufficient
-balance from a probe or completion disables DeepSeek for the invocation,
-including web ranking and split retries. A valid Qwen response requires no
-DeepSeek request. Model requests use direct sessions with bounded timeouts
-and disabled redirects. Approval is required for any plan upgrade or top-up.
+DeepSeek uses the existing account with `DEEPSEEK_API_KEY`.
+`HANSET_DEEPSEEK_MODEL` selects `deepseek-flash` by default or
+`deepseek-v4-pro`. Ranking and extraction share six-hour provider health.
+When health is unknown or expired, a read-only probe checks `is_available`.
+A current balance hold skips probes and completions for the rest of the run,
+including split batches. A 402, explicit insufficient-balance response, negative
+balance probe, or authentication failure takes effect immediately. A probe or
+extraction completion retries one rate limit, timeout, or transport failure
+after one second. Malformed balance responses mark DeepSeek unavailable and
+allow extraction to continue through the fallback chain. Shared transient
+health is recorded only after two transient failures. Ranking makes one
+completion attempt and preserves the previous
+health after a transient completion failure. Requests to provider APIs use
+direct sessions, exact-host locks, bounded timeouts, and disabled redirects.
+Approval is required for any plan upgrade or top-up.
 [DeepSeek balance API](https://api-docs.deepseek.com/api/get-user-balance/)
 
-`HANSET_ACTIVE_DIR/collect-runtime.sqlite3` holds provider health and a
-`model_usage` ledger of dispatched completions and probes. Each entry records
-the provider, model, time, outcome, input characters, requested output allowance,
-reported token usage, and cost basis. An explicit provider amount with currency
-is recorded as `provider_reported`. Unavailable cost is `unknown`. Balances,
-keys, headers, and provider bodies are discarded. Checkpoint budgets are
-cumulative KST-day counters. They do not gate model calls. Status `provider`
-counts dispatched completions in the invocation. Probes appear separately in
-the ledger. Run results and status report balance holds as
-`qwen_skipped: "insufficient_balance"` and `deepseek_skipped: "insufficient_balance"`.
+The isolated Codex fallback uses `/home/box/.local/bin/codex` at version
+`0.169.1`, with model `gpt-6.2-sol` and reasoning effort `high`. The
+supervisor checks the version and a synthetic loopback Responses turn before
+sending collector input. The check requires the selected model and effort,
+an empty tool catalog, and no side effects from the synthetic user settings.
+A failed check makes Codex unavailable. Non-interactive `codex exec` reads
+the instruction and sanitized batch from stdin in a private temporary
+directory. For file-backed authentication, the private `CODEX_HOME` links
+the operator's `auth.json` and `auth.lock` so credential refresh and
+operator login use the same lock. The collector creates a missing
+`auth.lock` with mode `0600`. Configuration, hooks, logs, and temporary
+files stay private. The launch also accepts the
+allowlisted `CODEX_API_KEY` and `OPENAI_API_KEY` environment variables.
+Instagram can use this path with CLI authentication alone. The per-user
+inference lock waits up to five seconds and execution has a 90-second deadline.
+A detached Linux reaper and its supervisor share the locked descriptor. The
+reaper, supervisor, and CLI run in distinct process groups. If either lock
+holder dies, the other retains the lock through process cleanup, including
+descendants that entered another session. Offline tests set
+`HANSET_COLLECT_DISABLE_CODEX=1` unless they supply a fixture CLI or use the
+pinned CLI against loopback.
+
+Qwen uses `qwen4-max-preview` on the existing Token Plan. Its loader reads
+`/home/box/.qwen/token_plan_key` or `HANSET_QWEN_KEY_FILE`, rejecting
+symlinks, checkout files, and invalid keys. Qwen disables thinking, omits
+`response_format`, and accepts a single JSON fence.
+
+An insufficient-balance completion, including explicit quota or exhausted-usage
+errors, holds Qwen for the rest of the invocation across both policies.
+Later invocations skip Qwen for six hours. At expiry, the first eligible
+completion serves as the recovery attempt. Decoding a JSON object records
+healthy provider status and clears `qwen_skipped` before channel validation.
+A channel rejection records `model_invalid`. The next batch can still call
+Qwen. A provider balance error renews the six-hour hold. Other failures before
+decoding preserve the original observation and hold Qwen for that invocation.
+Ordinary rate limits and timeouts outside recovery leave Qwen eligible for the
+next batch.
+
+The router checks batch limits before dispatch. A provider's answer must pass
+strict JSON, channel schema and item-index checks, and quote grounding before
+the attempt is recorded as successful. A malformed DeepSeek answer ends model
+routing with `model_invalid`. A malformed Codex answer can still reach eligible
+Qwen. A valid Qwen answer resolves the batch, and `model_invalid` from either
+fallback survives if neither produces a valid answer. When every failure is
+operational, the final reason comes from a failed DeepSeek completion, a failed
+Qwen attempt, a DeepSeek health hold, or Codex, in that order. The web collector
+splits a terminal invalid batch once and leaves invalid halves pending.
+Instagram keeps a failed batch in the inbox.
+
+`$HANSET_ACTIVE_DIR/collect-runtime.sqlite3` holds provider health and the
+durable `model_usage` ledger. Each ledger exports to its own
+`$HANSET_ACTIVE_DIR/costs/usage.jsonl`, which defaults to
+`/workspace/hanset-data/active/costs/usage.jsonl`. Each completion or probe
+records its attempt ID, dispatch time, provider, model, outcome, input
+characters, and reported token counts. Codex attempts use `provider=codex` and
+`model=sol62-high`. Their `estimated_output_tokens` is the batch allowance used
+for accounting and `max_output_tokens` is null. Explicit provider amounts with a
+currency use `cost_basis=provider_reported`. Otherwise the basis is
+`unknown` and amount and currency are null. Codex usage comes from one
+unambiguous completion of the original turn. Explicit IDs and ordered
+starts identify that turn even after a reroute, unexpected event, or nonzero
+exit makes the answer ineligible. A turn failure can supply a previously
+omitted ID. A later thread or turn start closes the attribution window.
+Rejected transcripts produce `model_transport`.
+At the deadline, the supervisor cleans up the CLI process tree and decodes
+complete events from the buffered stdout whether the pipe was open or closed.
+Attributable usage is recorded with `model_timeout`. A truncated trailing
+event is ignored, so a truncated completion alone leaves usage unknown.
+Reported output tokens reconcile the checkpoint estimate on both success
+and failure. The collector discards provider bodies, credentials, model
+reasoning, CLI events, and stderr.
+
+The Codex supervisor commits the dispatch before launch and commits reported
+usage to that row before sending the answer to the collector for validation.
+The row remains ineligible for export until it has a terminal outcome.
+After validation the supervisor commits the outcome, releases the inference
+lock, and acknowledges the collector. Supervisor death, lost acknowledgement,
+or collector disconnect during validation can finalize the row as
+`model_interrupted` with its committed usage. The reaper finalizes abandoned
+dispatches under the inference lock after cleaning up the CLI tree.
+It receives the attempt ID from the supervisor and checks that row directly.
+
+Web and Instagram startup schedule detached recovery for an existing ledger,
+including idle runs. The worker opens its own SQLite connection and inherits
+no collector lock descriptors. The worker finds candidate Codex dispatches
+before taking the inference lock. If it acquires the lock without waiting,
+it rechecks and finalizes those rows, then releases the lock before
+exporting terminal rows under `usage.lock`. Terminal rows remain
+eligible when the inference lock is busy or unavailable. Initialization creates
+the export index on an empty ledger. Recovery walks legacy ledgers by attempt
+ID using read queries, with a short SQLite write to acknowledge each append.
+A model call on an indexed ledger exports up to eight rows synchronously,
+including a journal replay. If model calls used a legacy ledger, router
+shutdown schedules a detached drain that waits for `usage.lock` and includes
+the final batch.
+The journal stores the attempt ID, file offset, and canonical line, so recovery
+can finish a partial append or acknowledge a complete append once without
+replaying inference. Costs and KST checkpoint budgets do not gate model calls.
+
+The invocation status `provider` counts dispatched completions for
+`deepseek`, `codex`, and `qwen`. Daily `provider_calls` also includes
+balance probes and accepts older metrics lines and append journals that
+contain only DeepSeek and Qwen. Balance holds appear as
+`deepseek_skipped: "insufficient_balance"` or
+`qwen_skipped: "insufficient_balance"`.
 
 ### Web batches and recovery
 
 Web collection uses the guarded active fetcher. The fixed User-Agent includes
-`hanset@soulbound.co.kr`. Requests serialize per registrable domain, and each
+`hanset@soulbound.co.kr`. Requests serialize per exact hostname, and each
 redirect must pass URL guards before the destination is contacted. Web jobs use
 HTTPS except in loopback fixtures. Instagram, asset, and policy pages never
 reach web extraction. Fetch and model volume have no per-run or daily page

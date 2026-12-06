@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 
 from hanset_active.collect.config import CollectSettings
-from hanset_active.collect.deepseek import QWEN_ENDPOINT
 from hanset_active.collect.service import run_ingest, run_status
 from hanset_active.collect.state import State
 from hanset_active.util.timeutil import FakeClock
@@ -142,7 +141,7 @@ def test_ingest_stores_source_claim_and_deletes_batch(tmp_path, monkeypatch):
     assert SENTINEL not in json.dumps(status) and KEY not in json.dumps(status)
 
 
-def test_ingest_falls_back_to_healthy_deepseek(tmp_path, monkeypatch):
+def test_ingest_uses_healthy_deepseek_first(tmp_path, monkeypatch):
     from tests.active_bot.test_collect_deepseek import healthy
 
     _qwen_key_file(tmp_path, monkeypatch)
@@ -155,10 +154,8 @@ def test_ingest_falls_back_to_healthy_deepseek(tmp_path, monkeypatch):
     fallback.probe = healthy()
     result = run_ingest(settings, clock=_clock(), qwen_session=primary, session=fallback)
     assert result['success'] and result['collected']
-    assert result['provider'] == {'qwen': 1, 'deepseek': 1}
-    assert len(primary.calls) == len(fallback.calls) == len(fallback.probes) == 1
-    assert primary.calls[0]['url'] == QWEN_ENDPOINT
-    assert fallback.calls[0]['json']['messages'] == primary.calls[0]['json']['messages']
+    assert result['provider'] == {'deepseek': 1}
+    assert not primary.calls and len(fallback.calls) == len(fallback.probes) == 1
     assert fallback.calls[0]['json']['messages'][0]['content'].startswith('The input is a minimal operator summary')
     assert QWEN_KEY not in json.dumps(result)
     assert not (settings.inbox / 'batch.jsonl').exists()

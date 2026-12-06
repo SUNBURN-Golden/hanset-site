@@ -55,8 +55,8 @@ def capture_extraction(monkeypatch):
         rows.append(row.copy())
         offer(self, row)
 
-    def empty(self, documents, **kwargs):
-        return {'items': [{'index': item['index'], 'claims': []} for item in documents]}
+    def empty(self, documents, *, validate, **kwargs):
+        return validate({'items': [{'index': item['index'], 'claims': []} for item in documents]})
 
     monkeypatch.setattr(service.WebExtraction, 'offer', capture)
     monkeypatch.setattr(service.DeepSeek, 'ask', empty)

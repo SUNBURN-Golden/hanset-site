@@ -23,9 +23,9 @@ from hanset_active.util.urls import registrable_domain
 from hanset_twin.daemon import AlreadyRunning as CollectorBusy
 from hanset_twin.daemon import ProcessLock
 
-from . import CollectError, runtime
+from . import CollectError, codex_exec, runtime
 from .config import IG_READ_MAX, SUBPAGE_MAX, CollectSettings, domain_allowed
-from .deepseek import DeepSeek, credentials_present
+from .deepseek import DeepSeek, Policy, credentials_present
 from .ground import SUMMARY_INSTRUCTION, parse_items, secrets, summary_items
 from .ingest import load_watchlist, parse_batch, security_flag, within_window
 from .state import State
@@ -45,7 +45,7 @@ from .watchlist_proposals import inspect_page, write_proposals
 RETRYABLE = frozenset({
     'model_timeout', 'model_transport', 'model_rate_limited', 'model_invalid',
     'model_unavailable', 'model_auth', 'model_input_limit', 'missing_credentials',
-    'model_insufficient_balance',
+    'model_insufficient_balance', 'model_interrupted',
 })
 PAGE_SAMPLE = 200
 PROMOTION_DIAGNOSTICS = (
@@ -99,7 +99,7 @@ def public_result(result):
         out['rejections'] = dict(rejections)
     providers = result.get('provider')
     if isinstance(providers, dict) and all(
-            key in ('deepseek', 'qwen') and type(value) is int and 0 <= value
+            key in runtime.PROVIDERS and type(value) is int and 0 <= value
             for key, value in providers.items()):
         out['provider'] = dict(providers)
     if result.get('deepseek_skipped') == 'insufficient_balance':
@@ -165,12 +165,9 @@ def _extract_summaries(rows, *, settings, state, session, qwen_session, clock):
         def commit(batch):
             if not batch:
                 return
-            answer = router.ask(summary_items(batch), instruction=SUMMARY_INSTRUCTION)
-            try:
-                parsed = parse_items(answer, batch)
-            except CollectError:
-                router.reject_last()
-                raise
+            parsed = router.ask(summary_items(batch), policy=Policy.EXTRACTION,
+                                instruction=SUMMARY_INSTRUCTION,
+                                validate=lambda answer: parse_items(answer, batch))
             for row, (grounded, _) in zip(batch, parsed):
                 disposition, ids = record(
                     db, kind='instagram', url=row['url'], text_hash=digest(row['text']), disposition='applied',
@@ -225,6 +222,7 @@ def run_web(settings, *, targets_path=None, clock=None, session=None, qwen_sessi
         with ExitStack() as stack:
             if not collector_lock_held:
                 stack.enter_context(ProcessLock(settings.data_dir / 'daemon.lock'))
+            codex_exec.schedule_recovery(settings.active_dir)
             # Materialize authorization before opening a writable active DB.
             assembled = assemble_targets(settings, now=kst_now(clock), testing=testing,
                                          include_watchlist=not targets_path)
@@ -594,6 +592,7 @@ def run_ingest(settings, *, inbox_file=None, clock=None, session=None, qwen_sess
         _prepare_dir(settings.data_dir)
         _prepare_dir(settings.inbox)
         with ProcessLock(settings.data_dir / 'daemon.lock'):
+            codex_exec.schedule_recovery(settings.active_dir)
             return _run_ingest(settings, inbox_file=inbox_file, clock=clock, session=session, qwen_session=qwen_session)
     except CollectorBusy:
         return public_result(_base('already_running', 'already_running', success=False, collected=False, mode=mode))
@@ -657,7 +656,7 @@ def _run_ingest(settings, *, inbox_file, clock, session, qwen_session):
         path.unlink()
         reason = next(iter(rejected), 'input_invalid')
         return _finish(state, _base('done', reason, success=True, collected=False, mode='instagram', rejections=rejected), clock)
-    if not credentials_present():
+    if not credentials_present(clock):
         return _finish(state, _base('error', 'missing_credentials', success=False, collected=False, mode='instagram'), clock)
     try:
         pages, claims = _extract_summaries(documents, settings=settings, state=state, session=session,

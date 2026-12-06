@@ -17,10 +17,11 @@ from .plan import identity
 from .private_io import Busy, json_bytes, lock, read, read_json, replace, sync_directory
 from .promotion import assess
 from .promotion_ops import automatic_policy, current_inventory, snapshot_assessment_inputs
+from .runtime import PROVIDERS
 from .store import connect_readonly, read_claims
 
 CLOSE = time(23, 30)
-PROVIDERS = ('deepseek', 'qwen')
+LEGACY_PROVIDERS = ('deepseek', 'qwen')
 LEGACY_INVENTORY = {'seeds_total', 'targets', 'facts_total', 'unverified_total', 'tavily_used'}
 INVENTORY = LEGACY_INVENTORY | {'seed_domains_total', 'seed_venues_total', 'fact_candidates_total'}
 EVENTS = {'date', 'provider_calls', 'seeds_new', 'pages_fetched', 'claims_new', 'deploys', 'deploy_failures'}
@@ -254,7 +255,7 @@ class DailyMetrics:
         with ledger(self.model_path) as model:
             if has_table(model, 'model_usage'):
                 provider_calls.update(model.execute('''SELECT provider,count(*) FROM model_usage
-                    WHERE dispatched_at>=? AND dispatched_at<? AND provider IN (?,?) GROUP BY provider''',
+                    WHERE dispatched_at>=? AND dispatched_at<? AND provider IN (?,?,?) GROUP BY provider''',
                     (*bounds, *PROVIDERS)))
         outcomes = self.outbox.terminal_attempts(start, stop)
         return {**observed, 'date': day.isoformat(), 'seeds_new': seeds_new, 'pages_fetched': pages,
@@ -266,8 +267,8 @@ class DailyMetrics:
         return (isinstance(row, dict) and row.keys() in (LEGACY_KEYS, KEYS)
                 and date.fromisoformat(row['date']).isoformat() == row['date']
                 and isinstance(row['provider_calls'], dict)
-                and set(row['provider_calls']) == set(PROVIDERS)
-                and counts_valid(row['provider_calls'], PROVIDERS)
+                and set(row['provider_calls']) in (set(PROVIDERS), set(LEGACY_PROVIDERS))
+                and counts_valid(row['provider_calls'], row['provider_calls'])
                 and counts_valid(row, row.keys() - {'date', 'provider_calls'}))
 
     def _recover_append(self):

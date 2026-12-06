@@ -7,6 +7,7 @@ import requests
 
 from hanset_active.collect import runtime
 from hanset_active.collect.config import CollectSettings
+from hanset_active.collect.deepseek import QWEN_RESUMES_AT
 from hanset_active.collect.service import run_status, run_web
 from hanset_active.collect.state import State
 from hanset_active.db import connect
@@ -500,9 +501,9 @@ def test_balance_holds_stop_both_providers_across_batches(tmp_path, monkeypatch,
     import sqlite3
     from tests.active_bot.test_collect_deepseek import healthy
 
-    _qwen_key_file(tmp_path, monkeypatch)
+    _qwen_key_file(tmp_path, monkeypatch, eligible=False)
     monkeypatch.setenv('DEEPSEEK_API_KEY', KEY)
-    clock = FakeClock()
+    clock = FakeClock(QWEN_RESUMES_AT)
     source = None if matching else lambda _: 'Official venue information. ' * 6
     settings, path, urls, _, _ = _fake_workset(tmp_path, monkeypatch, 8, source=source)
     failing = Session(Response(402, b'PRIVATE_QWEN_BODY'))
@@ -523,9 +524,9 @@ def test_balance_holds_stop_both_providers_across_batches(tmp_path, monkeypatch,
         assert dict(db.execute('SELECT requested_url,reason FROM extraction_retries')) == dict.fromkeys(
             urls, 'model_insufficient_balance')
         assert db.execute('SELECT provider,kind,outcome FROM model_usage ORDER BY attempt_id').fetchall() == [
-            ('qwen', 'completion', 'model_insufficient_balance'),
             ('deepseek', 'probe', 'healthy'),
             ('deepseek', 'completion', 'model_insufficient_balance'),
+            ('qwen', 'completion', 'model_insufficient_balance'),
         ]
     with sqlite3.connect(settings.data_dir / 'collector.sqlite3') as db:
         assert db.execute("SELECT count(*) FROM receipts WHERE disposition='rules_only'").fetchone()[0] == (
@@ -542,7 +543,7 @@ def test_balance_holds_stop_both_providers_across_batches(tmp_path, monkeypatch,
         assert db.execute(
             "SELECT count(*) FROM claim_reconciliations WHERE disposition='model_confirmed'").fetchone()[0] == (
                 8 if matching else 0)
-    assert len(fallback.probes) == len(fallback.calls) == 1
+    assert len(fallback.probes) == len(fallback.calls) == 2
     output = capsys.readouterr()
     blob = _stored_text(settings.data_dir) + _stored_text(settings.active_dir) + (output.out + output.err).encode()
     for sentinel in (KEY, QWEN_KEY, 'PRIVATE_QWEN_BODY', 'PRIVATE_DEEPSEEK_BODY', 'BALANCE_SENTINEL'):
@@ -552,10 +553,10 @@ def test_balance_holds_stop_both_providers_across_batches(tmp_path, monkeypatch,
 def test_deepseek_timeout_with_qwen_held_leaves_page_pending(tmp_path, monkeypatch):
     import sqlite3
 
-    enable_qwen(monkeypatch)
+    _qwen_key_file(tmp_path, monkeypatch, eligible=False)
     monkeypatch.setenv('DEEPSEEK_API_KEY', KEY)
     settings, path, urls, _, _ = _fake_workset(tmp_path, monkeypatch, 1)
-    clock = FakeClock()
+    clock = FakeClock(QWEN_RESUMES_AT)
     with closing(runtime.connect(settings.active_dir)) as db:
         runtime.remember_health(db, 'qwen', clock, 'insufficient_balance')
         runtime.remember_health(db, 'deepseek', clock, 'healthy')
@@ -565,14 +566,14 @@ def test_deepseek_timeout_with_qwen_held_leaves_page_pending(tmp_path, monkeypat
 
     assert result['state'] == 'partial' and result['reason'] == 'model_timeout'
     assert result['qwen_skipped'] == 'insufficient_balance'
-    assert result['provider'] == {'deepseek': 1} and not qwen.calls
-    assert len(fallback.calls) == 1 and not fallback.probes
+    assert result['provider'] == {'deepseek': 2} and not qwen.calls
+    assert len(fallback.calls) == 2 and not fallback.probes
     assert result['counts']['pending'] == 1 and result['counts']['rules_fallback'] == 0
     assert [page for page in result['pages'] if page['url']] == [
         {'url': urls[0], 'disposition': 'pending_extraction'}]
     with closing(runtime.connect(settings.active_dir)) as db:
         assert db.execute('SELECT provider,kind,outcome FROM model_usage').fetchall() == [
-            ('deepseek', 'completion', 'model_timeout')]
+            ('deepseek', 'completion', 'model_timeout')] * 2
         assert db.execute('SELECT requested_url,reason FROM extraction_retries').fetchall() == [
             (urls[0], 'model_timeout')]
     with sqlite3.connect(settings.data_dir / 'collector.sqlite3') as db:

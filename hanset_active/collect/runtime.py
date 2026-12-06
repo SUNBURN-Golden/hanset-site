@@ -1,13 +1,24 @@
 """Durable collector accounting and work metadata. No provider or page bodies."""
+import logging
+import math
 import os
+import stat
 import sqlite3
-from contextlib import closing
 from datetime import timedelta
 
 from hanset_active.util.timeutil import kst_now
 
-from . import CollectError
+from . import CollectError, private_io
 from .config import outside
+
+PROVIDERS = ('deepseek', 'qwen', 'codex')
+_USAGE_COLUMNS = {
+    'estimated_output_tokens': 'INTEGER',
+    'cached_input_tokens': 'INTEGER',
+    'cache_write_input_tokens': 'INTEGER',
+    'reasoning_output_tokens': 'INTEGER',
+    'exported': 'INTEGER NOT NULL DEFAULT 0',
+}
 
 _SCHEMA = '''
 CREATE TABLE IF NOT EXISTS provider_health (
@@ -53,6 +64,12 @@ def connect(directory):
             db.execute('BEGIN IMMEDIATE')
             if not any(row[1] == 'identity_mode' for row in db.execute('PRAGMA table_info(extraction_retries)')):
                 db.execute('ALTER TABLE extraction_retries ADD COLUMN identity_mode TEXT')
+            columns = {row[1] for row in db.execute('PRAGMA table_info(model_usage)')}
+            for name, sql_type in _USAGE_COLUMNS.items():
+                if name not in columns:
+                    db.execute(f'ALTER TABLE model_usage ADD COLUMN {name} {sql_type}')
+            if db.execute('SELECT 1 FROM model_usage LIMIT 1').fetchone() is None:
+                _create_usage_index(db)
         return db
     except BaseException:
         db.close()
@@ -80,26 +97,172 @@ def remember_health(db, provider, clock, outcome):
                       outcome=excluded.outcome''', (provider, kst_now(clock).isoformat(), outcome))
 
 
-def dispatched(db, provider, model, kind, clock, chars, output):
+def token_count(value):
+    return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
+
+
+def provider_cost(cost, currency):
+    if (type(cost) not in (int, float) or not 0 <= cost <= 1e12
+            or not math.isfinite(cost) or currency not in ('USD', 'CNY', 'KRW')):
+        return None, None
+    return cost, currency
+
+
+def dispatched(db, provider, model, kind, clock, chars, max_output_tokens=0, *, estimated_output_tokens=None):
+    return dispatched_at(db, provider, model, kind, kst_now(clock).isoformat(), chars, max_output_tokens,
+                         estimated_output_tokens=estimated_output_tokens)
+
+
+def dispatched_at(db, provider, model, kind, at, chars, max_output_tokens=0, *, estimated_output_tokens=None,
+                  on_insert=None):
     with db:
-        return db.execute('''INSERT INTO model_usage
-            (provider,model,kind,dispatched_at,outcome,input_chars,max_output_tokens)
-            VALUES (?,?,?,?,'dispatched',?,?)''',
-            (provider, model, kind, kst_now(clock).isoformat(), chars, output)).lastrowid
+        attempt = db.execute('''INSERT INTO model_usage
+            (provider,model,kind,dispatched_at,outcome,input_chars,max_output_tokens,estimated_output_tokens)
+            VALUES (?,?,?,?,'dispatched',?,?,?)''',
+            (provider, model, kind, at, chars, max_output_tokens, estimated_output_tokens)).lastrowid
+        if on_insert is not None:
+            on_insert(attempt)
+    return attempt
 
 
-def finished(db, attempt, outcome, *, prompt=None, completion=None, cost=None, currency=None):
+def finished(db, attempt, outcome, *, prompt=None, completion=None, cost=None, currency=None,
+             cached_input_tokens=None, cache_write_input_tokens=None, reasoning_output_tokens=None):
     with db:
         db.execute('''UPDATE model_usage SET outcome=?,prompt_tokens=?,completion_tokens=?,
-                      cost_basis=?,cost_amount=?,cost_currency=? WHERE attempt_id=?''',
+                      cost_basis=?,cost_amount=?,cost_currency=?,cached_input_tokens=?,
+                      cache_write_input_tokens=?,reasoning_output_tokens=?
+                      WHERE attempt_id=? AND outcome='dispatched' ''',
                    (outcome, prompt, completion, 'provider_reported' if cost is not None else 'unknown',
-                    cost, currency, attempt))
+                    cost, currency, cached_input_tokens, cache_write_input_tokens,
+                    reasoning_output_tokens, attempt))
 
 
-def invalid_output(directory, attempt):
-    if attempt is not None:
-        with closing(connect(directory)) as db, db:
-            db.execute("UPDATE model_usage SET outcome='model_invalid' WHERE attempt_id=?", (attempt,))
+def record_codex_usage(db, attempt, *, prompt=None, completion=None, cost=None, currency=None,
+                       cached_input_tokens=None, cache_write_input_tokens=None, reasoning_output_tokens=None):
+    with db:
+        db.execute('''UPDATE model_usage SET prompt_tokens=?,completion_tokens=?,
+                      cost_basis=?,cost_amount=?,cost_currency=?,cached_input_tokens=?,
+                      cache_write_input_tokens=?,reasoning_output_tokens=?
+                      WHERE attempt_id=? AND provider='codex' AND outcome='dispatched' ''',
+                   (prompt, completion, 'provider_reported' if cost is not None else 'unknown',
+                    cost, currency, cached_input_tokens, cache_write_input_tokens, reasoning_output_tokens, attempt))
+
+
+_FINISH_CODEX = '''UPDATE model_usage SET outcome=?
+                  WHERE attempt_id=? AND provider='codex' AND outcome='dispatched' '''
+
+
+def finish_codex(db, attempt, outcome):
+    with db:
+        db.execute(_FINISH_CODEX, (outcome, attempt))
+
+
+def dispatched_codex_attempts(db):
+    rows = db.execute("SELECT attempt_id FROM model_usage WHERE provider='codex' AND outcome='dispatched'")
+    return [attempt for (attempt,) in rows]
+
+
+def interrupt_codex(db, attempts):
+    with db:
+        db.executemany(_FINISH_CODEX, (('model_interrupted', attempt) for attempt in attempts))
+
+
+_EXPORT_FIELDS = ('attempt_id', 'provider', 'model', 'kind', 'dispatched_at', 'outcome',
+                  'input_chars', 'max_output_tokens', 'estimated_output_tokens', 'prompt_tokens', 'completion_tokens',
+                  'cached_input_tokens', 'cache_write_input_tokens', 'reasoning_output_tokens',
+                  'cost_basis', 'cost_amount', 'cost_currency')
+_EXPORT_SELECT = 'SELECT ' + ','.join(_EXPORT_FIELDS) + " FROM model_usage WHERE outcome!='dispatched'"
+
+
+def usage_index_ready(db):
+    return db.execute("""SELECT 1 FROM sqlite_master
+                         WHERE type='index' AND name='model_usage_unexported'""").fetchone() is not None
+
+
+def _create_usage_index(db):
+    db.execute('''CREATE INDEX IF NOT EXISTS model_usage_unexported ON model_usage(attempt_id)
+                  WHERE exported=0 AND outcome!='dispatched' ''')
+
+
+def _usage_line(row):
+    entry = dict(zip(_EXPORT_FIELDS, row))
+    if entry['estimated_output_tokens'] is None:
+        # Preserve the canonical line for existing append journals.
+        del entry['estimated_output_tokens']
+    elif entry['max_output_tokens'] == 0:
+        entry['max_output_tokens'] = None  # SQLite's legacy NOT NULL column uses zero for no limit.
+    return private_io.json_bytes(entry)
+
+
+def _recover_usage_append(db, stream, journal, pending):
+    offset, attempt = pending['offset'], pending['attempt_id']
+    row = db.execute(_EXPORT_SELECT + ' AND attempt_id=?', (attempt,)).fetchone()
+    if row is None or type(offset) is not int or offset < 0 or type(attempt) is not int:
+        raise ValueError('usage_journal_invalid')
+    data = _usage_line(row)
+    if pending['line'] != data.decode():
+        raise ValueError('usage_journal_invalid')
+    size = stream.seek(0, os.SEEK_END)
+    if not offset <= size <= offset + len(data):
+        raise ValueError('usage_append_conflict')
+    if offset:
+        stream.seek(offset - 1)
+        if stream.read(1) != b'\n':
+            raise ValueError('usage_append_conflict')
+    stream.seek(offset)
+    prefix = stream.read(len(data))
+    if not data.startswith(prefix):
+        raise ValueError('usage_append_conflict')
+    stream.write(data[len(prefix):])
+    stream.flush()
+    os.fsync(stream.fileno())
+    private_io.sync_directory(journal.parent)
+    with db:
+        db.execute('UPDATE model_usage SET exported=1 WHERE attempt_id=?', (attempt,))
+    journal.unlink()
+    private_io.sync_directory(journal.parent)
+
+
+def export_usage(directory, db, *, limit=None, wait_for_lock=False):
+    directory = outside(directory) / 'costs'
+    journal = directory / 'usage-append.json'
+    unexported = _EXPORT_SELECT + ' AND exported=0'
+    first_row = unexported + ' ORDER BY attempt_id LIMIT 1'
+    # Legacy ledgers use the primary key to advance through history. Each
+    # lookup is read-only, and only the individual append acknowledgement writes.
+    next_row = unexported + ' AND attempt_id>? ORDER BY attempt_id LIMIT 1'
+    try:
+        with private_io.lock(directory / 'usage.lock', blocking=wait_for_lock):
+            try:
+                pending = private_io.read_json(journal)
+                if not isinstance(pending, dict):
+                    raise ValueError('usage_journal_invalid')
+            except FileNotFoundError:
+                pending = None
+            row = db.execute(first_row).fetchone() if pending is None else None
+            if pending is None and row is None:
+                return
+            fd = os.open(directory / 'usage.jsonl',
+                         os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            with os.fdopen(fd, 'r+b') as stream:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError('usage_file_invalid')
+                count = 0
+                if pending is not None:
+                    _recover_usage_append(db, stream, journal, pending)
+                    count += 1
+                    row = db.execute(first_row).fetchone() if limit is None or count < limit else None
+                while row is not None:
+                    offset = stream.seek(0, os.SEEK_END)
+                    pending = {'attempt_id': row[0], 'offset': offset, 'line': _usage_line(row).decode()}
+                    private_io.replace(journal, private_io.json_bytes(pending))
+                    _recover_usage_append(db, stream, journal, pending)
+                    count += 1
+                    row = db.execute(next_row, (row[0],)).fetchone() if limit is None or count < limit else None
+    except private_io.Busy:
+        pass
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+        logging.getLogger(__name__).warning('usage_export_deferred')
 
 
 def web_completed(db, state, *, testing):

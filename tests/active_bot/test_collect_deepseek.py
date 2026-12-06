@@ -1,5 +1,6 @@
 """DeepSeek parsing, budgets, and grounding. No live model call."""
 import json
+from datetime import datetime
 from pathlib import Path
 import os
 import sqlite3
@@ -10,14 +11,14 @@ import requests
 from hanset_active.collect import CollectError
 from hanset_active.collect.config import CollectSettings
 from hanset_active.collect.deepseek import (
-    BALANCE_ENDPOINT, ENDPOINT, INPUT_LIMIT, OUTPUT_TOKENS_PER_ITEM, QWEN_ENDPOINT, QWEN_MODEL, DeepSeek,
-    _response,
+    BALANCE_ENDPOINT, ENDPOINT, INPUT_LIMIT, OUTPUT_TOKENS_PER_ITEM, QWEN_ENDPOINT, QWEN_MODEL,
+    QWEN_RESUMES_AT, DeepSeek, Policy, _response,
 )
 from hanset_active.collect.ground import bounded_text, ground
 from hanset_active.collect.state import State
 from hanset_active.config import REPO_ROOT
 from hanset_active.extract import fields as field_rules
-from hanset_active.util.timeutil import FakeClock, kst_now
+from hanset_active.util.timeutil import FakeClock, KST, kst_now
 
 KEY = 'unit-test-key-value'
 QWEN_KEY = 'unit-test-qwen-key-value'
@@ -48,9 +49,11 @@ def _hours_value():
     return {'hours': row['value']['hours'], 'scope': row['value']['scope']}
 
 
-def _qwen_key_file(tmp_path, monkeypatch, value=QWEN_KEY):
+def _qwen_key_file(tmp_path, monkeypatch, value=QWEN_KEY, *, eligible=True):
     """Fixture key only; the host key file is never read by tests."""
-    from hanset_active.collect import credentials
+    from hanset_active.collect import credentials, deepseek
+    if eligible:
+        monkeypatch.setattr(deepseek, 'QWEN_RESUMES_AT', datetime(2025, 1, 1, tzinfo=KST))
     path = tmp_path / 'qwen-key'
     path.write_text(value)
     monkeypatch.setenv('HANSET_QWEN_KEY_FILE', str(path))
@@ -126,13 +129,16 @@ def _envelope(payload, usage=20, extra=''):
     (429, 'quota_exceeded', 'model_insufficient_balance'),
     (429, 'usage_exhausted', 'model_insufficient_balance'),
     (402, 'billing_hard_limit_reached', 'model_insufficient_balance'),
+    (402, 'invalid_api_key', 'model_insufficient_balance'),
+    (401, 'service_unavailable', 'model_auth'),
+    (408, 'service_unavailable', 'model_timeout'),
+    (429, 'service_unavailable', 'model_rate_limited'),
     (400, 'invalid_api_key', 'model_auth'),
     (400, 'model_not_found', 'model_unavailable'),
     (400, 'rate_limit_exceeded', 'model_rate_limited'),
     (503, 'service_unavailable', 'model_unavailable'),
     (503, 'provider_unavailable', 'model_unavailable'),
     (302, 'provider_unavailable', 'model_unavailable'),
-    (402, 'invalid_api_key', 'model_auth'),
     (200, 'provider_unavailable', 'model_unavailable'),
 ])
 def test_response_classifies_provider_error(status, code, reason, tmp_path):
@@ -284,22 +290,22 @@ def _qwen_health(tmp_path):
 
 @pytest.mark.parametrize('status,code', [(402, None), (429, 'usage_exhausted'), (429, 'quota_exceeded')])
 def test_qwen_balance_failure_stops_dispatch_for_invocation(tmp_path, monkeypatch, status, code):
-    enable_qwen(monkeypatch)
+    _qwen_key_file(tmp_path, monkeypatch, eligible=False)
     body = {'error': {'code': code}} if code else {}
     qwen = Session(Response(status, json.dumps(body).encode()))
-    state = _state(tmp_path)
+    state = _state(tmp_path, FakeClock(QWEN_RESUMES_AT))
     observed_at = kst_now(state.clock).isoformat()
     documents = [{'text': 'fixture'}]
 
     with DeepSeek(state, qwen_session=qwen) as router:
         with pytest.raises(CollectError, match='^model_insufficient_balance$'):
-            router.ask(documents)
+            router.ask(documents, policy=Policy.RANKING)
     state.clock.sleep(6 * 3600)
     with DeepSeek(state, qwen_session=qwen) as router:
         for _ in range(2):
             with pytest.raises(CollectError, match='^model_insufficient_balance$'):
-                router.ask(documents)
-            assert router.last_attempt is None
+                router.ask(documents, policy=Policy.RANKING)
+            assert router.last_model is None
 
     assert len(qwen.calls) == 1 and not qwen.probes
     assert state.qwen_skipped == 'insufficient_balance'
@@ -316,15 +322,15 @@ def test_qwen_balance_failure_stops_dispatch_for_invocation(tmp_path, monkeypatc
 ])
 def test_qwen_ordinary_transient_failure_leaves_next_completion_eligible(
         tmp_path, monkeypatch, response, error, reason):
-    enable_qwen(monkeypatch)
-    state = _state(tmp_path)
+    _qwen_key_file(tmp_path, monkeypatch, eligible=False)
+    state = _state(tmp_path, FakeClock(QWEN_RESUMES_AT))
     qwen = Session(response, error)
     documents = [{'text': 'fixture'}]
     with DeepSeek(state, qwen_session=qwen) as router:
         with pytest.raises(CollectError, match=f'^{reason}$'):
-            router.ask(documents)
+            router.ask(documents, policy=Policy.RANKING)
         qwen.response, qwen.error = _envelope({'ok': True}), None
-        assert router.ask(documents) == {'ok': True}
+        assert router.ask(documents, policy=Policy.RANKING) == {'ok': True}
     assert len(qwen.calls) == 2
     assert state.model_providers == {'qwen': 2}
     assert state.qwen_skipped is None and _qwen_health(tmp_path) is None
@@ -332,12 +338,12 @@ def test_qwen_ordinary_transient_failure_leaves_next_completion_eligible(
 
 @pytest.fixture
 def qwen_balance_hold(tmp_path, monkeypatch):
-    enable_qwen(monkeypatch)
-    clock = FakeClock()
+    _qwen_key_file(tmp_path, monkeypatch, eligible=False)
+    clock = FakeClock(QWEN_RESUMES_AT)
     observed_at = kst_now(clock).isoformat()
     with DeepSeek(_state(tmp_path, clock), qwen_session=Session(Response(402, b'{}'))) as router:
         with pytest.raises(CollectError, match='^model_insufficient_balance$'):
-            router.ask([{'text': 'fixture'}])
+            router.ask([{'text': 'fixture'}], policy=Policy.RANKING)
     return clock, observed_at
 
 
@@ -349,7 +355,7 @@ def test_qwen_fresh_balance_observation_skips_without_refresh(tmp_path, qwen_bal
     with DeepSeek(state, qwen_session=qwen) as router:
         for _ in range(2):
             with pytest.raises(CollectError, match='^model_insufficient_balance$'):
-                router.ask([{'text': 'fixture'}])
+                router.ask([{'text': 'fixture'}], policy=Policy.RANKING)
     assert not qwen.calls and not state.model_providers
     assert state.qwen_skipped == 'insufficient_balance'
     assert state.data['budgets']['model_calls'] == len(usage(tmp_path)) == 1
@@ -362,12 +368,39 @@ def test_qwen_success_at_expiry_clears_balance_hold(tmp_path, qwen_balance_hold)
     state = _state(tmp_path, clock)
     qwen = Session(_envelope({'ok': True}))
     with DeepSeek(state, qwen_session=qwen) as router:
-        assert router.ask([{'text': 'fixture'}]) == {'ok': True}
+        assert router.ask([{'text': 'fixture'}], policy=Policy.RANKING) == {'ok': True}
         assert state.qwen_skipped is None
         assert _qwen_health(tmp_path) == ('healthy', kst_now(clock).isoformat())
-        assert router.ask([{'text': 'fixture'}]) == {'ok': True}
+        assert router.ask([{'text': 'fixture'}], policy=Policy.RANKING) == {'ok': True}
     assert len(qwen.calls) == 2 and not qwen.probes
     assert state.model_providers == {'qwen': 2}
+
+
+@pytest.mark.parametrize('policy', list(Policy))
+def test_qwen_decoded_recovery_clears_hold_before_channel_validation(tmp_path, qwen_balance_hold, policy):
+    clock, _ = qwen_balance_hold
+    clock.sleep(6 * 3600)
+    state = _state(tmp_path, clock)
+    qwen = Session(_envelope({'invalid_for_channel': True}))
+    expected_health = ('healthy', kst_now(clock).isoformat())
+
+    def reject(answer):
+        assert answer == {'invalid_for_channel': True}
+        assert _qwen_health(tmp_path) == expected_health
+        assert state.qwen_skipped is None
+        raise CollectError('model_invalid')
+
+    documents = [{'text': 'fixture'}]
+    with DeepSeek(state, qwen_session=qwen) as router:
+        with pytest.raises(CollectError, match='^model_invalid$'):
+            router.ask(documents, policy=policy, validate=reject)
+        qwen.response = _envelope({'ok': True})
+        assert router.ask(documents, policy=policy) == {'ok': True}
+    assert len(qwen.calls) == 2 and not qwen.probes
+    assert state.qwen_skipped is None and _qwen_health(tmp_path) == expected_health
+    assert [row[:4] for row in usage(tmp_path)] == [
+        ('qwen', QWEN_MODEL, 'completion', outcome) for outcome in ('model_insufficient_balance', 'model_invalid', 'ok')
+    ]
 
 
 def test_qwen_balance_failure_at_expiry_renews_hold(tmp_path, qwen_balance_hold):
@@ -381,7 +414,7 @@ def test_qwen_balance_failure_at_expiry_renews_hold(tmp_path, qwen_balance_hold)
         with DeepSeek(state, qwen_session=qwen) as router:
             for _ in range(2):
                 with pytest.raises(CollectError, match='^model_insufficient_balance$'):
-                    router.ask([{'text': 'fixture'}])
+                    router.ask([{'text': 'fixture'}], policy=Policy.RANKING)
         assert state.qwen_skipped == 'insufficient_balance'
         assert state.model_providers == ({'qwen': 1} if delay == 0 else {})
     assert len(qwen.calls) == 1
@@ -402,9 +435,9 @@ def test_qwen_other_recovery_failures_hold_only_current_invocation(
         qwen = Session(response, error)
         with DeepSeek(state, qwen_session=qwen) as router:
             with pytest.raises(CollectError, match=f'^{reason}$'):
-                router.ask([{'text': 'fixture'}])
+                router.ask([{'text': 'fixture'}], policy=Policy.RANKING)
             with pytest.raises(CollectError, match='^model_insufficient_balance$'):
-                router.ask([{'text': 'fixture'}])
+                router.ask([{'text': 'fixture'}], policy=Policy.RANKING)
         assert len(qwen.calls) == 1 and not qwen.probes
         assert state.qwen_skipped == 'insufficient_balance'
         assert state.model_providers == {'qwen': 1}
@@ -414,14 +447,14 @@ def test_qwen_other_recovery_failures_hold_only_current_invocation(
 
 
 def test_qwen_primary_shape_scaled_and_uncapped(tmp_path, monkeypatch):
-    _qwen_key_file(tmp_path, monkeypatch)
+    _qwen_key_file(tmp_path, monkeypatch, eligible=False)
     monkeypatch.setenv('DEEPSEEK_API_KEY', KEY)
     qwen = Session(_envelope({'answer': 'ok'}, usage=6300))
     fallback = Session()
-    state = _state(tmp_path)
+    state = _state(tmp_path, FakeClock(QWEN_RESUMES_AT))
     state.data['budgets'] = {'model_calls': 1001, 'input_chars': 200000, 'output_tokens': 40000}
     with DeepSeek(state, session=fallback, qwen_session=qwen) as router:
-        assert router.ask([{'text': HOURS}] * 6) == {'answer': 'ok'}
+        assert router.ask([{'text': HOURS}] * 6, policy=Policy.RANKING) == {'answer': 'ok'}
         assert router.last_model == QWEN_MODEL
     call = qwen.calls[0]
     assert call['url'] == QWEN_ENDPOINT and call['timeout'] == (5, 60)
@@ -435,15 +468,15 @@ def test_qwen_primary_shape_scaled_and_uncapped(tmp_path, monkeypatch):
 
 
 def test_healthy_fallback_and_success_reused_for_six_hours(tmp_path, monkeypatch):
-    _qwen_key_file(tmp_path, monkeypatch)
+    _qwen_key_file(tmp_path, monkeypatch, eligible=False)
     monkeypatch.setenv('DEEPSEEK_API_KEY', KEY)
-    clock = FakeClock()
+    clock = FakeClock(QWEN_RESUMES_AT)
     primary = Session(error=requests.Timeout(KEY))
     fallback = Session(_envelope({'ok': True}), probe=healthy())
     for delay in (0, 5 * 3600, 6 * 3600):
         clock.sleep(delay)
         with DeepSeek(_state(tmp_path, clock), session=fallback, qwen_session=primary) as router:
-            assert router.ask([{'text': 'fixture'}]) == {'ok': True}
+            assert router.ask([{'text': 'fixture'}], policy=Policy.RANKING) == {'ok': True}
             assert router.last_model == 'deepseek-flash'
     assert len(fallback.probes) == 2 and len(fallback.calls) == 3
     assert fallback.probes[0][0] == BALANCE_ENDPOINT and fallback.probes[0][1]['allow_redirects'] is False
@@ -457,15 +490,15 @@ def test_healthy_fallback_and_success_reused_for_six_hours(tmp_path, monkeypatch
 @pytest.mark.parametrize('probe,expected', [
     (Response(200, b'{"is_available":false}'), 'insufficient_balance'),
     (Response(402, b'{}'), 'insufficient_balance'),
-    (Response(200, b'{"is_available":"true"}'), 'invalid'),
-    (Response(200, b'{"is_available":false,"is_available":true}'), 'invalid'),
+    (Response(200, b'{"is_available":"true"}'), 'unavailable'),
+    (Response(200, b'{"is_available":false,"is_available":true}'), 'unavailable'),
     (Response(401, b'{}'), 'auth'),
     (requests.Timeout('fixture'), 'timeout'),
 ])
 def test_probe_failure_is_cached_and_never_sends_page(tmp_path, monkeypatch, probe, expected):
-    _qwen_key_file(tmp_path, monkeypatch)
+    _qwen_key_file(tmp_path, monkeypatch, eligible=False)
     monkeypatch.setenv('DEEPSEEK_API_KEY', KEY)
-    clock = FakeClock()
+    clock = FakeClock(QWEN_RESUMES_AT)
     qwen = Session(Response(429, b'{}'))
     fallback = Session(probe=probe)
     for delay in (0, 5 * 3600, 3600):
@@ -473,28 +506,29 @@ def test_probe_failure_is_cached_and_never_sends_page(tmp_path, monkeypatch, pro
         state = _state(tmp_path, clock)
         with DeepSeek(state, session=fallback, qwen_session=qwen) as router:
             with pytest.raises(CollectError, match='model_rate_limited'):
-                router.ask([{'text': 'fixture'}])
+                router.ask([{'text': 'fixture'}], policy=Policy.RANKING)
         assert state.deepseek_skipped == ('insufficient_balance' if expected == 'insufficient_balance' else None)
-    assert not fallback.calls and len(fallback.probes) == 2
-    assert [row[3] for row in usage(tmp_path) if row[2] == 'probe'] == [expected, expected]
+    count = 4 if expected == 'timeout' else 2
+    assert not fallback.calls and len(fallback.probes) == count
+    assert [row[3] for row in usage(tmp_path) if row[2] == 'probe'] == [expected] * count
 
 
 @pytest.mark.parametrize('response', [Response(402, b'{}'),
                                       Response(400, b'{"error":{"code":"insufficient_balance"}}'),
                                       Response(200, b'{"error":{"code":"insufficient_balance"}}')])
 def test_completion_balance_failure_disables_deepseek_for_run(tmp_path, monkeypatch, response):
-    _qwen_key_file(tmp_path, monkeypatch)
+    _qwen_key_file(tmp_path, monkeypatch, eligible=False)
     monkeypatch.setenv('DEEPSEEK_API_KEY', KEY)
-    state = _state(tmp_path)
+    state = _state(tmp_path, FakeClock(QWEN_RESUMES_AT))
     fallback = Session(response, probe=healthy())
     qwen = Session(Response(503, b'{}'))
     with DeepSeek(state, session=fallback, qwen_session=qwen) as router:
         with pytest.raises(CollectError, match='model_insufficient_balance'):
-            router.ask({'groups': []}, instruction='Rank')
+            router.ask({'groups': []}, policy=Policy.RANKING, instruction='Rank')
         with pytest.raises(CollectError, match='model_transport'):
-            router.ask([{'text': 'fixture'}])
+            router.ask([{'text': 'fixture'}], policy=Policy.RANKING)
         qwen.response = _envelope({'success': True})
-        assert router.ask([{'text': 'fixture'}]) == {'success': True}
+        assert router.ask([{'text': 'fixture'}], policy=Policy.RANKING) == {'success': True}
     assert len(fallback.probes) == len(fallback.calls) == 1
     assert len(qwen.calls) == 3
     assert state.deepseek_skipped == 'insufficient_balance'
@@ -511,16 +545,17 @@ def test_completion_balance_failure_disables_deepseek_for_run(tmp_path, monkeypa
     ('```json\n[]\n```', False),
 ])
 def test_qwen_fence_stripping_and_invalid_output_never_falls_back(tmp_path, monkeypatch, content, valid):
-    _qwen_key_file(tmp_path, monkeypatch)
+    _qwen_key_file(tmp_path, monkeypatch, eligible=False)
     monkeypatch.setenv('DEEPSEEK_API_KEY', KEY)
     response = Response(200, json.dumps({'choices': [{'message': {'content': content}}]}).encode())
     fallback = Session()
-    with DeepSeek(_state(tmp_path), session=fallback, qwen_session=Session(response)) as router:
+    state = _state(tmp_path, FakeClock(QWEN_RESUMES_AT))
+    with DeepSeek(state, session=fallback, qwen_session=Session(response)) as router:
         if valid:
-            assert router.ask([{'text': 'fixture'}]) == {'ok': 1}
+            assert router.ask([{'text': 'fixture'}], policy=Policy.RANKING) == {'ok': 1}
         else:
             with pytest.raises(CollectError, match='model_invalid'):
-                router.ask([{'text': 'fixture'}])
+                router.ask([{'text': 'fixture'}], policy=Policy.RANKING)
     assert response.closed and not fallback.calls and not fallback.probes
 
 
@@ -529,9 +564,9 @@ def test_missing_credentials_and_oversize_do_not_dispatch(tmp_path):
     session = Session()
     with DeepSeek(state, session=session, qwen_session=session) as router:
         with pytest.raises(CollectError, match='missing_credentials'):
-            router.ask([{'text': 'fixture'}])
+            router.ask([{'text': 'fixture'}], policy=Policy.RANKING)
         with pytest.raises(CollectError, match='model_input_limit'):
-            router.ask([{'text': 'x' * INPUT_LIMIT}])
+            router.ask([{'text': 'x' * INPUT_LIMIT}], policy=Policy.EXTRACTION)
     assert not session.calls and not session.probes
     assert state.data['budgets']['model_calls'] == 0
 
@@ -549,11 +584,12 @@ def test_public_result_preserves_large_counters_and_limits_only_sample():
 
 
 def test_provider_reported_cost_and_actual_token_counts_are_persisted(tmp_path, monkeypatch):
-    _qwen_key_file(tmp_path, monkeypatch)
+    _qwen_key_file(tmp_path, monkeypatch, eligible=False)
     envelope = {'choices': [{'message': {'content': '{"ok": true}'}}],
                 'usage': {'prompt_tokens': 140, 'completion_tokens': 28, 'cost': 0.001, 'currency': 'USD'}}
-    with DeepSeek(_state(tmp_path), qwen_session=Session(Response(200, json.dumps(envelope).encode()))) as router:
-        assert router.ask([{'text': 'fixture'}]) == {'ok': True}
+    state = _state(tmp_path, FakeClock(QWEN_RESUMES_AT))
+    with DeepSeek(state, qwen_session=Session(Response(200, json.dumps(envelope).encode()))) as router:
+        assert router.ask([{'text': 'fixture'}], policy=Policy.RANKING) == {'ok': True}
     with sqlite3.connect(tmp_path / 'active' / 'collect-runtime.sqlite3') as db:
         assert db.execute('''SELECT prompt_tokens,completion_tokens,cost_basis,cost_amount,cost_currency
                              FROM model_usage''').fetchone() == (140, 28, 'provider_reported', 0.001, 'USD')
