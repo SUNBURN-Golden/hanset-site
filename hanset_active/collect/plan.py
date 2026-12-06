@@ -19,7 +19,7 @@ from hanset_twin.daemon import AlreadyRunning, ProcessLock
 from . import CollectError
 from .config import (IG_READ_MAX, MAX_TARGETS, PLAN_MODELS, QWEN_MODEL,
                      configured_model, handle_valid, outside)
-from .deepseek import DeepSeek
+from .deepseek import DeepSeek, Policy
 from .ground import redact
 from .ingest import load_watchlist
 from .state import State, atomic_json
@@ -331,11 +331,14 @@ class DeepSeekRanker:
         if self.session is not None:
             brain.qwen_session = self.session
         try:
-            answer = brain.ask(model_payload(candidates), instruction=INSTRUCTION)
-            if not valid_order(answer, len(candidates)):
-                brain.reject_last()
-                return local, 'fallback_model_invalid', None
-            return answer['order'], 'model_ranked', brain.last_model
+            def validate(answer):
+                if not valid_order(answer, len(candidates)):
+                    raise CollectError('model_invalid')
+                return answer['order']
+
+            order = brain.ask(model_payload(candidates), policy=Policy.RANKING,
+                              instruction=INSTRUCTION, validate=validate)
+            return order, 'model_ranked', brain.last_model
         except CollectError as error:
             reason = 'fallback_' + error.reason
             return local, reason if reason in RANK_REASONS else 'fallback_model_invalid', None

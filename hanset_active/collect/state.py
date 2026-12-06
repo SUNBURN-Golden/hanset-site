@@ -9,6 +9,7 @@ from hanset_active.util.timeutil import Clock, kst_day, kst_now
 
 from . import CollectError
 from .config import outside
+from .runtime import PROVIDERS
 
 SCHEMA = 2
 HALT_REASONS = frozenset({'security_check', 'login_warning', 'challenge'})
@@ -133,7 +134,7 @@ class State:
         self.save()
 
     def record_provider(self, name):
-        if name in ('deepseek', 'qwen'):
+        if name in PROVIDERS:
             self.model_providers[name] = self.model_providers.get(name, 0) + 1
 
     def reconcile_output(self, reserved, used):

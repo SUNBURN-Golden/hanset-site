@@ -1,16 +1,18 @@
-"""Run-scoped Qwen Token Plan routing and health-gated DeepSeek fallback."""
+"""Collector model policies with shared DeepSeek health and usage accounting."""
 import json
-import math
 import os
 import re
 from contextlib import closing
+from datetime import datetime
+from enum import Enum
 
 import requests
 
 from ..fetcher import USER_AGENT
 from ..locks import host_lock, hostname
+from ..util.timeutil import KST, kst_now
 
-from . import CollectError, runtime
+from . import CollectError, codex_exec, runtime
 from .config import DEFAULT_MODEL, QWEN_MODEL, configured_model
 from .credentials import qwen_key
 from .ground import INSTRUCTION
@@ -49,6 +51,16 @@ _API_ERRORS = {
     'service_unavailable': 'model_unavailable',
     'provider_unavailable': 'model_unavailable',
 }
+QWEN_RESUMES_AT = datetime(2026, 12, 12, tzinfo=KST)
+_TRANSIENT = frozenset({'rate_limited', 'timeout', 'transport'})
+_CONFIRMED = 'confirmed_'
+
+
+class Policy(Enum):
+    EXTRACTION = 'extraction'
+    RANKING = 'ranking'
+
+
 AVAILABILITY_REASONS = frozenset({'model_rate_limited', 'model_insufficient_balance', 'model_unavailable'})
 
 
@@ -57,8 +69,12 @@ def deepseek_key():
     return key if '\n' not in key and '\x00' not in key and len(key) <= 300 else ''
 
 
-def credentials_present():
-    return bool(qwen_key() or deepseek_key())
+def eligible_qwen_key(clock):
+    return qwen_key() if kst_now(clock) >= QWEN_RESUMES_AT else ''
+
+
+def credentials_present(clock):
+    return bool(deepseek_key() or eligible_qwen_key(clock) or codex_exec.available())
 
 
 def new_qwen_session():
@@ -75,20 +91,13 @@ def fits(content, instruction):
     return len(content) + max(len(instruction), INSTRUCTION_ALLOWANCE) <= INPUT_LIMIT
 
 
-def _number(value):
-    return value if type(value) is int and 0 <= value <= 2**63 - 1 else None
-
-
 def _usage(envelope):
     usage = envelope.get('usage')
     if not isinstance(usage, dict):
         return {}
-    cost, currency = usage.get('cost'), usage.get('currency')
-    if (type(cost) not in (int, float) or not 0 <= cost <= 1e12
-            or not math.isfinite(cost) or currency not in ('USD', 'CNY', 'KRW')):
-        cost, currency = None, None
-    return {'prompt': _number(usage.get('prompt_tokens')),
-            'completion': _number(usage.get('completion_tokens')), 'cost': cost, 'currency': currency}
+    cost, currency = runtime.provider_cost(usage.get('cost'), usage.get('currency'))
+    return {'prompt': runtime.token_count(usage.get('prompt_tokens')),
+            'completion': runtime.token_count(usage.get('completion_tokens')), 'cost': cost, 'currency': currency}
 
 
 def _response(request, endpoint, key, *, host_dir, timeout, **kwargs):
@@ -117,10 +126,15 @@ def _locked_response(request, endpoint, key, *, timeout, **kwargs):
             raise
         error = envelope.get('error') if isinstance(envelope, dict) else None
         error_code = error.get('code') if isinstance(error, dict) else None
-        if isinstance(error_code, str) and error_code in _API_ERRORS:
-            raise CollectError(_API_ERRORS[error_code])
-        if http_error or error is not None:
-            raise CollectError(http_error or 'model_transport')
+        reason = _API_ERRORS.get(error_code) if isinstance(error_code, str) else None
+        if endpoint in (ENDPOINT, BALANCE_ENDPOINT):
+            # HTTP 402 always sets the balance latch. Explicit balance and auth
+            # codes can also take precedence over a retryable HTTP status.
+            if status == 402 or (status in (401, 403, 408, 429)
+                                 and reason not in ('model_insufficient_balance', 'model_auth')):
+                reason = http_error
+        if reason or http_error or error is not None:
+            raise CollectError(reason or http_error or 'model_transport')
         if not isinstance(envelope, dict):
             raise CollectError('model_invalid')
         return envelope
@@ -157,8 +171,15 @@ def _completion_json(envelope, provider):
             fence = re.fullmatch(r'```json[ \t]*\r?\n(.*?)\r?\n```', content, re.DOTALL)
             if fence:
                 content = fence[1]
-        parsed = json.loads(content, object_pairs_hook=_pairs, parse_constant=_invalid_constant)
     except (AttributeError, IndexError, KeyError, ValueError, TypeError, RecursionError):
+        raise CollectError('model_invalid') from None
+    return decode_answer(content)
+
+
+def decode_answer(content):
+    try:
+        parsed = json.loads(content, object_pairs_hook=_pairs, parse_constant=_invalid_constant)
+    except (ValueError, TypeError, RecursionError):
         raise CollectError('model_invalid') from None
     if not isinstance(parsed, dict):
         raise CollectError('model_invalid')
@@ -166,19 +187,18 @@ def _completion_json(envelope, provider):
 
 
 class DeepSeek:
-    """Compatibility name for the shared Qwen-first collector router."""
+    """A run-scoped router shared by ranking and extraction."""
 
-    def __init__(self, state, *, model=DEFAULT_MODEL, session=None, qwen_session=None):
+    def __init__(self, state, *, model=DEFAULT_MODEL, session=None, qwen_session=None, codex=None):
         self.state = state
         self.model = configured_model(model)
         self.session = session
         self.qwen_session = qwen_session
         self._owned = []
-        self._deepseek_health = None
+        self.codex = codex if codex is not None else codex_exec.CodexExec()
         self._balance_latched = False
-        self._probed = False
+        self._legacy_export_pending = False
         self.last_model = None
-        self.last_attempt = None
 
     def __enter__(self):
         return self
@@ -190,6 +210,11 @@ class DeepSeek:
         for session in self._owned:
             session.close()
         self._owned.clear()
+        if self._legacy_export_pending:
+            # Include the final batch even if another exporter holds usage.lock
+            # and has already queried for its last row.
+            codex_exec.schedule_recovery(self.state.active_dir, wait_for_export=True)
+            self._legacy_export_pending = False
 
     def _session(self, provider):
         attr = 'qwen_session' if provider == 'qwen' else 'session'
@@ -200,25 +225,17 @@ class DeepSeek:
             self._owned.append(session)
         return session
 
-    def _health(self, db, outcome):
-        self._deepseek_health = outcome
-        runtime.remember_health(db, 'deepseek', self.state.clock, outcome)
+    def _remember_health(self, db, outcome, *, confirmed=False):
+        runtime.remember_health(db, 'deepseek', self.state.clock,
+                                _CONFIRMED + outcome if confirmed else outcome)
         if outcome == 'insufficient_balance':
-            self._balance_latched = True
-            self.state.deepseek_skipped = outcome
+            self._latch_balance()
 
-    def _deepseek_usable(self, db, key):
-        if self._balance_latched:
-            return False
-        self._deepseek_health = runtime.health(db, 'deepseek', self.state.clock)
-        if self._deepseek_health == 'insufficient_balance':
-            self.state.deepseek_skipped = 'insufficient_balance'
-        if self._deepseek_health is not None:
-            return self._deepseek_health == 'healthy'
-        if self._probed:
-            return False
+    def _latch_balance(self):
+        self._balance_latched = True
+        self.state.deepseek_skipped = 'insufficient_balance'
 
-        self._probed = True
+    def _probe(self, db, key):
         attempt = runtime.dispatched(db, 'deepseek', self.model, 'probe', self.state.clock, 0, 0)
         try:
             envelope = _response(self._session('deepseek').get, BALANCE_ENDPOINT, key,
@@ -228,12 +245,30 @@ class DeepSeek:
                 raise CollectError('model_invalid')
             outcome = 'healthy' if available else 'insufficient_balance'
         except CollectError as error:
-            outcome = error.reason.removeprefix('model_')
+            outcome = 'unavailable' if error.reason == 'model_invalid' else error.reason.removeprefix('model_')
         runtime.finished(db, attempt, outcome)
-        self._health(db, outcome)
-        return outcome == 'healthy'
+        return outcome
 
-    def _complete(self, db, provider, key, content, instruction, output):
+    def _deepseek_hold(self, db, key):
+        if self._balance_latched:
+            return 'model_insufficient_balance'
+        health = runtime.health(db, 'deepseek', self.state.clock)
+        if health == 'insufficient_balance':
+            self._latch_balance()
+        if health == 'invalid' or health in _TRANSIENT:
+            # Recheck legacy malformed probes and unconfirmed transient failures.
+            health = None
+        if health is None and key:
+            health = self._probe(db, key)
+            if health in _TRANSIENT:
+                self.state.clock.sleep(1)
+                health = self._probe(db, key)
+            self._remember_health(db, health, confirmed=health in _TRANSIENT)
+        if health and health != 'healthy':
+            return 'model_' + health.removeprefix(_CONFIRMED)
+        return None
+
+    def _complete(self, db, provider, key, content, instruction, output, validate, *, retried=False):
         qwen = provider == 'qwen'
         model = QWEN_MODEL if qwen else self.model
         payload = {'model': model, 'messages': [{'role': 'system', 'content': instruction},
@@ -244,15 +279,15 @@ class DeepSeek:
         self.state.reserve_model(chars, output)
         attempt = runtime.dispatched(db, provider, model, 'completion', self.state.clock, chars, output)
         self.state.record_provider(provider)
-        self.last_attempt = attempt
-        usage, outcome, completion_received = {}, 'ok', False
+        usage, outcome, completion_received = {}, 'model_interrupted', False
         try:
             envelope = _response(self._session(provider).post, QWEN_ENDPOINT if qwen else ENDPOINT, key,
                                  host_dir=self.state.active_dir,
                                  timeout=QWEN_TIMEOUT if qwen else DEEPSEEK_TIMEOUT, json=payload)
             usage = _usage(envelope)
             completion_received = isinstance(envelope.get('choices'), list) and bool(envelope['choices'])
-            parsed = _completion_json(envelope, provider)
+            result = validate(_completion_json(envelope, provider))
+            outcome = 'ok'
         except CollectError as error:
             outcome = error.reason
             raise
@@ -260,62 +295,115 @@ class DeepSeek:
             runtime.finished(db, attempt, outcome, **usage)
             self.state.reconcile_output(output, usage.get('completion'))
             if not qwen:
-                # A completion with malformed content still establishes
-                # transport and balance health for the smaller requests.
+                reason = outcome.removeprefix('model_')
+                # A received completion establishes transport and balance health
+                # even when the channel validator rejects its contents.
                 if completion_received:
-                    self._health(db, 'healthy')
-                elif outcome != 'model_invalid':
-                    self._health(db, outcome.removeprefix('model_'))
+                    self._remember_health(db, 'healthy')
+                elif reason in _TRANSIENT:
+                    if retried:
+                        self._remember_health(db, reason, confirmed=True)
+                elif reason not in ('invalid', 'interrupted'):
+                    self._remember_health(db, reason)
         self.last_model = model
-        return parsed
+        return result
 
-    def reject_last(self):
-        runtime.invalid_output(self.state.active_dir, self.last_attempt)
+    def _complete_deepseek(self, db, key, batch, policy):
+        try:
+            return self._complete(db, 'deepseek', key, *batch)
+        except CollectError as error:
+            if policy is Policy.RANKING or error.reason.removeprefix('model_') not in _TRANSIENT:
+                raise
+        self.state.clock.sleep(1)
+        return self._complete(db, 'deepseek', key, *batch, retried=True)
 
-    def _ask_qwen(self, db, key, content, instruction, output):
+    def _ask_qwen(self, db, key, content, instruction, output, validate):
         if self.state.qwen_skipped is not None:
             raise CollectError('model_insufficient_balance')
         outcome, fresh = runtime.health_observation(db, 'qwen', self.state.clock)
         recovering = outcome == 'insufficient_balance'
         if recovering:
-            # Hold the rest of this invocation unless the recovery completion succeeds.
+            # Keep the invocation on hold until a recovery response decodes.
             self.state.qwen_skipped = 'insufficient_balance'
             if fresh:
                 raise CollectError('model_insufficient_balance')
 
+        def on_decoded(answer):
+            if recovering:
+                runtime.remember_health(db, 'qwen', self.state.clock, 'healthy')
+                self.state.qwen_skipped = None
+            return validate(answer)
+
         try:
-            answer = self._complete(db, 'qwen', key, content, instruction, output)
+            return self._complete(db, 'qwen', key, content, instruction, output, on_decoded)
         except CollectError as error:
             if error.reason == 'model_insufficient_balance':
                 self.state.qwen_skipped = 'insufficient_balance'
                 runtime.remember_health(db, 'qwen', self.state.clock, 'insufficient_balance')
             raise
-        if recovering:
-            runtime.remember_health(db, 'qwen', self.state.clock, 'healthy')
-            self.state.qwen_skipped = None
-        return answer
 
-    def ask(self, documents, *, instruction=INSTRUCTION):
-        self.last_attempt = self.last_model = None
+    def _rank(self, db, batch, qwen, deepseek):
+        reason = None
+        if qwen:
+            try:
+                return self._ask_qwen(db, qwen, *batch)
+            except CollectError as error:
+                if error.reason == 'model_invalid':
+                    raise
+                reason = error.reason
+        hold = self._deepseek_hold(db, deepseek)
+        if deepseek and not hold:
+            return self._complete_deepseek(db, deepseek, batch, Policy.RANKING)
+        raise CollectError(reason or hold or 'missing_credentials')
+
+    def _extract(self, db, batch, qwen, deepseek):
+        hold = self._deepseek_hold(db, deepseek)
+        deepseek_reason = None
+        if deepseek and not hold:
+            try:
+                return self._complete_deepseek(db, deepseek, batch, Policy.EXTRACTION)
+            except CollectError as error:
+                if error.reason == 'model_invalid':
+                    raise
+                deepseek_reason = error.reason
+
+        content, instruction, output, validate = batch
+        try:
+            result = self.codex.complete(self.state, content, instruction, output,
+                                         lambda answer: validate(decode_answer(answer)))
+        except CollectError as error:
+            codex_reason = error.reason
+        else:
+            self.last_model = codex_exec.MODEL
+            return result
+
+        qwen_reason = None
+        if qwen:
+            try:
+                return self._ask_qwen(db, qwen, *batch)
+            except CollectError as error:
+                if error.reason == 'model_invalid':
+                    raise
+                qwen_reason = error.reason
+        if codex_reason == 'model_invalid':
+            raise CollectError(codex_reason)
+        raise CollectError(deepseek_reason or qwen_reason or hold or codex_reason)
+
+    def ask(self, documents, *, policy, instruction=INSTRUCTION, validate=lambda answer: answer):
+        self.last_model = None
         content = encode_payload(documents)
         count = len(documents) if isinstance(documents, list) else 1
         if not 1 <= count <= MAX_BATCH_ITEMS or not fits(content, instruction):
             raise CollectError('model_input_limit')
-        output = OUTPUT_TOKENS_PER_ITEM * count
-        primary, fallback = qwen_key(), deepseek_key()
-        if not primary and not fallback:
-            raise CollectError('missing_credentials')
+        batch = content, instruction, OUTPUT_TOKENS_PER_ITEM * count, validate
+        qwen, deepseek = eligible_qwen_key(self.state.clock), deepseek_key()
         with closing(runtime.connect(self.state.active_dir)) as db:
-            reason = 'model_unavailable'
-            if primary:
-                try:
-                    return self._ask_qwen(db, primary, content, instruction, output)
-                except CollectError as error:
-                    if error.reason == 'model_invalid':
-                        raise
-                    reason = error.reason
-            if fallback and self._deepseek_usable(db, fallback):
-                return self._complete(db, 'deepseek', fallback, content, instruction, output)
-            if self._deepseek_health and not primary:
-                reason = 'model_' + self._deepseek_health
-            raise CollectError(reason)
+            try:
+                if policy is Policy.RANKING:
+                    return self._rank(db, batch, qwen, deepseek)
+                return self._extract(db, batch, qwen, deepseek)
+            finally:
+                if runtime.usage_index_ready(db):
+                    runtime.export_usage(self.state.active_dir, db, limit=8)
+                else:
+                    self._legacy_export_pending = True

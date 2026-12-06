@@ -65,7 +65,8 @@ def _datago_key(path):
 
 def secrets():
     found = []
-    for name in ('DEEPSEEK_API_KEY', 'TAVILY_API_KEY', 'DATA_GO_KR_API_KEY', 'DATAGO_API_KEY'):
+    for name in ('DEEPSEEK_API_KEY', 'TAVILY_API_KEY', 'DATA_GO_KR_API_KEY', 'DATAGO_API_KEY',
+                 'CODEX_API_KEY', 'OPENAI_API_KEY'):
         value = os.environ.get(name, '').strip()
         if len(value) >= 8:
             found.append(value)

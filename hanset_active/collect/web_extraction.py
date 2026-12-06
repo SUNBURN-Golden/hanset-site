@@ -9,7 +9,7 @@ from hanset_active.extract import fields
 from . import CollectError, runtime
 from .changes import insert_observation
 from .config import MAX_TEXT
-from .deepseek import AVAILABILITY_REASONS, MAX_BATCH_ITEMS, encode_payload, fits
+from .deepseek import AVAILABILITY_REASONS, MAX_BATCH_ITEMS, Policy, encode_payload, fits
 from .ground import FIELDS, INSTRUCTION, parse_items, payload_items, quote_pattern, redact, secrets, valid_claim_value
 from .normalize import stable_json
 from .safety import evidence_rejection, remove_personal_text
@@ -55,12 +55,8 @@ def batches_fit(items, instruction=INSTRUCTION):
 
 def answer_batch(router, documents, *, split=True):
     try:
-        answer = router.ask(payload_items(documents))
-        try:
-            parsed = parse_items(answer, documents, web=True)
-        except CollectError:
-            router.reject_last()
-            raise
+        parsed = router.ask(payload_items(documents), policy=Policy.EXTRACTION,
+                            validate=lambda answer: parse_items(answer, documents, web=True))
     except CollectError as error:
         if error.reason == 'model_invalid' and split and len(documents) > 1:
             middle = len(documents) // 2

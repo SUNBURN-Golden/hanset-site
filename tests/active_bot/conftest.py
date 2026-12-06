@@ -26,6 +26,21 @@ def isolate_tavily_credentials(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def codex_lock(monkeypatch, tmp_path):
+    from hanset_active.collect import codex_exec
+
+    lock = tmp_path / 'codex' / 'inference.lock'
+    monkeypatch.setattr(codex_exec, '_lock_path', lambda: lock)
+    # Detached recovery imports the module afresh.
+    entry = 'getattr(codex_exec, sys.argv[2])(*sys.argv[3:])'
+    hook = f"if sys.argv[2] == 'recover': codex_exec._lock_path = lambda: codex_exec.Path({str(lock)!r})"
+    monkeypatch.setattr(codex_exec, '_LAUNCHER', codex_exec._LAUNCHER.replace(entry, f'exec({hook!r}); {entry}'))
+    # Inherited by cron and other subprocess fixtures as well.
+    monkeypatch.setenv('HANSET_COLLECT_DISABLE_CODEX', '1')
+    return lock
+
+
+@pytest.fixture(autouse=True)
 def isolate_web_proxy(monkeypatch):
     # Never inherit a host proxy or execute its optional recovery command.
     from hanset_active import web_proxy

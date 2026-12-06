@@ -643,6 +643,7 @@ def test_metrics_cutoff_rollover_and_partial_append(job, monkeypatch):
             attempt = runtime.dispatched(models, 'deepseek', 'sample', 'probe', job.clock, 1, 1)
             runtime.finished(models, attempt, 'model_timeout')
             runtime.dispatched(models, 'qwen', 'sample', 'completion', job.clock, 1, 1)
+            runtime.dispatched(models, 'codex', 'sol62-high', 'completion', job.clock, 1, estimated_output_tokens=1)
         tavily = job.settings.data_dir / 'tavily_usage.json'
 
         def usage(count):
@@ -661,7 +662,7 @@ def test_metrics_cutoff_rollover_and_partial_append(job, monkeypatch):
         report = job.metrics._report(day, day)
         assert report == {'date': '2026-11-20', 'seeds_total': 2, 'seeds_new': 1, 'targets': 1,
                           'pages_fetched': 2, 'claims_new': 3, 'facts_total': 1, 'unverified_total': 2,
-                          'deploys': 1, 'deploy_failures': 1, 'provider_calls': {'deepseek': 1, 'qwen': 1},
+                          'deploys': 1, 'deploy_failures': 1, 'provider_calls': {'deepseek': 1, 'qwen': 1, 'codex': 1},
                           'tavily_used': 3, 'seed_domains_total': 1, 'seed_venues_total': 1,
                           'fact_candidates_total': 1, 'seed_tavily_calls': 1}
         line = json_bytes(report)
@@ -749,6 +750,7 @@ def test_metrics_recovers_legacy_observations_and_pending_lines(job):
     replace(job.metrics._path(day), json_bytes(observed))
     legacy = job.metrics._report(day, day)
     assert legacy.keys() == LEGACY_KEYS
+    legacy['provider_calls'].pop('codex')
     assert not job.metrics._valid_line({**legacy, 'seed_tavily_calls': 1})
     line = json_bytes(legacy)
     replace(job.metrics.journal, json_bytes({'offset': 0, 'line': line.decode(),
