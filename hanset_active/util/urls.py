@@ -7,6 +7,7 @@ from .pii import strip_pii
 COLLECT_DENIED = ('instagram.com', 'instagr.am', 'cdninstagram.com')
 DENIED = COLLECT_DENIED
 DECLINED_LISTING_TERMS = ('runport', '런포트')
+MULTI_LABEL_SUFFIXES = frozenset({'co.kr', 'or.kr', 'go.kr', 'ac.kr', 'co.uk', 'com.au', 'co.jp'})
 
 def canonicalize(url: str, base: str | None = None, *, preserve_path: bool = False) -> str:
     """Normalize identity by default; opt in to retaining a fetch path verbatim."""
@@ -53,7 +54,7 @@ def registrable_domain(url: str) -> str:
         pass
     parts = host.split('.')
     suffix = '.'.join(parts[-2:])
-    return '.'.join(parts[-3:]) if suffix in ('co.kr','or.kr','go.kr','ac.kr','co.uk','com.au','co.jp') else suffix
+    return '.'.join(parts[-3:]) if suffix in MULTI_LABEL_SUFFIXES else suffix
 
 def is_denied(url: str, denied_domains=DENIED) -> bool:
     host = (urlsplit(url).hostname or '').lower().rstrip('.')

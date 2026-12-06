@@ -22,7 +22,7 @@ from hanset_active.collect.private_io import Busy, json_bytes, lock, replace
 from hanset_active.collect.plan import assemble_targets
 from hanset_active.collect.schedules import JOBS
 from hanset_active.collect.targets import source_authorization
-from hanset_active.collect.store import connect as claim_connect, digest, record
+from hanset_active.collect.store import connect as claim_connect, digest, read_claims, record
 from hanset_active.config import REPO_ROOT, Settings
 from hanset_active.crawl_policy import COLLECTION
 from hanset_active.db import connect
@@ -682,6 +682,52 @@ def test_metrics_cutoff_rollover_and_partial_append(job, monkeypatch):
         assert writer.execute("SELECT status FROM seed_candidates WHERE id='new'").fetchone()[0] == 'resolved'
 
 
+@pytest.mark.parametrize('unavailable', ['missing', 'symlink', 'missing_with_superseded_claim'])
+def test_metrics_preserves_observation_when_authorization_is_unavailable(job, capsys, unavailable):
+    settings, clock, metrics = job.settings, job.clock, job.metrics
+    clock.start = at('20T23:27')
+    day = clock.now().date()
+    connect(metrics.active_path).close()
+    settings.data_dir.mkdir()
+    _targets(settings.data_dir / 'web_targets.json', A, venue_id='sample', venue_key='sample')
+    replace(settings.data_dir / 'promotion_policy.json', json_bytes({
+        'schema_version': 1, 'approvals': [approval(A)]}))
+    target, = assemble_targets(settings, now=clock.now(), testing=True)['authorization']
+    with closing(claim_connect(settings.data_dir)) as claims:
+        record(claims, kind='web', url=A, text_hash=digest(A), disposition='applied',
+               claims=[{'field': 'hours', 'value': {'hours': '09:00-17:00', 'scope': 'weekday'},
+                        'quote': 'Sample confirmed opening hours', 'rule_id': 'sample.v1'}],
+               venue_id='sample', venue_key='sample', seen_at=clock.now().isoformat(), clock=clock,
+               source_type='own_site', requested_url=A, final_url=A, domains=target['domains'],
+               authorization=source_authorization(target, A, A, testing=True), testing=True)
+        metrics.run()
+        before = metrics._path(day).read_bytes()
+        assert json.loads(before)['facts_total'] == 1
+        if unavailable == 'missing_with_superseded_claim':
+            with claims:
+                claims.execute('''INSERT INTO claim_reconciliations
+                    (claim_id, disposition, at, source_receipt_id, extractor)
+                    SELECT claim_id, 'superseded', ?, receipt_id, 'model' FROM claims''',
+                    (at('20T23:28').isoformat(),))
+            assert read_claims(claims) == []
+            assert claims.execute('SELECT count(*) FROM claims').fetchone()[0] == 1
+            assert claims.execute('SELECT count(*) FROM fact_candidates').fetchone()[0] == 0
+
+    clock.start = at('20T23:29')
+    if unavailable == 'symlink':
+        fixture_db = metrics.active_path.rename(metrics.active_path.with_name('fixture.sqlite3'))
+        metrics.active_path.symlink_to(fixture_db)
+    else:
+        metrics.active_path.unlink()
+    metrics.run()
+    assert 'metrics_observation_unavailable 2026-11-20' in capsys.readouterr().err
+    assert metrics._path(day).read_bytes() == before
+
+    clock.start = at('20T23:30')
+    metrics.run()
+    assert json.loads(metrics.output.read_text())['facts_total'] == 1
+
+
 def test_metrics_carries_sleep_days_and_a_nonzero_unobserved_bucket_can_retry(job, capsys):
     job.clock.start = at('20T23:29')
     job.metrics.run()
@@ -833,3 +879,39 @@ def test_failed_promotion_rolls_back_and_preserves_scheduled_handoff(job, monkey
         assert db.execute('SELECT count(*) FROM claims').fetchone()[0] == 1
         assert db.execute('SELECT count(*) FROM fact_candidates').fetchone()[0] == 0
         assert db.execute('SELECT count(*) FROM fact_candidate_claims').fetchone()[0] == 0
+
+
+def test_pending_promotion_warning_metrics_and_no_publication(job, monkeypatch, capsys):
+    from hanset_active.collect.promotion_ops import run_backfill
+    from hanset_active.collect.service import run_report, run_status
+    from tests.active_bot.test_collect_promotion import add
+
+    ready(job, monkeypatch)
+    job.clock.start = at('20T05:16')
+    job.write_stamp('daily_collect', 'ok', at('20T04:16'))
+    job.write_stamp('active', 'ok', at('20T04:36'))
+    connect(job.metrics.active_path).close()
+    add(job.settings, A, source_type='third_party')
+    add(job.settings, 'https://another.test/hours', source_type='third_party')
+    predicted = run_backfill(job.settings, clock=job.clock, testing=True)
+    assert predicted['reason'] == 'ok' and predicted['warning'] == 'promotion_policy_absent'
+    assert (predicted['new_candidates'], predicted['facts_total']) == (1, 0)
+    day = job.clock.now().date()
+    job.metrics._capture(day)
+    before = json.loads(job.metrics._path(day).read_text())
+    monkeypatch.setattr(job, 'start_payload', lambda name, slot, fds:
+                        Wait(lambda: int(not job.payload(name, slot, fds))))
+    assert job.run_job('wide_collect') == (0, 'complete')
+    promotion = {'reason': 'ok', 'changed_candidates': 1, 'warning': 'promotion_policy_absent'}
+    assert json.loads(capsys.readouterr().out)['promotion'] == promotion
+    assert run_status(job.settings, clock=job.clock)['promotion'] == promotion
+    report = run_report(job.settings, clock=job.clock, testing=True)
+    candidate, = report['fact_candidates']
+    assert candidate['created_at'] is not None
+    assert (candidate['review_state'], candidate['verification_label']) == ('needs_confirmation', '확인 필요')
+    job.metrics._capture(day)
+    after = json.loads(job.metrics._path(day).read_text())
+    assert before['fact_candidates_total'] == 0 and after['fact_candidates_total'] == 1
+    assert before['facts_total'] == after['facts_total'] == 0
+    signal = json.loads((job.stamps / 'wide_collect.publication.json').read_text())
+    assert signal['request_id'] is None and not job.outbox.requests.exists()
