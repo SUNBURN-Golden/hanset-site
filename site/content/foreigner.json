@@ -189,13 +189,13 @@
     "booking": "In-house guest or member/member-guest check-in at B2 Wellness Center.",
     "kr_phone": "Not confirmed",
     "card": "Not confirmed",
-    "english": "Official English facility guide published (ambatel.com/theambassador/seoul/en/facilitiesList.do).",
-    "full_price": "Hotel guests ₩33,000 · Member guests ₩33,000 · Members free (English guide also lists Adults 16+ ₩33,000 / Children 7 and under ₩22,000).",
-    "scrub_fee": "Body clean: Member ₩35,000 / Non-member ₩40,000 · Body oil massage: Member ₩100,000 / Non-member ₩110,000.",
+    "english": "Official English facility guide published (ambatel.com/theambassador/seoul/en/facilitiesView.do?facilities_contents_seq=211). In-sauna English guidance confirmed (venue reply, 2026-12-03).",
+    "full_price": "Hotel guests ₩33,000 · Member guests ₩33,000 · Members free.",
+    "scrub_fee": "Body clean: Member ₩35,000 / Non-member ₩40,000 · Body oil massage: KR official page Member ₩100,000 / Non-member ₩110,000; EN official page Member ₩90,000 / Non-member ₩100,000.",
     "last_entry": "Not confirmed (operating hours 06:00–22:00).",
     "closures": "Closed 1st Wednesday of every month.",
-    "age_tattoo_attire": "No swimsuits allowed in sauna or baths · No entry after drinking alcohol · Skin disease / public hygiene restrictions apply (English guide notes Adult rate applies age 16+).",
-    "tattoo": "Not confirmed",
+    "age_tattoo_attire": "Ages 15 and under not admitted (official KR page) · No swimsuits allowed in sauna or baths · No entry after drinking alcohol · Skin disease / public hygiene restrictions apply · Only tattoos within hand size are admitted (venue reply, 2026-12-03).",
+    "tattoo": "Only tattoos within hand size are admitted (venue reply, 2026-12-03).",
     "dropin": "No. Hotel guests, members, and member-accompanied guests only."
   },
   "termeden-icheon": {
