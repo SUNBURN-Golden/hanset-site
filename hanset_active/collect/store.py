@@ -770,9 +770,14 @@ def read_claims(db, *, receipt_id=None, include_superseded=False):
         return []
     present = {row[1] for row in db.execute('PRAGMA table_info(receipts)')}
     metadata = ',r.disposition AS receipt_disposition'
-    metadata += ''.join(f',r.{name}' for name in ('final_url', 'authorization_json', 'binding_current') if name in present)
+    metadata += ''.join(f',r.{name}' for name in ('requested_url', 'final_url', 'authorization_json', 'binding_current')
+                        if name in present)
     joins = ' FROM claims c JOIN receipts r ON r.receipt_id=c.receipt_id'
     filters = []
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='web_receipt_scopes'").fetchone():
+        metadata += ''',EXISTS (SELECT 1 FROM web_receipt_scopes s WHERE s.receipt_id=r.receipt_id)
+            AND NOT EXISTS (SELECT 1 FROM web_receipt_scopes s
+                WHERE s.receipt_id=r.receipt_id AND s.binding_current=1) AS grants_revoked'''
     reconciliations = {row[1] for row in db.execute('PRAGMA table_info(claim_reconciliations)')}
     if 'reconciliation_id' in reconciliations:
         joins += _LATEST_RECONCILIATION
@@ -817,9 +822,10 @@ def read_claims(db, *, receipt_id=None, include_superseded=False):
             'evidence_role': row['evidence_role'],
             'verbatim_source': verbatim,
             'original_caption': False,
+            'requested_url': row.get('requested_url'),
             'final_url': row.get('final_url'),
             'source_authorization': json.loads(row['authorization_json']) if row.get('authorization_json') else None,
-            'binding_current': row.get('binding_current'),
+            'binding_current': 0 if row.get('grants_revoked') else row.get('binding_current'),
             'locator': json.loads(row['locator_json']) if row.get('locator_json') else None,
             'receipt_disposition': row['receipt_disposition'],
             'extraction_method': method,
@@ -860,28 +866,32 @@ def evidence_report(db):
 
 
 def connect_readonly(directory):
+    path = outside(directory) / 'collector.sqlite3'
+    try:
+        return connect_snapshot(path)
+    except FileNotFoundError:
+        return None
+
+
+def connect_snapshot(path):
     """In-memory committed snapshot; even WAL read marks stay untouched.
 
     A normal mode=ro SQLite connection may create/update -shm. Reading stable
     bytes and replaying committed WAL frames avoids that dry-run side effect.
     See https://sqlite.org/fileformat2.html#walformat (checksums and commits).
     """
-    directory = outside(directory)
-    path = directory / 'collector.sqlite3'
-    if path.is_symlink():
+    if path.is_symlink() or not path.is_file() and path.exists():
         raise CollectError('state_corrupt')
-    if not path.exists():
-        return None
     image = _readonly_image(path)
     db = sqlite3.connect(':memory:')
     try:
         db.deserialize(image)
-    except Exception:
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA query_only=ON')
+        return db
+    except BaseException:
         db.close()
         raise
-    db.row_factory = sqlite3.Row
-    db.execute('PRAGMA query_only=ON')
-    return db
 
 
 def _readonly_image(path):
@@ -974,17 +984,25 @@ def stored_candidates(db):
     return out
 
 
+_ASSESSMENT_COLUMNS = ('review_state', 'assessment_digest')
+
+
+def candidate_changed(candidate, stored):
+    return any(candidate[key] != stored[key] for key in _ASSESSMENT_COLUMNS)
+
+
 def persist_candidates(db, candidates, *, at):
     """Caller owns the write transaction and process lock. Links are append only."""
     from .normalize import stable_json
     changed = 0
+    differs = ' OR '.join(f'fact_candidates.{key} != excluded.{key}' for key in _ASSESSMENT_COLUMNS)
     for item in candidates:
         params = (item['candidate_id'], item['venue_id'], item['venue_key'], item['field'],
                   stable_json(item['qualifiers']), stable_json(item['normalized_value']),
                   item['normalizer_version'], 'fact_candidate', 'internal_review_only',
                   item['review_state'], item['assessment_digest'], at, at, item['qualification_basis'],
                   stable_json(item['current_supporting_claim_ids']))
-        result = db.execute('''INSERT INTO fact_candidates (candidate_id,venue_id,venue_key,field,qualifiers_json,
+        result = db.execute(f'''INSERT INTO fact_candidates (candidate_id,venue_id,venue_key,field,qualifiers_json,
             normalized_value_json,normalizer_version,status,rights,review_state,assessment_digest,
             created_at,changed_at,qualification_basis,current_supporting_claim_ids_json)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -994,8 +1012,7 @@ def persist_candidates(db, candidates, *, at):
                 changed_at=excluded.changed_at,
                 qualification_basis=excluded.qualification_basis,
                 current_supporting_claim_ids_json=excluded.current_supporting_claim_ids_json
-            WHERE fact_candidates.review_state != excluded.review_state
-               OR fact_candidates.assessment_digest != excluded.assessment_digest''', params)
+            WHERE {differs}''', params)
         changed += result.rowcount
         if result.rowcount:
             item.setdefault('created_at', at)

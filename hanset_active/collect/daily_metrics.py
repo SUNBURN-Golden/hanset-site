@@ -1,5 +1,5 @@
 """Read-only daily observations and durable, idempotent KST metrics lines."""
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import date, datetime, time, timedelta
 import hashlib
 import json
@@ -13,11 +13,11 @@ from ..search.budget import BudgetUnavailable, _read as read_tavily
 from ..util.timeutil import KST, kst_now
 from . import CollectError
 from .handoff import Outbox, kst_timestamp
-from .plan import assemble_targets, identity
+from .plan import identity
 from .private_io import Busy, json_bytes, lock, read, read_json, replace, sync_directory
-from .promotion import assess, revalidate_bindings
-from .promotion_policy import configured_policy, load_policy
-from .store import read_claims
+from .promotion import assess
+from .promotion_ops import automatic_policy, current_inventory, snapshot_assessment_inputs
+from .store import connect_readonly, read_claims
 
 CLOSE = time(23, 30)
 PROVIDERS = ('deepseek', 'qwen')
@@ -170,23 +170,29 @@ class DailyMetrics:
 
     def _capture(self, day):
         now = kst_now(self.clock)
-        options = {'now': now, 'testing': self.testing, 'include_watchlist': False, 'bounded': True}
-        assembled = assemble_targets(self.settings, **options)
-        if assembled['targets_status'] == 'invalid' or assembled['db_status'] == 'unreadable':
-            raise ValueError('authorization_unreadable')
-        authorization = assembled['authorization']
-        policy = configured_policy(self.settings, today=day) or load_policy()
+        with ExitStack() as stack:
+            claims = connect_readonly(self.settings.data_dir)
+            if claims is not None:
+                stack.enter_context(closing(claims))
+            # Include historical claims that read_claims filters out.
+            has_evidence = any(has_table(claims, table) and
+                               claims.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone() is not None
+                               for table in ('claims', 'fact_candidates'))
+            assembled = current_inventory(self.settings, now=now, testing=self.testing,
+                                          bounded=True, allow_missing=not has_evidence)
+            inputs = {}
+            if assembled['db_status'] == 'ok':
+                inputs = snapshot_assessment_inputs(claims, assembled, clock=self.clock, testing=self.testing)
+            observed = read_claims(claims)
+            candidates = (claims.execute('SELECT count(*) FROM fact_candidates').fetchone()[0]
+                          if has_table(claims, 'fact_candidates') else 0)
+        policy, _ = automatic_policy(self.settings, today=day)
+        facts = assess(observed, [], policy, now=now, **inputs)['facts']
         with ledger(self.active_path) as active:
             seeds = (active.execute('SELECT count(DISTINCT id) FROM seed_candidates').fetchone()[0]
                      if has_table(active, 'seed_candidates') else 0)
             seed_domains = frozen_seed_total(active, 'seed_domains')
             seed_venues = frozen_seed_total(active, 'seed_venues')
-        with ledger(self.claim_path) as claims:
-            observed = read_claims(claims)
-            candidates = (claims.execute('SELECT count(*) FROM fact_candidates').fetchone()[0]
-                          if has_table(claims, 'fact_candidates') else 0)
-        revalidate_bindings(observed, authorization, testing=self.testing)
-        facts = assess(observed, [], policy, now=now)['facts']
         supporting = {cid for row in facts for cid in row['supporting_claim_ids']}
         unverified = {item['claim_id'] for item in observed if item['status'] == 'source_claim'} - supporting
         tavily = self._tavily(day)
@@ -194,7 +200,7 @@ class DailyMetrics:
         if taken_at.date() == day and taken_at < cutoff(day):
             replace(self._path(day), json_bytes({
                 'observed_at': taken_at.isoformat(), 'seeds_total': seeds,
-                'targets': len({identity(row) for row in authorization}),
+                'targets': len({identity(row) for row in assembled['authorization']}),
                 'facts_total': len(facts), 'unverified_total': len(unverified), 'tavily_used': tavily,
                 'seed_domains_total': seed_domains, 'seed_venues_total': seed_venues,
                 'fact_candidates_total': candidates,

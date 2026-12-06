@@ -75,12 +75,12 @@ def target_set_digest(targets):
 
 
 def load_targets(path, *, testing=False, disabled=None):
-    if not path.exists() and not path.is_symlink():
-        return [], 'missing'
     try:
+        if not path.exists() and not path.is_symlink():
+            return [], 'missing'
         targets = parse_targets(path, testing=testing, disabled=disabled)
         return targets, 'ok' if targets else 'empty'
-    except CollectError:
+    except (OSError, CollectError):
         return [], 'invalid'
 
 
@@ -182,7 +182,8 @@ def snapshot(settings, targets, watchlist, *, now):
             db.close()
 
 
-def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bounded=False):
+def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bounded=False,
+                     committed_snapshot=False):
     """One materialized authorization/evidence snapshot, closed before ranking/I/O.
 
     Planning may fall back to manual input on a DB failure. Change detection
@@ -193,8 +194,13 @@ def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bo
                                   testing=testing, disabled=disabled)
     watchlist = _watchlist(settings, notes) if include_watchlist else []
     targets, authorization, db_status, db = manual, manual, 'ok', None
+    recorded_venues = []
     try:
-        db = _readonly(settings, bounded=bounded)
+        if committed_snapshot:
+            from .store import connect_snapshot
+            db = connect_snapshot(settings.active_dir / 'active.sqlite3')
+        else:
+            db = _readonly(settings, bounded=bounded)
         venues = [dict(r) for r in db.execute('SELECT * FROM venues ORDER BY venue_id')]
         aliases = [dict(r) for r in db.execute('SELECT * FROM venue_aliases ORDER BY alias_id')]
         marker = db.execute("SELECT cursor FROM run_checkpoints WHERE checkpoint_id='seed_freeze'").fetchone()
@@ -205,9 +211,11 @@ def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bo
             'SELECT * FROM seed_domains WHERE seed_id=? ORDER BY seed_domain_id', (seed_id,))]
         promoted = promoted_rows(db)
         ownership = ownership_index(venues, aliases)
+        recorded_official_urls = defaultdict(set)
         derived = []
         if status != 'invalid':
-            seed_targets = derive_seed_targets(seeds, seed_domains, ownership, notes)
+            seed_targets = derive_seed_targets(seeds, seed_domains, ownership, notes,
+                                               recorded_official_urls=recorded_official_urls)
             seeds_by_identity = defaultdict(list)
             for target in seed_targets:
                 seeds_by_identity[identity(target)].append(target)
@@ -229,10 +237,11 @@ def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bo
                 if target:
                     derived.append((target, {**venue, **projected}))
             derived.sort(key=lambda pair: _local_key(pair[1]))
+            promoted_targets = derive_promoted_targets(
+                promoted, recorded_official_urls=recorded_official_urls, testing=testing)
             authorization = merge_targets(
                 manual, [t for t, _ in derived], disabled, ownership, notes, seeds=seed_targets,
-                promoted=derive_promoted_targets(promoted, testing=testing),
-                testing=testing, complete=True)
+                promoted=promoted_targets, testing=testing, complete=True)
             # A venue key the plan redaction would rewrite (e.g. a long mixed
             # alphanumeric page title) would invalidate the whole daily plan.
             safe = [t for t in authorization if _ident(t)]
@@ -242,12 +251,17 @@ def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bo
             targets = authorization[:MAX_TARGETS]
         materialized = _snapshot_rows(db, targets, watchlist, now=now,
                                       ownership=[venues, aliases, seed_id, seeds, seed_domains])
-    except (OSError, sqlite3.Error, ValueError, TypeError):
-        # Discard ALL partially derived/resolved authorization on failure.
+        recorded_venues = [
+            {**venue, 'first_party_urls': tuple(sorted(recorded_official_urls.get(identity(venue), ())))}
+            for venue in venues
+        ]
+    except (OSError, sqlite3.Error, ValueError, TypeError, RecursionError, CollectError):
+        # Discard all partial authorization and ownership on failure.
         db_status = 'missing' if not (settings.active_dir / 'active.sqlite3').is_file() else 'unreadable'
         notes = Counter({k: v for k, v in notes.items() if k.startswith('watchlist_')})
         notes['active_db_' + db_status] += 1
         authorization = manual
+        recorded_venues = []
         targets = manual[:MAX_TARGETS]
         materialized = _snapshot_rows(None, targets, watchlist, now=now)
     finally:
@@ -256,7 +270,8 @@ def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bo
     rows, fingerprint, snapshot_notes = materialized
     notes.update(snapshot_notes)
     return {'targets': targets, 'authorization': authorization, 'targets_status': status, 'db_status': db_status,
-            'disabled': disabled, 'watchlist': watchlist, 'snapshot': (rows, fingerprint, notes)}
+            'disabled': disabled, 'watchlist': watchlist, 'snapshot': (rows, fingerprint, notes),
+            'recorded_venues': recorded_venues}
 
 
 class Ranker(Protocol):

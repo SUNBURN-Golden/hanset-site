@@ -11,18 +11,19 @@ from hanset_active.venues import is_article_title, normalize_name, seed_target_i
 
 from . import CollectError
 from .config import MAX_TARGETS, domain_allowed, official_domains, official_site, scope_allowed
+from .safety import venue_identity_safe
 
 _TAVILY_REASON = re.compile(r'tavily_[a-z_]{1,40}')
 LINK_IDENTITY = 'escaped_path'
 
 
-def canonical_requested_url(url, *, testing=False, identity_mode=None):
+def canonical_requested_url(url, *, testing=False, identity_mode=None, max_length=500):
     """Reject unsafe identities before canonicalization; never repair redactions."""
     from .ground import secrets
     from .safety import evidence_rejection
     from hanset_active.util.pii import strip_pii
     from hanset_active.util.urls import canonicalize
-    if not isinstance(url, str) or len(url) > 500:
+    if not isinstance(url, str) or len(url) > max_length:
         raise ValueError('unsafe_url')
     decoded = unquote(url)
     credential_keys = {'password', 'passwd', 'pwd', 'key', 'api_key', 'apikey', 'access_token',
@@ -89,7 +90,7 @@ def parse_targets(path, *, testing, disabled=None):
         data = json.loads(path.read_bytes().decode())
         if data.get('schema_version') != 1 or not isinstance(data.get('targets'), list):
             raise ValueError
-    except (OSError, UnicodeError, ValueError, TypeError, AttributeError, json.JSONDecodeError):
+    except (OSError, UnicodeError, ValueError, TypeError, AttributeError, RecursionError):
         raise CollectError('targets_invalid') from None
     targets = []
     for entry in data['targets']:
@@ -275,12 +276,13 @@ def derive_target(venue, domains, notes, *, seeds=()):
     return target if urls else None
 
 
-def derive_seed_targets(seeds, seed_domains, ownership, notes):
+def derive_seed_targets(seeds, seed_domains, ownership, notes, *, recorded_official_urls):
     from collections import defaultdict
 
     by_id, names, _, _ = ownership
     frozen_domains = {row['domain'] for row in seed_domains}
     grouped = defaultdict(list)
+    closed_notes = defaultdict(int)
     for seed in seeds:
         name, website, domain = seed['name'] or '', seed['website'] or '', seed['domain'] or ''
         norm = normalize_name(name)
@@ -290,14 +292,17 @@ def derive_seed_targets(seeds, seed_domains, ownership, notes):
         if len(matches) > 1:
             continue
         venue = by_id[next(iter(matches))] if matches else None
-        if venue and (venue['state'] == 'closed' or is_article_title(venue['name'])
-                      or is_excluded(venue['name'], venue['venue_key'])):
+        if venue and (is_article_title(venue['name']) or is_excluded(venue['name'], venue['venue_key'])):
             continue
         # A website copied into seed_domains cannot turn HTTP into HTTPS.
         roots = {domain} if (not website and domain in frozen_domains
                              and _recorded_domains([domain])) else set()
-        urls, official, approved = _derive_urls(website, roots, notes, seed_name=name)
-        if not urls:
+        closed = venue is not None and venue['state'] == 'closed'
+        urls, official, approved = _derive_urls(website, roots, closed_notes if closed else notes,
+                                                seed_name=name)
+        if venue and official:
+            recorded_official_urls[venue['venue_id'], venue['venue_key']].update(official)
+        if closed or not urls:
             continue
         if venue:
             venue_id, venue_key, name = venue['venue_id'], venue['venue_key'], venue['name']
@@ -336,6 +341,8 @@ def merge_targets(manual, derived, disabled, ownership, notes, *, seeds=(), prom
                               'domains': set(), 'scope_domains': set(), 'tavily_specs': []}
             manual_urls[key] = set()
         base = effective[key]
+        if reason == 'manual_identity_ambiguous':
+            base['manual_identity_ambiguous'] = True
         # Multiple manual rows may explicitly approve different domains. Only
         # manual input may extend this set, never a derived candidate.
         base['domains'].update(target['domains'])
@@ -422,13 +429,13 @@ def merge_targets(manual, derived, disabled, ownership, notes, *, seeds=(), prom
     return list(effective.values())
 
 
-def derive_promoted_targets(rows, *, testing=False):
+def derive_promoted_targets(rows, *, recorded_official_urls, testing=False):
     targets = {}
     profile = None  # loaded once: thousands of promoted rows re-read the profile otherwise
     for row in rows:
         kind = row['matched_kind']
         if kind == 'venue':
-            if not row['venue_key'] or row['venue_state'] == 'closed':
+            if not row['venue_key']:
                 continue
             vid, key = row['matched_id'], row['venue_key']
         elif kind == 'frozen':
@@ -445,6 +452,15 @@ def derive_promoted_targets(rows, *, testing=False):
             continue
         if is_article_title(row['name']):
             continue
+        first_party = False
+        if row['official']:
+            profile = load_profile() if profile is None else profile
+            first_party = official_site(url, profile=profile)
+        if kind == 'venue':
+            if first_party:
+                recorded_official_urls[vid, key].add(url)
+            if row['venue_state'] == 'closed':
+                continue
         domain = registrable_domain(url)
         target = targets.setdefault((vid, key), {
             'venue_id': vid, 'venue_key': key, 'name': row['name'], 'urls': [], 'official_urls': [],
@@ -455,10 +471,7 @@ def derive_promoted_targets(rows, *, testing=False):
             target['scope_domains'].add(domain)
             target['seed_urls'].add(url)
             target['discovery_urls'].add(url)
-        if row['official'] and url not in target['official_urls']:
-            profile = load_profile() if profile is None else profile
-            if not official_site(url, profile=profile):
-                continue
+        if first_party and url not in target['official_urls']:
             target['domains'].add(domain)
             target['official_urls'].append(url)
     return list(targets.values())
@@ -545,3 +558,24 @@ def resolve_jobs(targets, *, search, db, clock, testing, lead_cache=None):
             if not accepted or not dispatchable or reason == 'unsafe_url_skipped':
                 notes.append({'url': '', 'disposition': reason})
     return jobs, notes
+
+
+def eligible_jobs(jobs, *, grant_scope, testing):
+    """Apply the same URL and identity guards before reconciling web grants."""
+    from .ground import secrets
+
+    credentials = secrets()
+    eligible, notes, unsafe = [], [], 0
+    for job in jobs:
+        try:
+            url = canonical_requested_url(job['url'], testing=testing)
+        except (ValueError, TypeError):
+            unsafe += 1
+            notes.append({'url': '', 'disposition': 'unsafe_url_skipped'})
+            continue
+        if (not venue_identity_safe(job['venue_id'], job['venue_key'], credentials)
+                or not fetch_url_allowed(job['url'], job['scope_domains'], testing=testing)):
+            unsafe += 1
+            continue
+        eligible.append({**job, 'requested_url': url, 'grant_scope': grant_scope})
+    return eligible, notes, unsafe

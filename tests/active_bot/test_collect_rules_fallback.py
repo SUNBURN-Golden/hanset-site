@@ -207,7 +207,8 @@ def test_rules_only_replay_and_upgrade_keep_claim_ids_and_candidate_links(case, 
     eligibility = promotion._eligibility
     with monkeypatch.context() as legacy:
         legacy.setattr(promotion, '_eligibility',
-                       lambda claim, approved: eligibility({**claim, 'model_confirmed': True}, approved))
+                       lambda claim, approved, **options: eligibility(
+                           {**claim, 'model_confirmed': True}, approved, **options))
         previous = run_promote(settings, policy_path=review_policy, clock=clock)
     initial_facts = {row['field']: row for row in previous['facts']}
     assert set(initial_facts) == {'bath_composition', 'cold_bath_temp_c', 'price_day_pass', 'tattoo_policy'}

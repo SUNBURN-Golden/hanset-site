@@ -1,23 +1,29 @@
 """Bounded, local operator approvals; no DNS, fetches or inferred official trust."""
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import stat
 from datetime import date
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from hanset_active.crawl_policy import is_korean_news, is_naver
-from hanset_active.util.urls import canonicalize, is_collect_denied, is_excluded, literal_private, registrable_domain
+from hanset_active.util.urls import MULTI_LABEL_SUFFIXES, is_collect_denied, is_excluded, literal_private, registrable_domain
 
 from . import CollectError
 from .config import canonical_instagram, handle_valid, outside
 from .normalize import stable_json
+from .targets import canonical_requested_url
 
 MAX_POLICY_BYTES = 512_000
 MAX_APPROVALS = 1000
 _KEYS = {'venue_id', 'venue_key', 'source_url', 'source_kind', 'registrable_domain',
          'domain_boundary_reviewed', 'document_origin_group', 'approved_at', 'official_handle', 'review_only'}
+_COMMON_SUFFIXES = {'com', 'org', 'net', 'edu', 'gov'}
+_TEST_SUFFIXES = {'example', 'test', 'invalid'}
+_HOST_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
 
 
 def source_identity(url, kind, *, review_only=False):
@@ -29,35 +35,52 @@ def source_identity(url, kind, *, review_only=False):
         return canonical_instagram(url)[0]
     if kind != 'web':
         raise ValueError
-    parsed = urlsplit(url)
-    # Reject credentials and sensitive query content rather than sanitizing it
-    # into a different approved source identity.
-    canonical = canonicalize(url)
-    if parsed.scheme != 'https' or parsed.username or parsed.password or '[token]' in canonical or '[email]' in canonical or '[phone]' in canonical:
+    canonical = canonical_requested_url(url, max_length=2000)
+    if literal_private(canonical) or is_collect_denied(canonical):
         raise ValueError
-    for identity in (url, canonical):
-        if literal_private(identity) or is_collect_denied(identity):
-            raise ValueError
-        if not review_only and (is_naver(identity) or is_korean_news(identity) or is_excluded(identity)):
-            raise ValueError
+    if not review_only and any(is_naver(item) or is_korean_news(item) or is_excluded(item)
+                               for item in (url, canonical)):
+        raise ValueError
     return canonical
 
 
+def domain_host(host):
+    return 0 < len(host) <= 253 and all(_HOST_LABEL.fullmatch(label) for label in host.split('.'))
+
+
+def inferred_domain(url, *, testing=False):
+    host = urlsplit(url).hostname.rstrip('.')
+    if not domain_host(host):
+        return None
+    try:
+        ipaddress.ip_address(host)
+        return None
+    except ValueError:
+        pass
+    labels = host.split('.')
+    if len(labels) >= 2 and '.'.join(labels[-2:]) in MULTI_LABEL_SUFFIXES:
+        return registrable_domain(url) if len(labels) >= 3 else None
+    suffixes = _COMMON_SUFFIXES | _TEST_SUFFIXES if testing else _COMMON_SUFFIXES
+    if len(labels) >= 2 and labels[-1] in suffixes:
+        return registrable_domain(url)
+    return None
+
+
 def _reviewed_domain(url, domain):
-    host = urlsplit(url).hostname
-    if not isinstance(domain, str) or not re.fullmatch(r'[a-z0-9-]+(?:\.[a-z0-9-]+)+', domain):
+    host = urlsplit(url).hostname.rstrip('.')
+    if not isinstance(domain, str) or '.' not in domain or not domain_host(domain) or not domain_host(host):
         return False
     if not (host == domain or host.endswith('.' + domain)):
         return False
     # The helper is authoritative only for its small known suffix set and
     # common single-label suffixes. Other boundaries require the explicit
     # operator attestation already required by the policy schema.
-    known = ('co.kr', 'or.kr', 'go.kr', 'ac.kr', 'co.uk', 'com.au', 'co.jp')
-    if domain in known:
+    if domain in MULTI_LABEL_SUFFIXES:
         return False
-    if any(host.endswith('.' + suffix) for suffix in known) or host.rsplit('.', 1)[-1] in ('com', 'org', 'net', 'edu', 'gov', 'example', 'test', 'invalid'):
-        return domain == registrable_domain(url)
-    return len(domain.split('.')) >= 2
+    if ('.'.join(host.split('.')[-2:]) in MULTI_LABEL_SUFFIXES
+            or host.rsplit('.', 1)[-1] in _COMMON_SUFFIXES | _TEST_SUFFIXES):
+        return domain == inferred_domain(url, testing=True)
+    return True
 
 
 def load_policy(path=None, *, today=None):
@@ -66,10 +89,12 @@ def load_policy(path=None, *, today=None):
         return {'approvals': [], 'fingerprint': None}
     try:
         raw_path = Path(path)
-        if raw_path.is_symlink() or not raw_path.is_file() or raw_path.stat().st_size > MAX_POLICY_BYTES:
-            raise ValueError
-        path = outside(raw_path)
-        with path.open('rb') as stream:
+        outside(raw_path)
+        fd = os.open(raw_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_POLICY_BYTES:
+                raise ValueError
             blob = stream.read(MAX_POLICY_BYTES + 1)
         if len(blob) > MAX_POLICY_BYTES:
             raise ValueError
@@ -104,7 +129,7 @@ def load_policy(path=None, *, today=None):
             approvals.append({**row, 'source_url': url})
         approvals.sort(key=stable_json)
         return {'approvals': approvals, 'fingerprint': hashlib.sha256(stable_json(approvals).encode()).hexdigest()}
-    except (OSError, UnicodeError, ValueError, TypeError, KeyError, RecursionError, CollectError):
+    except (OSError, UnicodeError, ValueError, TypeError, KeyError, RuntimeError, CollectError):
         raise CollectError('promotion_policy_invalid') from None
 
 
@@ -138,26 +163,3 @@ def approval_for(claim, policy):
     if any(row[key] != claim[key] for key in ('venue_id', 'venue_key', 'source_kind')):
         return None, 'venue_approval_mismatch'
     return row, None
-
-
-def independence(left, right):
-    """Approvals attest origin groups; hashes can veto, never prove independence."""
-    a, b = left['approval'], right['approval']
-    if a['source_kind'] == b['source_kind'] == 'instagram':
-        return None
-    if (a['source_url'] == b['source_url'] or a['document_origin_group'] == b['document_origin_group']
-            or (left.get('final_url') and left['final_url'] == right.get('final_url'))):
-        return None
-    da, db = a['registrable_domain'], b['registrable_domain']
-    if da == db or da.endswith('.' + db) or db.endswith('.' + da):
-        return None
-    if left.get('content_hash') and left['content_hash'] == right.get('content_hash'):
-        return None
-    return {'claim_ids': sorted([left['claim_id'], right['claim_id']]),
-            'source_urls': sorted([a['source_url'], b['source_url']]),
-            'source_approvals': [
-                {'source_url': row['source_url'], 'authority': 'review_only' if row.get('review_only') else 'official'}
-                for row in sorted((a, b), key=lambda row: row['source_url'])],
-            'registrable_domains': sorted([da, db]),
-            'document_origin_groups': sorted([a['document_origin_group'], b['document_origin_group']]),
-            'web_source_required': True}

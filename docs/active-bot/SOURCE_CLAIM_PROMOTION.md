@@ -3,14 +3,17 @@
 `hanset_active.collect` can assess stored evidence without collecting anything.
 An exact approved venue source with persisted official-domain authority, or
 two independent approved sources agreeing on a normalized value, can qualify
-an internal fact. Unqualified source claims show `미확인`. Every result carries
+an internal fact. Automatic assessment also records independent web
+corroboration as a candidate marked `확인 필요`. Unqualified source claims show
+`미확인`. Full reports carry
 `rights: internal_review_only` and `auto_publish_to_site: false`. Publication
 requires official-source confirmation.
 
-This feature uses only the external collector SQLite database under
-`HANSET_IG_DIR`. It does not use `crawler/`, the Chrome clipper, active-bot or
-twin data, site files, CSVs, or queues. It performs no network, model, browser,
-caption or photo work, needs no credentials, and installs no cron.
+Assessment reads the external collector SQLite database under
+`HANSET_IG_DIR`. Automatic assessment also reads the current target
+inventory and ownership records under `HANSET_ACTIVE_DIR`. Explicit
+`--policy` review uses the collector database and the supplied policy.
+These commands run locally with no network, model, or browser work.
 
 ## Local reviewed policy
 
@@ -82,7 +85,10 @@ No account lookup occurs. An agreement pair must include a web source.
 ## Eligibility and comparison
 
 Claims require `source_claim`, internal rights, resolved venue identity,
-exact policy approval and the channel's existing provenance tuple:
+model-confirmed evidence, and the channel's existing provenance tuple.
+Explicit policy review requires exact approval. Automatic assessment permits
+unapproved web evidence to corroborate a value. Instagram always requires
+exact approval and handle attestation.
 
 | Channel | Origin / role / verbatim |
 | --- | --- |
@@ -90,10 +96,26 @@ exact policy approval and the channel's existing provenance tuple:
 | Instagram operator summary | `operator_summary / summary_span / 0` |
 | Legacy NULL provenance | Reportable, ineligible |
 
-Agreeing sources must have distinct canonical URLs, registrable domains and
-reviewed origin groups, with at least one web source. Equal nonempty content
-hashes veto that pair. Repeated observations, pages or subdomains within one
-domain cannot manufacture agreement.
+At least one source in an agreeing pair must be web evidence. The assessor
+compares both requested and final URL identities, their registrable domains,
+reviewed document origins, and recorded ownership. Overlapping identities,
+equal or nested domains, shared document origin or ownership, and matching
+nonempty content hashes veto a pair. Manual and recorded first-party domains
+for the same resolved venue count as one owner, including the hostname of a
+stored HTTP venue website. Closing a venue preserves these ownership links
+for independence checks, including first-party URLs from the current frozen
+seed and official promoted sources explicitly matched to the venue. The
+links can veto agreement and confer neither fetch grants nor source
+approvals. Requested and final web evidence URLs require HTTPS. Shared domains
+can also link properties across venue records. Naver domains are treated as
+one publisher.
+Review is required for domain boundaries outside the collector's known suffix
+set. Each endpoint uses its own exact approval when available. Otherwise the
+assessor checks the venue's reviewed domains against that endpoint and its
+recorded ownership aliases. Multiple inferred origins for one endpoint produce
+`source_origin_ambiguous`, including conflicting origins recorded for the same
+reviewed URL elsewhere on the domain. Inferred origins affect pair comparison only.
+Unrecorded copying or translation remains an operator review question.
 
 The `source-claim-v2` normalizer never changes `claims.value_json`:
 
@@ -132,8 +154,8 @@ Historical evidence links remain append-only.
 | Review state | Meaning |
 | --- | --- |
 | `awaiting_review` | Qualifying evidence with no comparable disagreement. |
-| `needs_confirmation` | Potential support exists and comparable claims disagree; show `확인 필요`. |
-| `evidence_hold` | A previously qualifying candidate has lost its supporting evidence or approval. It is retained, including all historical links. Any remaining conflict is still shown as `확인 필요`. |
+| `needs_confirmation` | An independent pair supports the value without qualifying it, or qualifying evidence has a comparable disagreement. Show `확인 필요` in either case. |
+| `evidence_hold` | A stored candidate has lost sufficient supporting evidence. It retains its historical links and shows any remaining conflict as `확인 필요`. |
 
 All normalizable retained claims participate in disagreements, including NULL
 provenance and revisions of one page. Eligibility is displayed per claim.
@@ -143,12 +165,12 @@ in the same conflict group. No claim or candidate is deleted, no current value
 is selected, and no conflict is automatically resolved. Invalid values remain
 diagnostic evidence rather than being assigned an invented comparison group.
 
-The collector stores `seen_at`, not post/page publication dates. This version
-always returns `date_basis: seen_at`. Conflict `newest_claim_ids` and per-claim
-`is_newest` mean **most recently observed**, using parsed timezone-aware instants.
-All tied observations are marked. Missing, invalid or timezone-naive timestamps
-are unranked; execution time is never substituted. Evidence older than 90 days
-shows `오래됨`. Freshness and recency do not grant authority or resolve conflicts.
+Conflict `newest_claim_ids` and per-claim `is_newest` use the stored `seen_at`
+as a timezone-aware instant. All observations tied at the latest instant are
+marked. Observations with missing, invalid or timezone-naive `seen_at` stay
+unranked. The checked date and freshness can use a later `confirmed_at` from
+model reconciliation. Evidence older than 90 days shows `오래됨`. Freshness
+and recency do not grant authority or resolve conflicts.
 
 ## Commands and persistence
 
@@ -168,14 +190,14 @@ HANSET_IG_DIR=/tmp/hanset-review-fixture \
   --policy /tmp/hanset-review-policy.json
 ```
 
-`report` and `promote --dry-run` use SQLite read-only connections, do not create
-missing state directories/databases, do not migrate old schemas, and reassess
-current policy without persisting. Without `--policy`, report still lists
-claims/conflicts, grants no eligibility, and shows existing candidates on hold.
-A supplied invalid policy returns only a safe error. The output preserves
+`report` and `promote --dry-run` assess a committed SQLite snapshot in memory.
+They leave missing state and older schemas untouched. The default report
+uses automatic assessment. If current authorization is unavailable, the
+report shows claims, conflicts, and a fixed diagnostic while withholding
+candidate and fact projections. Invalid policy returns a fixed error. The output includes
 `claims` and `conflicts`, and adds `facts`, `fact_candidates`, normalized evidence,
 independence rationales, diagnostic counts and policy/assessment fingerprints.
-The assessment fingerprint excludes time-dependent freshness labels. Reports
+Candidate digests exclude unrelated approvals and time-dependent freshness labels. Reports
 can include newly qualifying proposed candidates before any write. In
 read-only assessment, created/changed timestamps describe the previously
 persisted row. Promotion returns the saved timestamps. Offline review also
@@ -187,18 +209,53 @@ an earlier interrupted run. The assessment checks stored official bindings
 against current default target authorization. Ad hoc `--targets` runs skip
 automatic assessment and can use explicit offline review.
 
-Automatic assessment and daily metrics read `HANSET_COLLECT_PROMOTION_POLICY`
-when set, otherwise they use `HANSET_IG_DIR/promotion_policy.json`. Web status
-reports `promotion_policy_absent`, `promotion_policy_invalid`, or
-`promotion_authorization_unavailable` when assessment is deferred. A valid
-policy with an empty approvals list moves existing candidates to evidence hold.
+Automatic assessment and daily metrics use `HANSET_COLLECT_PROMOTION_POLICY`
+when set, or `HANSET_IG_DIR/promotion_policy.json` by default. A missing
+default policy allows assessment with empty approvals and adds the warning
+`promotion_policy_absent` to web and scheduled status. Invalid policy,
+including a missing configured override, returns `promotion_policy_invalid`.
+Assessment defers with `promotion_authorization_unavailable` when the current
+target inventory cannot be assembled. An independently supported pending
+candidate has no qualification basis or current fact-support IDs. Daily
+metrics count it in `fact_candidates_total` and exclude it from `facts_total`.
+Web promotion, default reports, backfill, and daily fact counts reconcile
+collection grants against their current inventory in an in-memory copy before
+assessing claims. When stored evidence exists and authorization is unavailable,
+daily metrics defer the observation and retain the last valid counts.
+
+Draft an operator policy from the complete local first-party inventory:
+
+```bash
+python3 -m hanset_active collect policy propose --out /tmp/hanset-policy-draft.json
+```
+
+The command creates a private file at a new external path when there are
+eligible URLs. It skips ambiguity, discovery-only URLs, Naver, Korean news,
+and Instagram. The draft provides suggested domain boundaries and document
+origins, with review off and approval dates blank. Review each row before
+installing policy through the normal operator process. The command refuses
+the live policy paths, their aliases, symlinks, and existing files.
+
+Estimate the effect of automatic promotion on the current committed claims:
+
+```bash
+python3 -m hanset_active collect backfill --dry-run
+```
+
+Backfill reads separate committed snapshots of `collector.sqlite3` and
+`active.sqlite3` in memory, including committed WAL frames. It reconciles
+default web grants in memory against the current inventory and cached search
+leads. It prints counts for claims, new and changed candidates, resulting
+candidate total, conflicts, qualified internal facts, and exclusions. A missing
+collector database yields zero counts. If authorization is unavailable, the
+command returns the diagnostic without an estimate.
 
 Both write paths hold the existing collector `daemon.lock` and assess and
 persist candidates and links in one SQLite write transaction. A failed write
 reports `promotion_write_failed` in web status and rolls back candidate changes.
 Committed claims and the publication handoff proceed independently. An identical
 rerun leaves IDs, counts and change timestamps unchanged. New corroboration
-appends links. Revocation retains candidates on hold. Migration alone generates
+appends links. Loss of sufficient support puts a retained candidate on hold. Migration alone generates
 no candidate and does not rewrite claim evidence or infer legacy official
 authority. The trigger still rejects new NULL provenance inserts while existing
 NULL rows remain untouched.
