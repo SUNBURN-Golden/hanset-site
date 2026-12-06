@@ -1306,11 +1306,11 @@
       ],
       [
         "Price",
-        "Hotel guests {price} · Member guests ₩33,000 · Members free (English guide also lists Adults 16+ ₩33,000 / Children 7 and under ₩22,000)"
+        "Hotel guests {price} · Member guests ₩33,000 · Members free"
       ],
       [
         "Body scrub (seshin)",
-        "Body clean: Member ₩35,000 / Non-member ₩40,000 · Body oil massage: Member ₩100,000 / Non-member ₩110,000"
+        "Body clean: Member ₩35,000 / Non-member ₩40,000 · Body oil massage: KR page Member ₩100,000 / Non-member ₩110,000; EN page Member ₩90,000 / Non-member ₩100,000"
       ],
       [
         "Hours",
@@ -1326,7 +1326,19 @@
       ],
       [
         "Attire & entry rules",
-        "No swimsuits in the sauna or baths · No entry after drinking alcohol · Skin or public-hygiene restrictions apply"
+        "Ages 15 and under not admitted (official KR page) · No swimsuits in the sauna or baths · No entry after drinking alcohol · Skin or public-hygiene restrictions apply"
+      ],
+      [
+        "Bath temperatures",
+        "Women's sauna: warm bath 41.5°C · cold bath 19–20°C. Men's sauna: hot bath 42.5°C · warm bath 40.5°C · cold bath 20°C (cold plunge not mentioned in the reply) — venue reply, 2026-12-03"
+      ],
+      [
+        "Foreign guests",
+        "Open to both Korean and foreign guests · English guidance available — venue reply, 2026-12-03"
+      ],
+      [
+        "Tattoos",
+        "Only tattoos within hand size are admitted — venue reply, 2026-12-03"
       ],
       [
         "Official English guide",
@@ -1335,12 +1347,12 @@
     ],
     "tips": [
       "Swimsuits are not allowed inside the sauna or baths.",
-      "Body scrub (Body clean) fees are officially listed at ₩35,000 for members and ₩40,000 for non-members."
+      "Body scrub (Body clean) fees are officially listed at ₩35,000 for members and ₩40,000 for non-members.",
+      "Children 15 and under are not admitted, for safety (official KR page).",
+      "Only tattoos within hand size are admitted."
     ],
     "unverified": [
-      "Walk-in access for non-guests without a member",
       "Last entry cutoff time",
-      "Tattoo policy",
       "Foreign credit card acceptance on site"
     ],
     "tags": [
