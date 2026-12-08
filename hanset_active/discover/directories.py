@@ -117,7 +117,7 @@ def detail(content, url, profile, *, public_source=False):
     return dict(name=strip_pii(name),website=website,address=address,directory_id=directory['id'],low_prior=directory.get('low_prior',False),document=doc)
 
 
-def public_listing(get, origin, validate):
+def public_listing(get, origin, validate, *, structured_entries=None):
     """Yield same-directory pages and their public detail links and entities."""
     from collections import deque
     from urllib.parse import urljoin
@@ -141,7 +141,8 @@ def public_listing(get, origin, validate):
         if not result.ok or 'html' not in result.content_type or result.content_hash in hashes:
             continue
         hashes.add(result.content_hash)
-        listing = page_identity(result.content, result.url)
+        objects = (page_identity(result.content, result.url)['objects'] if structured_entries is None
+                   else list(structured_entries(result.content, result.url, validate)))
         links = []
         for link in html.extract(result.content, result.url)['links']:
             target = validate(urljoin(result.url, link['url']))
@@ -152,4 +153,4 @@ def public_listing(get, origin, validate):
                     queue.append(target)
             elif link['kind'] not in ('image', 'image_notice', 'attachment'):
                 links.append((target, link['text']))
-        yield result.url, {'objects': listing['objects'], 'links': links}
+        yield result.url, {'objects': objects, 'links': links}

@@ -7,6 +7,7 @@ import re
 import unicodedata
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+from .hyrox_events import event_slug
 from ..collect.config import official_site
 from ..collect.targets import canonical_requested_url
 from ..db import deterministic_id
@@ -165,6 +166,15 @@ class Candidates:
                 self.public_identities.add(key)
         for row in db.execute("SELECT * FROM seed_candidates WHERE status!='rejected'"):
             self._index_candidate(row)
+        self.rejected_races = set()
+        self.rejected_race_ids = set()
+        for row in db.execute("""SELECT c.id, c.source_url, s.source_url AS evidence_url, s.fetch_url
+                                 FROM seed_candidates c LEFT JOIN seed_candidate_sources s ON s.candidate_id=c.id
+                                 WHERE c.status='rejected' AND c.reject_reason='foreign_listing'"""):
+            for column in ('source_url', 'evidence_url', 'fetch_url'):
+                if slug := event_slug(public_url(row[column], testing=testing)):
+                    self.rejected_races.add(slug)
+                    self.rejected_race_ids.add(row['id'])
         # Preserve verified alternate names and public presence on restart.
         for row in db.execute("""SELECT s.source_kind, s.fields_json, s.fetch_url, s.official, s.ownership_evidence,
                                         c.id, c.matched_kind, c.matched_id
@@ -236,6 +246,10 @@ class Candidates:
         matches = self.names.get(name_key(name), set()) & self.addresses.get(address_key(address), set())
         return len(matches) == 1 and next(iter(matches)) in self.public_identities
 
+    def rejected_race(self, *urls):
+        return bool(self.rejected_races) and any(
+            event_slug(public_url(url, testing=self.testing)) in self.rejected_races for url in urls)
+
     def record(self, observation):
         """Write inside the caller's transaction and count genuine transitions."""
         item = observation
@@ -243,7 +257,8 @@ class Candidates:
         name, address = clean_text(item.name), clean_text(item.address)
         normalized, addr = name_key(name), address_key(address)
         source = public_url(item.source_url, testing=self.testing)
-        if not normalized or not source:
+        if (not normalized or not source or item.candidate_id in self.rejected_race_ids
+                or self.rejected_race(source, item.fetch_url)):
             return counts
         role_url = target_url(item.fetch_url, testing=self.testing)
         rejected = is_article_title(name)
@@ -257,7 +272,7 @@ class Candidates:
                       sido=clean_text(item.sido, 40), sigungu=clean_text(item.sigungu, 60))
         revision = deterministic_id(fields, item.category, source, role_url, official, item.ownership, item.single_venue)
         prior = self.db.execute('SELECT * FROM seed_candidate_sources WHERE record_key=?', (key,)).fetchone()
-        if prior and prior['revision'] == revision:
+        if prior and (prior['candidate_id'] in self.rejected_race_ids or prior['revision'] == revision):
             return counts
 
         match, ambiguous = None, False
@@ -281,6 +296,8 @@ class Candidates:
         else:
             cid = deterministic_id('seed-candidate', key)
         row = self.db.execute('SELECT * FROM seed_candidates WHERE id=?', (cid,)).fetchone()
+        if cid in self.rejected_race_ids:
+            return counts
         now = kst_now(self.clock).isoformat()
         if row is None:
             status = 'rejected' if rejected else 'duplicate' if matched_kind else 'new'
