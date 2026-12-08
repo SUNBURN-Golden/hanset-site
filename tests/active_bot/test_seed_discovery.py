@@ -20,7 +20,7 @@ from hanset_active.config import Settings
 from hanset_active.crawl_policy import COLLECTION, DISCOVERY, is_korean_news
 from hanset_active.db import connect
 from hanset_active.discover import datago, seeds
-from hanset_active.discover.candidates import Candidates, Observation
+from hanset_active.discover.candidates import Candidates, Observation, promoted_rows
 from hanset_active.discover.search import Hit, SearchProvider, Tavily
 from hanset_active.fetcher import Fetcher, USER_AGENT
 from hanset_active.locks import RunLock
@@ -558,6 +558,288 @@ def test_public_directories_fetch_korean_detail_and_verify_labelled_homepage(sta
                                           ('HYROX Seoul Event', 'wellness_event', None)]
     assert {tuple(row) for row in db.execute('SELECT fetch_url,official FROM seed_candidate_sources')} == {
         (detail, 0), (owned, 1), (race, 0)}
+
+
+_RACES = 'https://hyrox.com/find-my-race/'
+_SEOUL_RACE = 'https://hyrox.com/event/fixture-seoul'
+_LONDON_RACE = 'https://hyrox.com/event/fixture-london'
+_INCHEON_RACE = 'https://hyrox.com/event/hyrox-incheon'
+_RENAMED_RACE = 'https://hyrox.com/event/renamed-seoul'
+
+
+def structured_page(markup, *documents):
+    return response(body=markup + ''.join(
+        f'<script type="application/ld+json">{json.dumps(document, ensure_ascii=False)}</script>'
+        for document in documents))
+
+
+def assert_no_seed_rows(db):
+    assert not db.execute('SELECT 1 FROM seed_candidates').fetchone()
+    assert not db.execute('SELECT 1 FROM seed_candidate_sources').fetchone()
+
+
+@pytest.mark.parametrize('association', ['related', 'unresolved', 'definition_list'])
+def test_hyrox_events_london_slug_cannot_use_page_location(state, monkeypatch, association):
+    related = {'@type': 'SportsEvent', 'name': 'Fixture Incheon', 'url': _INCHEON_RACE, 'location': 'Incheon'}
+    markup = '<h1>Fixture London</h1><dl><dt>Address</dt><dd><a href="/cities">Seoul</a></dd></dl>'
+    detail = {
+        'related': structured_page('<h1>Fixture London</h1>', {
+            '@graph': [{'@type': 'WebPage', '@id': _LONDON_RACE},
+                       {'@type': 'WebPage', '@id': _INCHEON_RACE, 'about': related}]}),
+        'unresolved': structured_page('<h1>Fixture London</h1>', {
+            '@type': 'WebPage', 'mainEntity': '#missing', 'about': related}),
+        'definition_list': response(body=markup),
+    }[association]
+    calls = transport(monkeypatch, {
+        _RACES: response(body=f'<a href="{_LONDON_RACE}">Fixture Seoul</a>'),
+        _LONDON_RACE: detail,
+    })
+    assert invoke(state, ['directories'])['promoted'] == 0
+    assert _RACES in calls and _LONDON_RACE not in calls
+    assert_no_seed_rows(state[2])
+
+
+@pytest.mark.parametrize('race, detail', [
+    (_SEOUL_RACE, structured_page('<h1>Fixture Seoul</h1>', {
+        '@type': 'SportsEvent', 'location': {'@type': 'Place', 'name': 'Rome'}})),
+    (_SEOUL_RACE, response(body='<h1>Fixture Seoul</h1><span itemprop="location">Singapore</span>')),
+    ('https://hyrox.com/ko-kr/event/fixture-seoul',
+     response(body='<h1>Fixture Seoul</h1><meta itemprop="addressCountry" content="SG">')),
+    ('https://hyrox.com/ko-kr/event/fixture-seoul',
+     response(body='<h1>Fixture Seoul</h1><data itemprop="addressCountry" value="SG">KR</data>')),
+    ('https://hyrox.com/ko-kr/event/fixture-seoul', structured_page('<h1>Fixture Seoul</h1>',
+        {'@id': '#event', '@type': 'SportsEvent', 'name': 'Fixture Seoul'},
+        {'@id': '#event', 'location': {'address': {'addressCountry': 'SG'}}})),
+    (_SEOUL_RACE, structured_page('<h1>Fixture Seoul</h1>', {'@graph': [
+        {'@type': 'Event', 'location': 'Seoul'},
+        {'@type': ['SportsEvent'], 'location': [{'@id': '#place'}]},
+        {'@id': '#place', 'name': 'Seoul', 'address': {'@id': '#postal'}},
+        {'@id': '#postal', 'addressLocality': 'Singapore', 'addressCountry': 'KR'},
+    ]})),
+    (_SEOUL_RACE, structured_page('<h1>Fixture Seoul</h1>', {
+        '@type': 'SportsEvent', 'location': {'@id': '#missing'}, 'addressCountry': 'KR'})),
+    (_SEOUL_RACE, response(body='<h1>Fixture Seoul</h1><div itemprop="location">Singapore'
+                               '<div itemprop="address"><span itemprop="addressLocality">Seoul</span>'
+                               '<meta itemprop="addressCountry" content="KR"></div></div>')),
+], ids=['rome-place', 'singapore-text', 'localized-country', 'localized-data-country', 'split-event-country',
+        'referenced-address', 'unresolved-place', 'conflicting-microdata'])
+def test_hyrox_events_structured_locations_veto_korean_slug(state, monkeypatch, race, detail):
+    calls = transport(monkeypatch, {_RACES: response(body=f'<a href="{race}">Race</a>'), race: detail})
+    assert invoke(state, ['directories'])['promoted'] == 0
+    assert race in calls
+    assert_no_seed_rows(state[2])
+
+
+def test_hyrox_events_article_heading_creates_no_candidate(state, monkeypatch):
+    calls = transport(monkeypatch, {
+        _RACES: response(body=f'<a href="{_SEOUL_RACE}">Race</a>'),
+        _SEOUL_RACE: structured_page('<h1>HYROX Seoul race recap</h1>', {'@type': 'NewsArticle'}),
+    })
+    assert invoke(state, ['directories'])['promoted'] == 0
+    assert _SEOUL_RACE in calls
+    assert_no_seed_rows(state[2])
+
+
+@pytest.mark.parametrize('about_form', ['inline', 'string-ref', 'object-ref'])
+def test_hyrox_events_related_event_on_other_page_does_not_name_detail(
+        state, monkeypatch, about_form):
+    _, _, db = state
+    related = {'@type': 'SportsEvent', 'name': 'Fixture Incheon', 'location': 'Incheon'}
+    extra = []
+    if about_form == 'inline':
+        about = related
+    else:
+        related['@id'] = '#related'
+        about = '#related' if about_form == 'string-ref' else {'@id': '#related'}
+        extra.append(related)
+    detail = structured_page('<h1>HYROX Seoul</h1>', {'@graph': [
+        {'@type': 'WebPage', '@id': _SEOUL_RACE},
+        {'@type': 'WebPage', '@id': _INCHEON_RACE, 'about': about},
+        *extra,
+    ]})
+    calls = transport(monkeypatch, {
+        _RACES: response(body=f'<a href="{_SEOUL_RACE}">Race</a>'),
+        _SEOUL_RACE: detail,
+    })
+    assert invoke(state, ['directories'])['promoted'] == 1
+    assert calls.count(_SEOUL_RACE) == 1
+    assert _INCHEON_RACE not in calls
+    # Name/source are the behavior under test. The address still mirrors the
+    # unchanged fail-closed gate, which scans every event node (including the
+    # related Incheon one); that leak is explicitly out of scope here.
+    assert [tuple(row) for row in db.execute(
+        'SELECT name,category,address,status FROM seed_candidates')] == [
+        ('HYROX Seoul', 'wellness_event', 'Incheon', 'promoted')]
+    assert [tuple(row) for row in db.execute(
+        'SELECT source_url,fetch_url,official FROM seed_candidate_sources')] == [
+        (_SEOUL_RACE, _SEOUL_RACE, 0)]
+
+
+def test_hyrox_events_event_url_on_other_page_does_not_name_detail(state, monkeypatch):
+    _, _, db = state
+    related = {'@type': 'SportsEvent', 'name': 'Fixture Incheon', 'location': 'Incheon',
+               'url': _INCHEON_RACE}
+    detail = structured_page('<h1>HYROX Seoul</h1>', {'@graph': [
+        {'@type': 'WebPage', '@id': _SEOUL_RACE}, related]})
+    calls = transport(monkeypatch, {
+        _RACES: response(body=f'<a href="{_SEOUL_RACE}">Race</a>'),
+        _SEOUL_RACE: detail,
+    })
+    assert invoke(state, ['directories'])['promoted'] == 1
+    assert calls.count(_SEOUL_RACE) == 1
+    assert [tuple(row) for row in db.execute(
+        'SELECT name,status FROM seed_candidates')] == [('HYROX Seoul', 'promoted')]
+
+
+def test_hyrox_events_generic_heading_creates_no_candidate(state, monkeypatch):
+    calls = transport(monkeypatch, {
+        _RACES: response(body=f'<a href="{_SEOUL_RACE}">Race</a>'),
+        _SEOUL_RACE: structured_page('<h1>Home</h1>', {'@type': 'SportsEvent', 'location': 'Seoul'}),
+    })
+    assert invoke(state, ['directories'])['promoted'] == 0
+    assert _SEOUL_RACE in calls
+    assert_no_seed_rows(state[2])
+
+
+@pytest.mark.parametrize('anchor', [False, True])
+@pytest.mark.parametrize('array', [False, True])
+def test_hyrox_events_denied_list_item_creates_no_listing_source(state, monkeypatch, anchor, array):
+    ref = {'@id': '#entry'}
+    listing = structured_page('<h1>Race listing</h1>' + (f'<a href="{_SEOUL_RACE}">Race</a>' if anchor else ''),
+                              {'@type': 'ListItem', 'url': _SEOUL_RACE, 'item': [ref] if array else ref},
+                              {'@id': '#entry', '@type': 'SportsEvent', 'name': 'Fixture Seoul', 'location': 'Seoul'})
+    calls = transport(monkeypatch, {
+        _RACES: listing,
+        _SEOUL_RACE: structured_page('<h1>Fixture Seoul</h1>', {'@type': 'SportsEvent', 'location': 'Rome'}),
+    })
+    assert invoke(state, ['directories'])['promoted'] == 0
+    assert calls.count(_SEOUL_RACE) == 1
+    assert_no_seed_rows(state[2])
+
+
+@pytest.mark.parametrize('anchor', [False, True])
+def test_hyrox_events_list_item_array_promotes_one_detail_source(state, monkeypatch, anchor):
+    _, _, db = state
+    listing = structured_page('<h1>Race listing</h1>' + (f'<a href="{_INCHEON_RACE}">Race</a>' if anchor else ''),
+                              {'@type': 'ListItem', 'url': _INCHEON_RACE, 'item': [{'@id': '#entry'}]},
+                              {'@id': '#entry', '@type': 'SportsEvent', 'name': 'Fixture Incheon'})
+    calls = transport(monkeypatch, {
+        _RACES: listing,
+        _INCHEON_RACE: structured_page(
+            '<h1>Fixture Incheon</h1><data itemprop="addressCountry" value="KR"></data>',
+            {'@graph': [
+                {'@id': '#event', '@type': 'SportsEvent'},
+                {'@id': f'{_INCHEON_RACE}#event', 'location': '#place'},
+                {'@id': '#place', 'name': 'Incheon', 'address': {'@id': '#postal'}},
+                {'@id': '#postal', 'addressLocality': 'Incheon', 'addressCountry': 'KR'},
+            ]},
+        ),
+    })
+    assert invoke(state, ['directories'])['promoted'] == 1
+    assert calls.count(_INCHEON_RACE) == 1
+    assert [tuple(row) for row in db.execute('SELECT name,category,address,status FROM seed_candidates')] == [
+        ('Fixture Incheon', 'wellness_event', 'KR, Incheon', 'promoted')]
+    assert [tuple(row) for row in db.execute(
+        'SELECT source_url,fetch_url,official FROM seed_candidate_sources')] == [
+        (_INCHEON_RACE, _INCHEON_RACE, 0)]
+
+
+@pytest.mark.parametrize('target', ['missing', 'conflicting'])
+def test_hyrox_events_list_item_requires_one_detail_target(state, monkeypatch, target):
+    event = {'@id': '#entry', '@type': 'SportsEvent', 'name': 'Fixture Incheon', 'location': 'Incheon'}
+    entry = {'@type': 'ListItem', 'item': [{'@id': '#entry'}]}
+    if target == 'conflicting':
+        entry['url'] = _SEOUL_RACE
+        event['url'] = _INCHEON_RACE
+    calls = transport(monkeypatch, {_RACES: structured_page('<h1>Race listing</h1>', [entry, event])})
+    assert invoke(state, ['directories'])['promoted'] == 0
+    assert _SEOUL_RACE not in calls and _INCHEON_RACE not in calls
+    assert_no_seed_rows(state[2])
+
+
+@pytest.mark.parametrize('path, promoted', [
+    ('/ko-kr/event/fixture-%53EOUL', 1),
+    ('/ko-kr/event/fixture-seoulite', 0),
+    ('/event/fixture-london', 0),
+])
+def test_hyrox_events_standalone_entry_requires_whole_slug_tokens_on_both_urls(
+        state, monkeypatch, path, promoted):
+    detail = 'https://hyrox.com' + path
+    calls = transport(monkeypatch, {
+        _RACES: structured_page('<h1>Race listing</h1>', {'@type': 'Event', 'url': _SEOUL_RACE}),
+        _SEOUL_RACE: response(302, Location=detail),
+        detail: response(body='<h1>Fixture race</h1>'),
+    })
+    assert invoke(state, ['directories'])['promoted'] == promoted
+    assert detail in calls
+    if not promoted:
+        assert_no_seed_rows(state[2])
+
+
+@pytest.mark.parametrize('markup, ownership', [
+    ('<title>Fixture Gym</title><main>Gym Address: Seoul', 'venue_name_and_host'),
+    ('<main><h1>Fixture Gym</h1><ul><li><address>Seoul</address></li></ul>', 'venue_name_and_address'),
+], ids=['title-main', 'heading-address'])
+def test_hyrox_gym_keeps_generic_directory_identity_and_official_homepage(state, monkeypatch, markup, ownership):
+    _, _, db = state
+    listing = 'https://hyrox.com/find-a-gym/'
+    detail = listing + 'fixture'
+    owned = 'https://fixturegym.test/'
+    calls = transport(monkeypatch, {
+        listing: response(body=f'<main><a href="{detail}">Fixture Gym</a></main>'),
+        detail: response(body=markup + f'<p>Website <a href="{owned}">Fixture Gym</a></p></main>'),
+        owned: page('Fixture Gym', 'Seoul', kind='ExerciseGym'),
+    })
+    assert invoke(state, ['directories'])['promoted'] == 1
+    assert detail in calls and owned in calls
+    assert [tuple(row) for row in db.execute(
+        'SELECT name,category,address,source_kind,source_url,official_domain,status FROM seed_candidates')] == [
+        ('Fixture Gym', 'gym', 'Seoul', 'directories', detail, 'fixturegym.test', 'promoted')]
+    assert {tuple(row) for row in db.execute(
+        'SELECT source_url,fetch_url,official,ownership_evidence FROM seed_candidate_sources')} == {
+        (detail, detail, 0, None), (detail, owned, 1, ownership)}
+
+
+@pytest.mark.parametrize('column', ['candidate_source', 'evidence_source', 'evidence_fetch'])
+@pytest.mark.parametrize('rejected_side', ['requested', 'final'])
+def test_hyrox_events_replay_guard_checks_both_urls_after_fetch(state, monkeypatch, tmp_path, column, rejected_side):
+    settings, clock, db = state
+    old_race = ('https://hyrox.com/ko-KR/event/FIXTURE-SEOUL/?lang=ko' if rejected_side == 'requested'
+                else 'https://hyrox.com/en-US/event/RENAMED-SEOUL/?lang=en')
+    initial = Observation('Fixture old race', 'wellness_event', 'directories', _RACES,
+                          fetch_url=_RACES, record_key='fixture-race')
+    with db:
+        assert Candidates(db, clock, profile=settings.profile).record(initial)['promoted'] == 1
+        db.execute("UPDATE seed_candidates SET status='rejected', reject_reason='foreign_listing'")
+        if column == 'candidate_source':
+            db.execute('UPDATE seed_candidates SET source_url=?', (old_race,))
+        elif column == 'evidence_source':
+            db.execute('UPDATE seed_candidate_sources SET source_url=?', (old_race,))
+        else:
+            db.execute('UPDATE seed_candidate_sources SET fetch_url=?', (old_race,))
+    before = candidate_state(db)
+    calls = transport(monkeypatch, {
+        _RACES: response(body=f'<a href="{_SEOUL_RACE}">Race</a>'),
+        _SEOUL_RACE: response(302, Location=_RENAMED_RACE),
+        _RENAMED_RACE: structured_page('<h1>Fixture race</h1>', {
+            '@type': 'SportsEvent', 'address': {'addressLocality': 'Seoul', 'addressCountry': 'KR'}}),
+    })
+    with closing(connect(settings.data_dir / 'active.sqlite3')) as reopened:
+        cid = reopened.execute('SELECT id FROM seed_candidates').fetchone()[0]
+        store = Candidates(reopened, clock, profile=settings.profile)
+        with reopened:
+            assert not store.record(replace(initial, name='Fixture renamed'))
+            assert not store.record(replace(initial, record_key='other-source', candidate_id=cid))
+        assert invoke((settings, clock, reopened), ['directories'])['promoted'] == 0
+        assert _SEOUL_RACE in calls and _RENAMED_RACE in calls
+        assert candidate_state(reopened) == before and not promoted_rows(reopened)
+
+    fresh = replace(settings, data_dir=tmp_path / 'fresh')
+    with closing(connect(fresh.data_dir / 'active.sqlite3')) as fresh_db:
+        assert invoke((fresh, clock, fresh_db), ['directories'])['promoted'] == 1
+        assert [tuple(row) for row in fresh_db.execute(
+            'SELECT source_url,fetch_url,official FROM seed_candidate_sources')] == [
+            (_RENAMED_RACE, _RENAMED_RACE, 0)]
 
 
 def test_promoted_targets_manual_suppression_and_slash_handoff(env, monkeypatch, tmp_path):

@@ -2,6 +2,7 @@
 from collections import Counter, deque
 from datetime import timedelta
 from dataclasses import replace
+from itertools import chain
 import json
 import re
 from urllib.parse import unquote, urljoin, urlsplit
@@ -9,7 +10,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 from bs4 import BeautifulSoup
 from lxml.etree import XMLSyntaxError
 
-from . import checkpoints, listings
+from . import checkpoints, hyrox_events, listings
 from .candidates import Observation, address_key, clean_text, name_key, public_url
 from .mentions import names as mentioned_names
 from ..db import deterministic_id
@@ -28,6 +29,13 @@ _LOCAL_TYPES = {'LocalBusiness', 'SportsActivityLocation', 'ExerciseGym', 'Healt
 _SHARED_TYPES = {'Hotel', 'LodgingBusiness', 'HotelChain', 'Brand'}
 _GENERIC_TITLES = {'spa', 'sauna', 'fitness', 'wellness', 'gym', 'home', 'homepage',
                    '사우나', '스파', '피트니스', '찜질방', '홈', '홈페이지'}
+
+
+def generic_title(name):
+    """True when a page label is empty or only a generic site word."""
+    return not name or name.casefold() in _GENERIC_TITLES
+
+
 _REGION = re.compile(r'대한민국|한국|서울|부산|대구|인천|광주|대전|울산|세종|경기|강원|충북|충남|전북|전남|경북|경남|제주|'
                      r'\b(?:Korea|KOR|KR|Seoul|Busan|Daegu|Incheon|Gwangju|Daejeon|Ulsan|Sejong|'
                      r'Gyeonggi|Gangwon|Chungcheong|Jeolla|Jeonbuk|Jeonnam|Gyeongsang|Jeju|Suwon|Goyang)\b', re.I)
@@ -98,7 +106,7 @@ def page_identity(content, url):
     primary = next((obj for obj in businesses if name_key(obj['name']) == name_key(headline)),
                    businesses[0] if len(businesses) == 1 else {})
     name = clean_text(primary.get('name')) or re.split(r'\s*[|｜]\s*|\s+[-–]\s+', headline)[0].strip()
-    if not name or name.casefold() in _GENERIC_TITLES:
+    if generic_title(name):
         name = ''
     address = structured_address(primary.get('address'))
     if not address:
@@ -274,15 +282,45 @@ class WebSeeds:
                         counts.update(self.store.record(own))
         return counts
 
+    def _hyrox_events(self, get, origin):
+        from .directories import public_listing
+
+        counts, requested = Counter(), set()
+        for _, info in public_listing(get, origin, public_url, structured_entries=hyrox_events.listing_urls):
+            for url in chain((url for url, _ in info['links']), info['objects']):
+                if not hyrox_events.korean_slug(url) or url in requested:
+                    continue
+                requested.add(url)
+                fetched = get(url, url_allowed=hyrox_events.on_host, preserve_path=True)
+                if not fetched.ok or 'html' not in fetched.content_type:
+                    continue
+                final = fetched.url
+                if self.store.rejected_race(url, final) or not hyrox_events.korean_slug(final):
+                    continue
+                if page_identity(fetched.content, final)['article']:
+                    continue
+                identity = hyrox_events.detail_identity(fetched.content, final)
+                if identity:
+                    name, address = identity
+                    with self.db:
+                        counts.update(self.store.record(Observation(
+                            name, 'wellness_event', 'directories', final, address, fetch_url=final)))
+        return counts, bool(requested)
+
     def directories(self):
         from .directories import public_listing
         counts, usable, partial = Counter(), False, False
         entries = [row for row in self.profile['directories'] if row.get('enabled', True)
                    and row.get('directory') and row['kind'] in ('html_list', 'sitemap')]
-        entries.append({'id': 'hyrox_events', 'kind': 'html_list', 'url': 'https://hyrox.com/find-my-race/'})
+        entries.append({'id': 'hyrox_events', 'kind': 'html_list', 'url': hyrox_events.LISTING_URL})
         get = self.getter('directories')
         for row in entries:
-            category = {'crossfit': 'crossfit_box', 'hyrox': 'hyrox_box', 'hyrox_events': 'wellness_event'}.get(row['id'], 'sauna')
+            if row['id'] == 'hyrox_events':
+                found, listed = self._hyrox_events(get, row['url'])
+                counts.update(found)
+                usable |= listed
+                continue
+            category = {'crossfit': 'crossfit_box', 'hyrox': 'hyrox_box'}.get(row['id'], 'sauna')
             if row['kind'] == 'sitemap':
                 found, status = self._sitemap_walk(row['url'], [row['url']], source='directories',
                                                     terms=row.get('slug_include', ()), directory=row)
