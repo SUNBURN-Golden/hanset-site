@@ -52,6 +52,13 @@ _API_ERRORS = {
     'provider_unavailable': 'model_unavailable',
 }
 QWEN_RESUMES_AT = datetime(2026, 12, 12, tzinfo=KST)
+# 2026-12-14 준태님: "codex 그만쓰고 qwen만 써봐" -> ranking and extraction use Qwen only.
+# Set HANSET_COLLECT_MODEL_ONLY='' (empty) to restore the DeepSeek/Codex/Qwen chain.
+MODEL_ONLY_ENV = 'HANSET_COLLECT_MODEL_ONLY'
+
+
+def model_only():
+    return os.environ.get(MODEL_ONLY_ENV, 'qwen').strip().lower()
 _TRANSIENT = frozenset({'rate_limited', 'timeout', 'transport'})
 _CONFIRMED = 'confirmed_'
 
@@ -399,6 +406,10 @@ class DeepSeek:
         qwen, deepseek = eligible_qwen_key(self.state.clock), deepseek_key()
         with closing(runtime.connect(self.state.active_dir)) as db:
             try:
+                if model_only() == 'qwen':
+                    if not qwen:
+                        raise CollectError('missing_credentials')
+                    return self._ask_qwen(db, qwen, *batch)
                 if policy is Policy.RANKING:
                     return self._rank(db, batch, qwen, deepseek)
                 return self._extract(db, batch, qwen, deepseek)
