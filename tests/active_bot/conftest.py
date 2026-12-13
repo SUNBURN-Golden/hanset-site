@@ -121,6 +121,8 @@ def isolate_qwen_key(monkeypatch, tmp_path):
     monkeypatch.setenv('HANSET_DATAGO_KEY_FILE', str(tmp_path / 'absent-datago-key'))
     monkeypatch.delenv('DEEPSEEK_API_KEY', raising=False)
     monkeypatch.setenv('HANSET_QWEN_KEY_FILE', str(tmp_path / 'absent-qwen-key'))
+    # Existing routing tests exercise the full chain; qwen-only has its own test.
+    monkeypatch.setenv('HANSET_COLLECT_MODEL_ONLY', '')
     credentials._read_key.cache_clear()
     yield
     credentials._read_key.cache_clear()
