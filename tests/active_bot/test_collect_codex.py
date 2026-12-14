@@ -163,6 +163,13 @@ def test_pinned_cli_isolation_against_loopback(tmp_path):
 def _require_native_cli():
     if sys.platform != 'linux' or not codex_exec.CLI.is_file():
         pytest.skip('pinned collector CLI on Linux is required')
+    try:
+        installed = subprocess.run([str(codex_exec.CLI), '--version'], stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        installed = b''
+    if installed != codex_profile.VERSION:
+        pytest.skip('installed collector CLI version differs from the pinned version')
 
 
 def _native_flock_waiter(process_group, info):
