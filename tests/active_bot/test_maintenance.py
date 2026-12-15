@@ -38,6 +38,21 @@ def test_article_title_maintenance_runs_once_and_preserves_evidence(bot):
     assert close_article_title_venues(db, clock=bot.clock) == 0
     assert db.total_changes == changes
 
+def test_listing_pages_are_closed_by_title_or_listing_site(bot):
+    db = bot.db
+    with db:
+        db.executemany('INSERT INTO venues(venue_id,venue_key,name,website,state) VALUES (?,?,?,?,?)', [
+            ('rentals', 'rentals', 'Ferienunterkünfte mit Sauna in Example', 'https://www.airbnb.de/x/stays/sauna', 'unknown'),
+            ('search', 'search', 'Hotels with Spa in Example', 'https://www.travelmyth.com/Example/Hotels/spa', 'unknown'),
+            ('race', 'race', 'HYROX Example 2027: May 13-16', 'https://race.example', 'unknown'),
+            ('keep', 'keep', 'Example Spa Land', 'https://spa.example', 'unknown'),
+        ])
+    assert close_article_title_venues(db, clock=bot.clock) == 3
+    assert dict(db.execute('SELECT venue_id,state FROM venues').fetchall()) == {
+        'rentals': 'closed', 'search': 'closed', 'race': 'closed', 'keep': 'unknown'}
+    assert close_article_title_venues(db, clock=bot.clock) == 0
+
+
 def test_prune_followups(bot):
     vid=upsert_venue(bot.db,'Example Sauna',website='https://example.com')
     rejected=[]

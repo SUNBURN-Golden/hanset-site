@@ -116,6 +116,23 @@ def test_rapid_cold_plunge_never_inferred_from_cold_baths():
 def test_rapid_cold_plunge_only_when_explicitly_named(text, value):
     assert ('rapid_cold_plunge', value) in fields(text)
 
+@pytest.mark.parametrize('text', [
+    '업장 회신(예시, 이메일): 급랭탕 언급 없음; 냉탕 약 20℃',
+    '급냉탕에 대한 언급이 없음',
+    '급냉탕 정보 없음',
+    '급랭탕(10~16℃) 기재 없음',
+    'rapid cold plunge not mentioned',
+])
+def test_no_mention_of_rapid_plunge_is_not_absence(text):
+    assert not any(r['field'] == 'rapid_cold_plunge' for r in extract(text))
+
+
+def test_no_mention_keeps_other_values_in_the_sentence():
+    rows = fields('업장 회신(예시, 이메일): 급랭탕 언급 없음; 냉탕 약 20℃')
+    assert ('cold_bath_temp_c', 20.0) in rows
+    assert ('rapid_cold_plunge', False) in fields('급랭탕(10~16℃) 없음, 냉탕 20℃')
+
+
 def test_english_bath_words_map_to_canonical_tokens():
     assert set(bath_tokens('Finnish dry and wet saunas, steam and ice bath')) >= {'건식', '습식', '아이스배스'}
     assert '건식' in bath_tokens('wet+dry sauna')

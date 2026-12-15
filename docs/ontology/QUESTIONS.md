@@ -49,12 +49,18 @@ Run Q1: `python3 -m hanset_twin ask --date YYYY-MM-DD`. Summary: `python3 -m han
   Explicit 외국인 이용 가능/고객, foreign guests/international visitors, and English staff/availability are supported.
 - **Rapid plunge.** 급냉탕/급랭탕/초냉탕 and rapid/extra-cold/ice-cold plunge require explicit
   presence (including features/equipped) or absence; temperature alone gives no rapid-plunge fact.
+  "No mention" (급랭탕 언급/기재/정보 없음, not mentioned) is neither presence nor absence and yields nothing.
 - **Baths and hours.** English bath words use whole-word boundaries and exclude identifiers.
   Explicit hot/cold bath lists preserve 온탕 and very-hot preserves 열탕; sauna (dry+wet)
   preserves both 건식 and 습식. Maintenance windows never produce opening hours.
 - **Answer hygiene.** Branches with an open `non_sauna_branch_suspect` quality issue (e.g. CrossFit
   boxes typed sauna) are excluded from Q1's candidate list and reported separately
-  (`report` → `q1_excluded_branches`). Hours facts flagged `maintenance_window_as_hours` never count
+  (`report` → `q1_excluded_branches`).
+  Listing pages are not venues: search-result/OTA pages (airbnb, travelmyth — any language), localized
+  "hotels with spa in …"/"vacation rentals" titles, guides, tours, race/event pages (HYROX + year,
+  calendars, tickets info, results), FAQ/About/홈 site chrome and ellipsis headlines are `not_a_venue`
+  (`hanset_active.venues.is_listing_title`/`is_listing_url`); the active bot closes such venues and the
+  twin closes their periods, so they stop counting towards Q1 and stop drawing follow-up fetches. Hours facts flagged `maintenance_window_as_hours` never count
   towards `open_today`. A CSV row (or active-store venue) whose name/website matches
   RUNPORT/런포트/butfit is never turned into a branch (owner-excluded venue).
 - **"Not confirmed" text never yields a value.** `hanset_active.extract.fields` drops any sentence

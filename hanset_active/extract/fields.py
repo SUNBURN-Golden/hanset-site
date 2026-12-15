@@ -186,6 +186,8 @@ def extract(text: str, *, locator=None, ocr_confidence=None) -> list[dict]:
         for m in matches(r'급냉탕|급랭탕|초냉탕|rapid cold plunge|extra-cold plunge|ice-cold plunge'):
             tail=re.split(r'[,;]',s[m.end():m.end()+30])[0]
             prefix=s[max(0,m.start()-40):m.start()]
+            if re.match(r'\s*(?:\([^)]*\)\s*)?(?:에\s*대한\s*)?(?:언급|기재|표기|안내|정보|내용)\s*(?:이|은|는|도)?\s*없|\s*(?:is\s+)?not\s+mentioned',tail,re.I):
+                continue  # "no mention of 급랭탕" is not evidence of absence
             if (_UNAVAILABLE.match(tail) or re.search(r'없|불가|미운영|not available|absent|not provided',tail,re.I)
                     or re.search(r'\bno\s*$|not equipped(?: with)?\s*$',prefix,re.I)): value=False
             elif re.search(r'있|운영|제공|구비|available|present|yes',tail,re.I) or re.search(r'features|equipped(?: with)?\s*$',prefix,re.I): value=True

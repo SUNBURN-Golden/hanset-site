@@ -59,7 +59,8 @@ def classify_branch(name, website=None, *, directory_name_confirmed=False):
     name = name or ''
     if 'crossfit' in name.lower():
         return 'not_sauna'
-    if _ARTICLE_TITLE.search(name):
+    from hanset_active.venues import is_listing_title, is_listing_url
+    if _ARTICLE_TITLE.search(name) or is_listing_title(name) or is_listing_url(website):
         return 'not_a_venue'
     if website:
         url = website.strip()

@@ -36,6 +36,24 @@ def test_classify_article_branches(name, website):
 
 
 @pytest.mark.parametrize('name,website', [
+    ('Seoul: aluguel por temporada com sauna', 'https://www.airbnb.com.br/example/stays/sauna'),
+    ('Example Stay', 'https://www.travelmyth.pt/Example/Hoteis/spa'),
+    ('Hotels with Spa in Example', None),
+    ('HYROX Example 2026: schedule, venue map and live tracking', None),
+    ('Example Spa Review: An Elevated Visit', None),
+    ('Example Sauna Tickets [2026] - Promos', None),
+    ('홈', None),
+])
+def test_listing_pages_are_not_venues(name, website):
+    assert onto.classify_branch(name, website) == 'not_a_venue'
+
+
+def test_listing_markers_keep_real_branches():
+    for name in ('Hotel Example Busan', 'Example Spa Hotel', 'HYROX', 'Example Hot Spring'):
+        assert onto.classify_branch(name, 'https://spa.example') is None, name
+
+
+@pytest.mark.parametrize('name,website', [
     ('강남 프리미엄 스파', 'https://www.discoverseoulpass.com/app/main'),
     ('Spa Page', 'https://english.visitseoul.net/spa'),
     ('VOC Spa', 'https://www.klook.com/activity/1'),
