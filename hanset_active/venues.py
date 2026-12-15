@@ -6,6 +6,7 @@ import re
 import unicodedata
 from difflib import SequenceMatcher
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid5
 from .db import deterministic_id
 from .util.pii import strip_pii
@@ -26,10 +27,42 @@ _ARTICLE_TITLE = re.compile(r'추천|어디|총정리|후기|[?!]|\bbest\b|\btop
                             r'|\btickets?\s*\[|\bvacation rentals?\b|\bhotels?\s+with\s+an?\b|\bbook\s+at\b|\breview:')
 
 
+# Search-result, guide, event and site-chrome page titles (often localized) are not venues either.
+_LISTING_TITLE = re.compile(
+    r'\bh[oô]t(?:el|els|éis|eles|ele)\s+(?:with|con|com|avec)\b|^hotele\s+spa\b'
+    r'|\b(?:holiday|vacation)\s+rentals?\b'
+    r'|\bcomplete\s+guide\b|\bguide\s+to\b|hướng dẫn'
+    r'|\bcalendar\b|\bdate\s*&\s*tickets?\b|\btickets?\s+info\b'
+    r'|^faq\b|\bfaq$|^(?:about us|home|홈)$'
+    r'|\bhyrox\b.*\b20\d\d\b|\bworld\s+championships?\b|\brace\s+analytics\b'
+    r'|\bgym\s+locations\b|\bgyms\s+in\b|\binterview\b|\b\d+\s*-?\s*day\s+tours?\b'
+    r'|\breview:|\btickets?\s*\[|\bbook\s+at\b|\bresults?\s*(?:&|and)\s*rankings?\b|\bask\s+ai\b'
+    r'|\.\.\.|…|^jj?imjilbang\s*\((?:korean\s+)?(?:dry\s+)?spa\)|\bofferte\b')
+# Multi-property search/listing sites: a page there lists many places, never one venue.
+_LISTING_SITE_LABELS = {'airbnb', 'travelmyth'}
+
+
+def is_listing_title(name):
+    """Detect search-result, guide, event or site-chrome page titles in a would-be venue name."""
+    normalized = ' '.join(unicodedata.normalize('NFKC', name or '').casefold().split())
+    return bool(_LISTING_TITLE.search(normalized))
+
+
+def is_listing_url(url):
+    """True for multi-property search/listing sites (e.g. airbnb stays, travelmyth hotel search)."""
+    if not url:
+        return False
+    try:
+        host = urlsplit(url if '://' in url else 'https://' + url).hostname or ''
+    except ValueError:
+        return False
+    return any(label in _LISTING_SITE_LABELS for label in host.split('.'))
+
+
 def is_article_title(name):
-    """Detect article markers in a would-be venue name."""
+    """Detect article or listing-page markers in a would-be venue name."""
     normalized = unicodedata.normalize('NFKC', name or '').strip().casefold()
-    return bool(_ARTICLE_TITLE.search(normalized))
+    return bool(_ARTICLE_TITLE.search(normalized)) or is_listing_title(name)
 
 
 def seed(db, records=(), *, paths=(), approved_sources=None, refreeze=False, clock=None):
@@ -99,7 +132,7 @@ def upsert_venue(db, name, *, website='', city='', region='', venue_type='sauna'
     # context=None => trusted seed/legacy path (no gate); any string (even empty) => discovered venue, gated.
     if context is not None and not venue_relevant(name, context): return None
     name,website,city,region,discovered_via=map(strip_pii,(name,website,city,region,discovered_via))
-    if not name or is_article_title(name) or is_excluded(name,website) or (website and is_denied(website)): return None
+    if not name or is_article_title(name) or is_listing_url(website) or is_excluded(name,website) or (website and is_denied(website)): return None
     website=canonicalize(website) if website else ''
     if website and (is_naver(website) or is_korean_news(website) or registrable_domain(website) in portal_domains()):
         website = ''

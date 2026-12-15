@@ -218,12 +218,12 @@ def requeue_browser_aux_softfail_trials(db, clock=None, *, news_cache=None):
 
 def close_article_title_venues(db, clock=None):
     """Close invalid identities and record the correction without touching evidence."""
-    from .venues import is_article_title, review
+    from .venues import is_article_title, is_listing_url, review
 
     changed = 0
     with db:
-        for row in db.execute("SELECT venue_id, name FROM venues WHERE state IS NOT 'closed'").fetchall():
-            if is_article_title(row['name']):
+        for row in db.execute("SELECT venue_id, name, website FROM venues WHERE state IS NOT 'closed'").fetchall():
+            if is_article_title(row['name']) or is_listing_url(row['website']):
                 db.execute("UPDATE venues SET state='closed' WHERE venue_id=?", (row['venue_id'],))
                 review(db, 'article_title', row['venue_id'], {'reason': 'article_title'}, clock)
                 changed += 1

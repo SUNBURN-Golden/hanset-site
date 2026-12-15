@@ -2,7 +2,8 @@ import json
 
 import pytest
 
-from hanset_active.venues import seed, is_article_title, is_new, upsert_venue, apply_observation, normalize_name
+from hanset_active.venues import (seed, is_article_title, is_listing_url, is_new, upsert_venue, apply_observation,
+                                  normalize_name)
 from hanset_active.labeling import store_observation
 from hanset_active.extract.fields import extract
 
@@ -87,3 +88,47 @@ def test_replaying_old_observation_preserves_new_current(bot):
     assert apply_observation(db,vid,old,clock=bot.clock)==first
     assert db.execute('SELECT vf_id FROM venue_fields WHERE valid_to IS NULL').fetchone()[0]==current
     assert db.execute('SELECT count(*) FROM field_changes').fetchone()[0]==1
+
+
+LISTING_TITLES = [
+    'Example Holiday Rentals with a Sauna', 'Hotels with Spa in Example City', 'Hoteles con Spa en Example',
+    'Hotel con Spa a Example', 'Hôtels avec spa à Example', 'Hotéis com spa em Example', 'Hotele spa w Example',
+    '20 Chic Spa Hotels near Example. Complete Guide 2026', 'Jimjilbang ở Example: Hướng dẫn spa',
+    'HYROX Example 2027: May 13-16', 'HYROX Competitions in Example 2026 — Calendar & Registration',
+    'Example Race: Date & Tickets', 'HYROX Tickets Info: Cost & More', 'FAQ HYROX', 'About us', '홈',
+    'HYROX World Championships', 'EXAMPLE - athletes, results and race analytics', 'HYROX Gym Locations in Example',
+    'Box Gyms in Example', 'Getting Familiar with Box B: An Interview with the Head Coach',
+    'Example Charcoal Sauna 1 Day Tour - from Example', 'Example Sauna in Example, Georgia - Ask AI',
+    '이런 사우나 처음이야"... 예시 사우나', 'Jjimjilbang (Korean Dry Spa)', 'Jjimjilbang (Spa) in Example',
+    'Offerte Imperdibili per Example Spa',
+]
+
+
+@pytest.mark.parametrize('name', LISTING_TITLES)
+def test_listing_page_titles_are_not_venues(bot, name):
+    assert is_article_title(name)
+    assert upsert_venue(bot.db, name, website='https://example.test/x') is None
+
+
+@pytest.mark.parametrize('name', ['Hotel Example Busan', 'Example Spa Hotel', 'Calendula Sauna', 'Homeplus Sauna',
+                                  'Example Home Spa', 'HYROX', 'Example Hot Spring', 'Guidepost Spa',
+                                  'Example Spa (Prazen Spa)', 'Hotel Example Daegu'])
+def test_listing_markers_keep_real_venue_names(bot, name):
+    assert not is_article_title(name)
+    assert upsert_venue(bot.db, name)
+
+
+@pytest.mark.parametrize('url,expected', [
+    ('https://www.airbnb.de/example-city/stays/sauna', True), ('https://xh.airbnb.co.za/x/stays/sauna', True),
+    ('https://www.airbnb.com.br/x', True), ('https://www.travelmyth.pt/Example/Hoteis/spa', True),
+    ('www.travelmyth.com/Example/Hotels/spa', True), ('https://airbnbsauna.example', False),
+    ('https://spa.example/airbnb', False), ('', False), (None, False),
+])
+def test_listing_url(url, expected):
+    assert is_listing_url(url) is expected
+
+
+def test_listing_site_page_is_never_a_venue(bot):
+    assert upsert_venue(bot.db, 'Example Sauna Stay', website='https://www.airbnb.example.travelmyth.com/x') is None
+    assert upsert_venue(bot.db, 'Example Sauna Stay', website='https://www.airbnb.fr/x/stays/sauna') is None
+    assert upsert_venue(bot.db, 'Example Sauna Stay', website='https://sauna.example')
