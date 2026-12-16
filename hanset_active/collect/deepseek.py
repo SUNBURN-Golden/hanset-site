@@ -52,13 +52,16 @@ _API_ERRORS = {
     'provider_unavailable': 'model_unavailable',
 }
 QWEN_RESUMES_AT = datetime(2026, 12, 12, tzinfo=KST)
-# 2026-12-14 준태님: "codex 그만쓰고 qwen만 써봐" -> ranking and extraction use Qwen only.
-# Set HANSET_COLLECT_MODEL_ONLY='' (empty) to restore the DeepSeek/Codex/Qwen chain.
+# 2026-12-16 준태님 (SideHustleProject 11:50 KST 전달): collection pipeline runs on DeepSeek.
+# Default: ranking and extraction use DeepSeek only; on DeepSeek failure (429, insufficient
+# balance, ...) the call stops with that reason and never falls back to Qwen or Codex.
+# HANSET_COLLECT_MODEL_ONLY=qwen restores the 12/14 Qwen-only mode;
+# HANSET_COLLECT_MODEL_ONLY='' (empty) restores the DeepSeek/Codex/Qwen chain.
 MODEL_ONLY_ENV = 'HANSET_COLLECT_MODEL_ONLY'
 
 
 def model_only():
-    return os.environ.get(MODEL_ONLY_ENV, 'qwen').strip().lower()
+    return os.environ.get(MODEL_ONLY_ENV, 'deepseek').strip().lower()
 _TRANSIENT = frozenset({'rate_limited', 'timeout', 'transport'})
 _CONFIRMED = 'confirmed_'
 
@@ -406,10 +409,18 @@ class DeepSeek:
         qwen, deepseek = eligible_qwen_key(self.state.clock), deepseek_key()
         with closing(runtime.connect(self.state.active_dir)) as db:
             try:
-                if model_only() == 'qwen':
+                only = model_only()
+                if only == 'qwen':
                     if not qwen:
                         raise CollectError('missing_credentials')
                     return self._ask_qwen(db, qwen, *batch)
+                if only == 'deepseek':
+                    if not deepseek:
+                        raise CollectError('missing_credentials')
+                    hold = self._deepseek_hold(db, deepseek)
+                    if hold:
+                        raise CollectError(hold)
+                    return self._complete_deepseek(db, deepseek, batch, policy)
                 if policy is Policy.RANKING:
                     return self._rank(db, batch, qwen, deepseek)
                 return self._extract(db, batch, qwen, deepseek)
