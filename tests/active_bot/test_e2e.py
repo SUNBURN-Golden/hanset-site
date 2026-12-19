@@ -194,7 +194,7 @@ def test_trial_spa_shell_uses_browser_and_text_trial_does_not(bot,server,monkeyp
     assert states[server.base+'/blank']=='failed'
 
 
-def test_kill_resume(bot,server,tmp_path):
+def test_kill_resume(bot,server,tmp_path,pytestconfig):
     server.add('/venue',page())
     tid=enqueue(bot.db,kind='fetch',url=server.base+'/venue')
     script='''
@@ -209,7 +209,11 @@ f=Fetcher(s,connect(s.data_dir/'test.sqlite3'))
 run(f,max_requests=5,max_minutes=1,providers=[],initialize=False)
 '''
     env=dict(os.environ,HANSET_ACTIVE_TEST_EXECUTOR_SLEEP='30')
-    process=subprocess.Popen([sys.executable,'-c',script,str(bot.settings.data_dir)],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    command = [sys.executable, '-c', script, str(bot.settings.data_dir)]
+    options = dict(env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    transport = pytestconfig.pluginmanager.get_plugin('tests.unix_loopback')
+    process = (transport.spawn_python(command, connections=5, **options) if transport
+               else subprocess.Popen(command, **options))
     try:
         timeout=time.monotonic()+10
         while time.monotonic()<timeout:

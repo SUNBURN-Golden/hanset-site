@@ -8,17 +8,34 @@ from datetime import timedelta
 
 from hanset_active.util.timeutil import kst_now
 
-from . import CollectError, private_io
+from . import CollectError, ModelInvalid, private_io
 from .config import outside
 
 PROVIDERS = ('deepseek', 'qwen', 'codex')
 _USAGE_COLUMNS = {
+    'channel': 'TEXT',
+    'invalid_reason': 'TEXT',
+    'fence_recovered': 'INTEGER',
+    'split_child': 'INTEGER',
+    'isolated_items': 'INTEGER',
     'estimated_output_tokens': 'INTEGER',
     'cached_input_tokens': 'INTEGER',
     'cache_write_input_tokens': 'INTEGER',
     'reasoning_output_tokens': 'INTEGER',
     'exported': 'INTEGER NOT NULL DEFAULT 0',
 }
+
+_RETRY_COLUMNS = {
+    'identity_mode': 'TEXT',
+    'failures': 'INTEGER NOT NULL DEFAULT 0',
+    'first_failed_at': 'TEXT',
+    'last_failed_at': 'TEXT',
+    'extractor_version': 'TEXT',
+    'retry_state': "TEXT NOT NULL DEFAULT 'pending'",
+}
+# Delays are in hours. A further failure quarantines this version of the page.
+BACKOFF = {'model_invalid': (2, 12, 48), 'model_grounding_rejected': (12, 48)}
+BINDING_CHANGED = 'source_binding_changed'
 
 _SCHEMA = '''
 CREATE TABLE IF NOT EXISTS provider_health (
@@ -62,8 +79,10 @@ def connect(directory):
         db.executescript(_SCHEMA)
         with db:
             db.execute('BEGIN IMMEDIATE')
-            if not any(row[1] == 'identity_mode' for row in db.execute('PRAGMA table_info(extraction_retries)')):
-                db.execute('ALTER TABLE extraction_retries ADD COLUMN identity_mode TEXT')
+            retries = {row[1] for row in db.execute('PRAGMA table_info(extraction_retries)')}
+            for name, sql_type in _RETRY_COLUMNS.items():
+                if name not in retries:
+                    db.execute(f'ALTER TABLE extraction_retries ADD COLUMN {name} {sql_type}')
             columns = {row[1] for row in db.execute('PRAGMA table_info(model_usage)')}
             for name, sql_type in _USAGE_COLUMNS.items():
                 if name not in columns:
@@ -126,13 +145,18 @@ def dispatched_at(db, provider, model, kind, at, chars, max_output_tokens=0, *, 
 
 
 def finished(db, attempt, outcome, *, prompt=None, completion=None, cost=None, currency=None,
+             invalid_reason=None, channel=None, fence_recovered=False, split_child=False, isolated_items=0,
              cached_input_tokens=None, cache_write_input_tokens=None, reasoning_output_tokens=None):
+    if outcome == 'model_invalid' and invalid_reason not in ModelInvalid.REASONS:
+        invalid_reason = 'unknown'
     with db:
         db.execute('''UPDATE model_usage SET outcome=?,prompt_tokens=?,completion_tokens=?,
+                      invalid_reason=?,channel=?,fence_recovered=?,split_child=?,isolated_items=?,
                       cost_basis=?,cost_amount=?,cost_currency=?,cached_input_tokens=?,
                       cache_write_input_tokens=?,reasoning_output_tokens=?
                       WHERE attempt_id=? AND outcome='dispatched' ''',
-                   (outcome, prompt, completion, 'provider_reported' if cost is not None else 'unknown',
+                   (outcome, prompt, completion, invalid_reason, channel, fence_recovered, split_child,
+                    isolated_items, 'provider_reported' if cost is not None else 'unknown',
                     cost, currency, cached_input_tokens, cache_write_input_tokens,
                     reasoning_output_tokens, attempt))
 
@@ -288,20 +312,96 @@ def web_completed(db, state, *, testing):
     return {row[0] for row in db.execute('SELECT requested_url FROM web_completions WHERE day=?', (day,))}
 
 
-def complete_web(db, day, key, disposition):
+def complete_web(db, day, key, disposition, *, venue=None):
     with db:
         db.execute('INSERT OR REPLACE INTO web_completions VALUES (?,?,?)', (day, key, disposition))
-        db.execute('DELETE FROM extraction_retries WHERE requested_url=?', (key,))
+        # A terminal fetch is not a successful extraction. A different
+        # venue cannot clear another venue's retry or source review either.
+        where = "requested_url=? AND reason!='source_binding_changed'"
+        params = (key,)
+        if venue:
+            where += ' AND venue_id=? AND venue_key=?'
+            params += venue
+        if disposition not in ('unchanged', 'applied', 'empty_extraction', 'duplicate'):
+            where += " AND reason NOT IN ('model_invalid','model_grounding_rejected')"
+        db.execute('DELETE FROM extraction_retries WHERE ' + where, params)
 
 
-def retry_web(db, row, clock, reason, *, delay=0):
+def _retry_record(db, row):
+    return db.execute('''SELECT reason, content_hash, failures, first_failed_at,
+                                extractor_version, retry_state, retry_at
+                         FROM extraction_retries WHERE requested_url=? AND venue_id=? AND venue_key=?''',
+                      (row['requested_url'], row['venue_id'], row['venue_key'])).fetchone()
+
+
+def extractor_version():
+    from hanset_active.extract import fields
+    return 'web-v1/' + fields.VERSION
+
+
+def retry_hold(db, row, clock):
+    """Check after hashing the fresh page. Never expire a binding review by age."""
+    prior = _retry_record(db, row)
+    if not prior:
+        return None
+    reason, content, _, _, version, state, retry_at = prior
+    if reason == BINDING_CHANGED:
+        return 'review'
+    if (reason in BACKOFF and content == row['content_hash'] and version == extractor_version()
+            and (state == 'quarantined' or retry_at > kst_now(clock).isoformat())):
+        return state
+    return None
+
+
+def retry_web(db, row, clock, reason, *, delay=0, immediate_first=False):
+    """Keep a failure streak across restart markers and transient fetch errors."""
     from hanset_active.util.urls import canonicalize
 
     fetch_url = canonicalize(row['url'], preserve_path=True)
+    now, version = kst_now(clock), extractor_version()
+    content = row.get('content_hash')
+    state, failures, first, last = 'pending', 0, None, None
     with db:
+        prior = _retry_record(db, row)
+        if prior:
+            old, previous_hash, count, started, previous_version, _, _ = prior
+            if reason == 'pending_fetch' or (reason == 'pending_extraction' and previous_hash == content):
+                return
+            if old == BINDING_CHANGED and reason != BINDING_CHANGED:
+                return
+            if old in BACKOFF and (reason == 'transport_retry' or (
+                    previous_hash == content and previous_version == version
+                    and reason not in BACKOFF and reason != BINDING_CHANGED)):
+                # Transport/provider outages say nothing about the evidence.
+                # Retain the streak. Provider holds are tracked separately.
+                return
+            # Alternating schema/grounding failures are still a continuous
+            # failed extraction streak for this unchanged input.
+            related = old == reason or (old in BACKOFF and reason in BACKOFF)
+            if related and previous_hash == content and version == previous_version:
+                failures, first = count, started
+        if reason in BACKOFF or reason == BINDING_CHANGED:
+            first, last = first or now.isoformat(), now.isoformat()
+            failures += 1
+            if reason == BINDING_CHANGED:
+                state = 'review'
+            elif failures > len(BACKOFF[reason]):
+                state = 'quarantined'
+            elif failures > 1 or not immediate_first:
+                delay = max(delay, BACKOFF[reason][failures - 1] * 3600)
+                state = 'cooldown'
         db.execute('''INSERT OR REPLACE INTO extraction_retries
-            (requested_url, venue_id, venue_key, content_hash, reason, retry_at, parent_url, fetch_url, identity_mode)
-            VALUES (?,?,?,?,?,?,?,?,?)''',
-            (row['requested_url'], row['venue_id'], row['venue_key'], row.get('content_hash'), reason,
-             (kst_now(clock) + timedelta(seconds=delay)).isoformat(), row.get('parent_url'), fetch_url,
-             row.get('identity_mode')))
+            (requested_url, venue_id, venue_key, content_hash, reason, retry_at, parent_url, fetch_url,
+             identity_mode, failures, first_failed_at, last_failed_at, extractor_version, retry_state)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+            (row['requested_url'], row['venue_id'], row['venue_key'], content, reason,
+             (now + timedelta(seconds=delay)).isoformat(), row.get('parent_url'), fetch_url,
+             row.get('identity_mode'), failures, first, last, version, state))
+
+
+def restore_binding(db, row):
+    with db:
+        db.execute("""UPDATE extraction_retries SET reason='pending_extraction',retry_state='pending',
+                      failures=0,first_failed_at=NULL,last_failed_at=NULL
+                      WHERE requested_url=? AND venue_id=? AND venue_key=? AND reason=?""",
+                   (row['requested_url'], row['venue_id'], row['venue_key'], BINDING_CHANGED))

@@ -94,7 +94,22 @@ def recover(directory, wait_for_export=0):
 
 
 def _send(control, data):
-    control.sendall(private_io.json_bytes(data))
+    # This inherited local control channel is a Unix socketpair. Use
+    # descriptor I/O like the receipt pipe, retaining a whole-frame deadline.
+    frame = memoryview(private_io.json_bytes(data))
+    timeout = control.gettimeout()
+    deadline = time.monotonic() + (ACK_SECONDS if timeout is None else timeout)
+    while frame:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([], [control], [], remaining)[1]:
+            raise TimeoutError
+        try:
+            count = os.write(control.fileno(), frame)
+        except BlockingIOError:
+            continue
+        if not count:
+            raise BrokenPipeError
+        frame = frame[count:]
 
 
 def _receive(reader):
@@ -323,7 +338,7 @@ def _supervise(control_fd, lock_fd, attempt_fd, work_root, directory, executable
     auth_home = Path(os.environ['CODEX_HOME'])
     auth = {key: os.environ[key] for key in codex_profile.AUTH_ENV if key in os.environ}
     try:
-        with socket.socket(fileno=int(control_fd)) as control, control.makefile('rb') as reader:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM, 0, fileno=int(control_fd)) as control, control.makefile('rb') as reader:
             control.settimeout(ACK_SECONDS)
             try:
                 _become_subreaper()
@@ -352,7 +367,7 @@ def _supervise(control_fd, lock_fd, attempt_fd, work_root, directory, executable
 
 def _reaper(control_fd, lock_path, directory, executable, verify, timeout):
     os.umask(0o077)
-    with socket.socket(fileno=int(control_fd)) as control:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM, 0, fileno=int(control_fd)) as control:
         try:
             _become_subreaper()
             lock = Path(lock_path)

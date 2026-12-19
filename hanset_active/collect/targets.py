@@ -84,6 +84,8 @@ def _https_or_test(url, *, testing):
 
 
 def parse_targets(path, *, testing, disabled=None):
+    from .ground import in_offline_diagnostics
+
     try:
         if path.is_symlink() or not path.is_file():
             raise ValueError
@@ -142,6 +144,10 @@ def parse_targets(path, *, testing, disabled=None):
             'scope_domains': set(domains),
             'tavily': spec,
         })
+        # Only offline policy review needs to distinguish explicit domain
+        # records from inferred ones. Never change a scheduled target.
+        if in_offline_diagnostics() and entry.get('official_domains'):
+            targets[-1]['declared_domains'] = set(domains)
     return targets
 
 
@@ -346,6 +352,8 @@ def merge_targets(manual, derived, disabled, ownership, notes, *, seeds=(), prom
         # Multiple manual rows may explicitly approve different domains. Only
         # manual input may extend this set, never a derived candidate.
         base['domains'].update(target['domains'])
+        if target.get('declared_domains'):
+            base.setdefault('declared_domains', set()).update(target['declared_domains'])
         base['scope_domains'].update(target['domains'])
         if base['tavily'] is None:
             base['tavily'] = target['tavily']

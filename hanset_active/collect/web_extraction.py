@@ -6,10 +6,10 @@ import unicodedata
 
 from hanset_active.extract import fields
 
-from . import CollectError, runtime
+from . import CollectError, ModelInvalid, runtime
 from .changes import insert_observation
 from .config import MAX_TEXT
-from .deepseek import AVAILABILITY_REASONS, MAX_BATCH_ITEMS, Policy, encode_payload, fits
+from .deepseek import AVAILABILITY_REASONS, MAX_BATCH_ITEMS, Policy, encode_payload, fits, model_only
 from .ground import FIELDS, INSTRUCTION, parse_items, payload_items, quote_pattern, redact, secrets, valid_claim_value
 from .normalize import stable_json
 from .safety import evidence_rejection, remove_personal_text
@@ -55,10 +55,13 @@ def batches_fit(items, instruction=INSTRUCTION):
 
 def answer_batch(router, documents, *, split=True):
     try:
-        parsed = router.ask(payload_items(documents), policy=Policy.EXTRACTION,
+        parsed = router.ask(payload_items(documents), policy=Policy.EXTRACTION, split_child=not split,
                             validate=lambda answer: parse_items(answer, documents, web=True))
     except CollectError as error:
-        if error.reason == 'model_invalid' and split and len(documents) > 1:
+        if isinstance(error, ModelInvalid) and error.partial is not None:
+            for item in error.partial:
+                yield (*item, None) if item is not None else ([], [], error.reason)
+        elif error.reason == 'model_invalid' and split and len(documents) > 1:
             middle = len(documents) // 2
             yield from answer_batch(router, documents[:middle], split=False)
             yield from answer_batch(router, documents[middle:], split=False)
@@ -111,11 +114,59 @@ class WebExtraction:
         self.added = 0
         self.reason = None
 
+    def _review_binding(self, row, hold):
+        # Exact request identity only. Never infer a grant from a redirect, a
+        # similar host/path, or a change of page contents.
+        key = row['requested_url']
+        previous = self.db.execute("""SELECT * FROM receipts
+            WHERE source_kind='web' AND requested_url=? AND hash_version=?
+            ORDER BY (content_hash=?) DESC, rowid DESC LIMIT 1""",
+            (key, FULL_HASH_VERSION, row['content_hash'])).fetchone()
+        if previous is None:
+            return hold == 'review'
+        if (previous['disposition'] == 'empty_extraction' and previous['content_hash'] == row['content_hash']
+                and hold != 'review'):
+            # No evidence to reuse. _stored still retires stale authorizations.
+            return False
+        same_venue = (row['venue_id'], row['venue_key']) == (previous['venue_id'], previous['venue_key'])
+        stored = json.loads(previous['authorization_json']) if previous['authorization_json'] else None
+        current = validated_authorization(row['url'], row['final_url'], row['source_authorization'],
+                                          row['domains'], testing=row['_testing'])
+        if (same_venue and previous['final_url'] == row['final_url'] and stored == current
+                and (current or hold != 'review')):
+            if hold == 'review':
+                # Only the original, exact, currently authorized grant can resume.
+                runtime.restore_binding(self.ledger, row)
+            return False
+        # Legacy multi-provider manual targets may represent new work. Never
+        # relabel the old receipt: _stored invalidates its binding and
+        # record() refuses an upgrade across venues. A review is sticky.
+        if (not same_venue and not row.get('_facts_only') and not hold
+                and previous['final_url'] == row['final_url'] and current
+                and model_only() == ''):
+            return False
+        with self.db:
+            self.db.execute("""UPDATE receipts SET binding_current=0 WHERE source_kind='web'
+                AND requested_url=? AND hash_version=? AND binding_current=1""", (key, FULL_HASH_VERSION))
+        return True
+
     def offer(self, row):
         text = row.pop('text')
         layout = page_text(text)
         row['content_hash'] = digest(layout.replace('\n', ' '))
         key, text_hash = row['requested_url'], row['content_hash']
+        hold = runtime.retry_hold(self.ledger, row, self.state.clock)
+        if self._review_binding(row, hold):
+            if hold != 'review':
+                self._retry(row, runtime.BINDING_CHANGED)
+                self.counts['pending'] += 1
+            self.counts['binding_review'] = self.counts.get('binding_review', 0) + 1
+            self.observe_page(row['url'], 'binding_review')
+            return
+        if hold in ('cooldown', 'quarantined'):
+            self.counts[hold] = self.counts.get(hold, 0) + 1
+            self.observe_page(row['url'], hold)
+            return
         # The raw legacy digest proves coverage only for an uncut page.
         # A legacy digest equal to the full normalized hash also proves coverage.
         legacy_hash = digest(text) if len(text) <= MAX_TEXT else None
@@ -196,7 +247,8 @@ class WebExtraction:
 
     def _retry(self, row, reason):
         runtime.retry_web(self.ledger, row, self.state.clock, reason,
-                          delay=600 if row.get('_facts_only') else 0)
+                          delay=600 if row.get('_facts_only') else 0,
+                          immediate_first=not row.get('_facts_only') and model_only() == '')
         self.reason = self.reason or reason
 
     def _pending(self, row, reason):
@@ -275,6 +327,6 @@ class WebExtraction:
             with self.ledger:
                 self.ledger.execute("INSERT OR REPLACE INTO extraction_cache VALUES ('web',?,?,?)",
                                     (key, text_hash, receipt['receipt_id']))
-            runtime.complete_web(self.ledger, self.state.data['day'], key, disposition)
+            runtime.complete_web(self.ledger, self.state.data['day'], key, disposition, venue=venue)
         self.counts['unchanged' if unchanged else 'committed'] += 1
         self.observe_page(row['url'], 'rules_only' if rules_only and unchanged else disposition)

@@ -50,7 +50,13 @@ def _mapping(directory):
         return {}
     if path.stat().st_size > 100_000:
         raise ValueError('mapping_invalid')
-    data = json.loads(path.read_bytes())
+    def unique_keys(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError('mapping_invalid')
+        return result
+
+    data = json.loads(path.read_bytes(), object_pairs_hook=unique_keys)
     if not isinstance(data, dict):
         raise ValueError('mapping_invalid')
     out = {}

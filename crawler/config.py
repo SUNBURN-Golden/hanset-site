@@ -18,9 +18,27 @@ class Rejected(ValueError):
     """Safe reason code only: never include page data or credentials in errors."""
 
 
+def _repository_marker(directory):
+    marker = directory / '.git'
+    if marker.is_symlink():
+        return True
+    if not marker.exists():
+        return False
+    # Some sandboxes mount an empty read-only directory at the temporary
+    # root's .git path. It cannot hold a checkout. Keep rejecting real
+    # repositories, worktree pointers, symlinks and ordinary empty markers.
+    try:
+        if (directory == Path('/tmp') and marker.is_dir() and marker.is_mount()
+                and os.statvfs(marker).f_flag & os.ST_RDONLY and not any(marker.iterdir())):
+            return False
+    except OSError:
+        pass
+    return True
+
+
 def external_path(path):
     path = Path(path).expanduser().resolve()
-    if path == REPO or REPO in path.parents or any((p / '.git').exists() for p in path.parents):
+    if path == REPO or REPO in path.parents or any(_repository_marker(p) for p in path.parents):
         raise Rejected('state_inside_repository')
     return path
 

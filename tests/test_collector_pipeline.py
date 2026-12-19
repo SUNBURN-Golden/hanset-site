@@ -2190,3 +2190,14 @@ class Safety(unittest.TestCase):
     def test_site_and_content_have_no_collector_dependency(self):
         self.assertNotIn('crawler', (REPO / 'site/build_site.py').read_text())
         self.assertEqual(FOREIGNER_KEYS, ('public_access', 'restriction', 'booking', 'kr_phone', 'card', 'english', 'full_price', 'scrub_fee', 'last_entry', 'closures', 'age_tattoo_attire'))
+
+
+def test_external_state_rejects_ordinary_empty_and_dangling_repository_markers(tmp_path):
+    marker = tmp_path / '.git'
+    marker.mkdir()
+    with unittest.TestCase().assertRaises(Rejected):
+        external_path(tmp_path / 'data.sqlite3')
+    marker.rmdir()
+    marker.symlink_to(tmp_path / 'missing')
+    with unittest.TestCase().assertRaises(Rejected):
+        external_path(tmp_path / 'data.sqlite3')

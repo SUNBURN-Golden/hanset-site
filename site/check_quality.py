@@ -1,0 +1,291 @@
+"""Read-only checks on a release directory and the current public input files.
+
+Run with the collector Python environment. Issues are codes and counts, never
+input strings, file paths, exception messages or contact information.
+"""
+import argparse
+from collections import Counter, defaultdict
+import csv
+import datetime as dt
+from html.parser import HTMLParser
+import json
+from pathlib import Path
+import re
+import sys
+from xml.etree import ElementTree
+from zoneinfo import ZoneInfo
+
+import build_site as site
+import release_artifact as artifact
+import release_manifest as manifest
+
+
+class Page(HTMLParser):
+    def __init__(self, markup):
+        super().__init__()
+        self.fields = defaultdict(list)
+        self.recording = None
+        self.cards = []
+        self.images = []
+        self.feed(markup)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == 'meta':
+            key = (a.get('property') or a.get('name') or '').lower()
+            self.fields[key].append(a.get('content') or '')
+        elif tag == 'link' and 'canonical' in (a.get('rel') or '').lower().split():
+            self.fields['canonical'].append(a.get('href'))
+        elif tag in ('title', 'h1') or (tag == 'script' and a.get('type') == 'application/ld+json'):
+            self.recording = tag
+            self.fields[tag].append('')
+        elif tag == 'article' and 'data-slug' in a:
+            self.cards.append(a['data-slug'])
+        elif tag == 'img':
+            self.images.append(a.get('src'))
+
+    def handle_data(self, text):
+        if self.recording:
+            self.fields[self.recording][-1] += text
+
+    def handle_endtag(self, tag):
+        if self.recording == tag:
+            self.recording = None
+
+    def one(self, key):
+        values = self.fields[key]
+        return values[0] if len(values) == 1 else None
+
+
+def _unique_pairs(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError
+    return data
+
+
+def schema_valid(page, route, urls):
+    """Exact field sets prevent unexpected facts in nested objects, too."""
+    url = site.SITE_URL + route
+    publisher = {'@type': 'Organization', 'name': site.BRAND_EN, 'url': site.SITE_URL + '/'}
+    title, parent = page.one('h1'), None
+    if route == '/':
+        node = {'@type': 'WebSite', 'name': site.BRAND_EN, 'url': url, 'publisher': publisher}
+    elif route == '/finder/':
+        links = [f'{site.SITE_URL}/finder/{slug}/' for slug in page.cards]
+        if len(set(links)) != len(links) or set(links) != {
+                u for u in urls if u.startswith(url) and u != url}:
+            return False
+        node = {'@type': 'ItemList', 'url': url, 'itemListElement': [
+            {'@type': 'ListItem', 'position': i, 'url': link} for i, link in enumerate(links, 1)]}
+    elif route.startswith('/finder/'):
+        node = {'@type': 'Place', 'name': title, 'url': url}
+        parent = (site.FINDER_LABEL, '/finder/')
+    elif route.startswith('/magazine/') and route != '/magazine/':
+        article = next((a for a in site.ARTICLES if route == f"/magazine/{a['slug']}/"), None)
+        if not article or article['date'] != page.one('article:published_time'):
+            return False
+        node = {'@type': 'Article', 'headline': title, 'url': url, 'image': page.one('og:image'),
+                'datePublished': article['date'], 'dateModified': article.get('modified', article['date']),
+                'publisher': publisher}
+        parent = ('Magazine', '/magazine/')
+    else:
+        name = page.one('title') or ''
+        node = {'@type': 'WebPage', 'name': name.removesuffix(' · ' + site.BRAND_EN), 'url': url}
+    expected = [node]
+    if parent:
+        expected.append({'@type': 'BreadcrumbList', 'itemListElement': [
+            {'@type': 'ListItem', 'position': i, 'name': name, 'item': site.SITE_URL + path}
+            for i, (name, path) in enumerate(((site.BRAND_EN, '/'), parent, (title, route)), 1)]})
+    try:
+        data = [json.loads(raw, object_pairs_hook=_unique_pairs) for raw in page.fields['script']]
+        expected = [{'@context': 'https://schema.org', **node} for node in expected]
+        return manifest.canonical(data) == manifest.canonical(expected)
+    except (ValueError, RecursionError, UnicodeError):
+        return False
+
+
+def release_report(dist):
+    errors = Counter()
+    result = {'pages': 0, 'errors': errors}
+    try:
+        # Avoid digesting unrelated directories or an accidental credentials
+        # file. release_manifest hashes every file in a supplied tree.
+        if (dist.is_symlink() or not all((dist / name).is_file() for name in
+                ('index.html', 'robots.txt', 'sitemap.xml', '404.html', artifact.VERIFICATION))
+                or any(p.is_symlink() or (p.is_file() and p.name not in {'_headers', '_redirects'}
+                       and p.suffix.lower() not in site.LEAK_SUFFIXES | {'.webp', '.png', '.woff2'})
+                       for p in dist.rglob('*'))):
+            raise ValueError
+        files = manifest.artifact_manifest(dist, '0' * 64)
+        artifact.release_shape(dist, files)
+        if (dist / 'robots.txt').read_text().splitlines() != [
+                'User-agent: *', 'Allow: /', 'Sitemap: ' + site.SITE_URL + '/sitemap.xml']:
+            errors['robots'] += 1
+        urls = {node.text for node in ElementTree.parse(dist / 'sitemap.xml').findall('.//{*}loc')}
+        # The post-signup confirmation page has always been private.
+        routes = {'/' + name.removesuffix('index.html'): name for name in files['pages']
+                  if name not in ('404.html', artifact.VERIFICATION, 'join/welcome/index.html')}
+        if urls != {site.SITE_URL + route for route in routes}:
+            errors['sitemap_coverage'] += 1
+        titles, descriptions = set(), set()
+        for route, name in routes.items():
+            page = Page((dist / name).read_text(encoding='utf-8'))
+            result['pages'] += 1
+            if page.one('canonical') != site.SITE_URL + route:
+                errors['canonical'] += 1
+            if any(re.search(r'\b(noindex|none)\b', value, re.I)
+                   for key in ('robots', 'googlebot') for value in page.fields[key]):
+                errors['noindex'] += 1
+            title, desc = page.one('title'), page.one('description')
+            if not title or not desc or title in titles or desc in descriptions or not page.one('h1'):
+                errors['headings'] += 1
+            titles.add(title)
+            descriptions.add(desc)
+            article = route.startswith('/magazine/') and route != '/magazine/'
+            image = next((src for src in page.images if src and src.startswith(
+                ('/assets/img/magazine/', '/assets/venue-sketch/')) and
+                src[1:] in files['artifacts']), site.DEFAULT_IMAGE) if (
+                    article or (route.startswith('/finder/') and route != '/finder/')) else site.DEFAULT_IMAGE
+            if (page.one('og:url') != site.SITE_URL + route or page.one('og:title') != title
+                    or page.one('og:description') != desc or not page.one('og:image:alt')
+                    or page.one('og:type') != ('article' if article else 'website')
+                    or page.one('og:image') != site.SITE_URL + image or image[1:] not in files['artifacts']):
+                errors['open_graph'] += 1
+            if not schema_valid(page, route, urls):
+                errors['json_ld'] += 1
+        for _, rule in site.leak_check(dist):
+            errors[rule] += 1
+    except (OSError, ValueError, manifest.GateError, ElementTree.ParseError):
+        errors['invalid_release'] += 1
+    return result
+
+
+def public_input_review(root):
+    """Scan public JSON and just the CSV fields/rows in the release projection."""
+    findings = Counter()
+    for name in manifest.PUBLIC_JSON:
+        path = root / name
+        if not path.is_file():
+            continue
+        check = site._LeakScanner(name)
+        check.json(path.read_text(encoding='utf-8'))
+        findings.update(check.rules)
+    venues = manifest.read_json(root / 'site/content/venues.json')
+    events = manifest.read_json(root / 'site/content/events.json')
+    for name, fields in manifest.CSV_FIELDS.items():
+        selected = {key for key, value in (events if name == 'events.csv' else venues).items()
+                    if not key.startswith('_') and (name == 'events.csv' or value['csv'] + '.csv' == name)}
+        with (root / name).open(encoding='utf-8-sig', newline='') as stream:
+            for row in csv.DictReader(stream):
+                if row['name'] not in selected:
+                    continue
+                check = site._LeakScanner(name)
+                for key in fields:
+                    check.words(row.get(key) or '')
+                findings.update(check.rules)
+    return findings
+
+
+def content_report(today, venues, events, *, closures, month, feed, creators, articles):
+    from hanset_active.collect.official_review import excluded_host
+
+    issues = []
+    def flag(kind, key, reason):
+        # Neither source URLs nor unconstrained identifiers enter the report.
+        safe = key if (isinstance(key, str) and manifest.SLUG.fullmatch(key)
+                       and len(key) <= 64 and not site.LEAK_PHONE.search(key)
+                       and not site.VF.PHONE.search(key) and not site.LEAK_PRIVATE.search(key)) else None
+        issues.append({'kind': kind, 'slug': safe, 'reason': reason})
+
+    def age(kind, key, checked):
+        if not checked or checked > today:
+            flag(kind, key, 'invalid_check_date')
+        elif site.is_outdated(checked, today):
+            flag(kind, key, 'outdated')
+        elif (today - checked).days >= site.STALE_DAYS - 14:
+            flag(kind, key, 'due_soon')
+
+    def review(kind, key, url):
+        host = manifest.web_host(url)
+        if not host or excluded_host(host):
+            flag(kind, key, 'review_source')
+
+    for venue in venues:
+        key = venue['slug']
+        age('venue', key, venue['last_verified'])
+        if venue['website'] and 'map.naver.com' not in venue['website']:
+            review('official_button', key, venue['website'])
+        if venue['sunday'] != 'unk':
+            review('sunday', key, venue['sunday_evidence'].source_url)
+        for label, value in venue['facts']:
+            if site.price_or_schedule(label, value):
+                for part in site.publication_clauses(label, value):
+                    claim = site.resolve_publication(venue, label, part, today)
+                    if claim:
+                        review('price_or_hours', key, claim.source_url)
+    for key, closure in closures.items():
+        if not site.closure_is_active(closure, today):
+            flag('closure', key, 'expired_or_invalid')
+        else:
+            review('closure', key, closure['url'])
+            age('closure', key, site.parse_evidence_date(closure.get('checked')))
+    if month.get('items') and month.get('month') != today.strftime('%Y-%m'):
+        flag('closure_month', None, 'refresh_calendar')
+    for event in events:
+        key = event['slug']
+        if event['end'] < today:
+            flag('event', key, 'ended')
+        else:
+            age('event', key, event['last_verified'])
+            review('event', key, event['url'])
+    for kind, entries, validator in [('feed', feed, lambda x: site.VF.validate_event(x, today)),
+                                     ('creator', creators, site.VF.validate_creator)]:
+        for row in entries:
+            item, error = validator(row)
+            if error:
+                flag(kind, None, 'ended' if error == 'past' else 'invalid_record')
+            else:
+                age(kind, item['id'], item['verified_on'])
+    for article in articles:
+        changed = manifest.iso_date(article.get('modified', article['date']))
+        if not changed or changed > today or (today - changed).days > site.STALE_DAYS:
+            flag('article', article['slug'], 'review_date')
+    return {'counts': Counter(i['reason'] for i in issues), 'issues': issues}
+
+
+def feed_rows(name):
+    path = site.VERIFIED / (name + '.json')
+    if not path.exists():
+        return []
+    data = manifest.read_json(path)
+    if not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get(name), list):
+        raise ValueError
+    return data[name]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--today', type=dt.date.fromisoformat,
+                        default=dt.datetime.now(ZoneInfo('Asia/Seoul')).date())
+    parser.add_argument('--dist', type=Path, help='Also check the release directory and emitted files')
+    args = parser.parse_args()
+    sys.path.insert(0, str(site.DATA))
+    report = {'as_of': args.today.isoformat()}
+    if args.dist:
+        report['release'] = release_report(args.dist)
+    try:
+        report['input_review'] = public_input_review(site.DATA)
+        venues, events, *_ = site.load(args.today)
+        report['content'] = content_report(
+            args.today, venues, events, closures=site.CLOSED_ALL, month=site.CLOSED_MONTH,
+            feed=feed_rows('events'), creators=feed_rows('creators'), articles=site.ARTICLES)
+    except (OSError, ValueError, TypeError, KeyError, SystemExit):
+        report['invalid_inputs'] = True
+    print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+    return int(bool(report.get('invalid_inputs') or report.get('release', {}).get('errors')))
+
+
+if __name__ == '__main__':
+    sys.exit(main())
