@@ -30,8 +30,15 @@ def inspect(page, errors):
     page.evaluate('async () => { await document.fonts.ready; }')
     if page.evaluate('''() => document.documentElement.scrollWidth > innerWidth ||
         [...document.querySelectorAll('h1, .card-body h3, .home-ill-link, .search-records a, summary')]
-          .some(el => el.clientWidth && (el.scrollWidth > el.clientWidth + 1 ||
-                                         el.scrollHeight > el.clientHeight + 1))'''):
+          .some(el => {
+          if (!el.clientWidth) return false;
+          const css = getComputedStyle(el);
+          // Only flag overflow the element actually clips; with overflow visible
+          // (e.g. a display heading whose line box rounds past clientHeight)
+          // the text is still fully painted.
+          return (css.overflowX !== 'visible' && el.scrollWidth > el.clientWidth + 1) ||
+                 (css.overflowY !== 'visible' && el.scrollHeight > el.clientHeight + 1);
+        })'''):
         errors.add('clipped_text')
 
 
