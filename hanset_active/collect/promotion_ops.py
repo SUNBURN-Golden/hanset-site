@@ -1,6 +1,7 @@
 """Shared automatic promotion inputs and local operator commands."""
 import os
 import sqlite3
+from collections import Counter
 from contextlib import ExitStack, closing
 from pathlib import Path
 
@@ -71,6 +72,19 @@ def snapshot_assessment_inputs(db, inventory, *, clock, testing):
     return assessment_inputs(inventory, testing=testing)
 
 
+def _top_rejections(by_field):
+    totals = Counter()
+    for counts in by_field.values():
+        for stage, key in (('claim', 'claim_exclusions'), ('value_group', 'value_group_rejections'),
+                           ('pair', 'pair_vetoes')):
+            for reason, count in counts[key].items():
+                if count > 0:
+                    totals[stage, reason] += count
+    ranked = sorted(totals, key=lambda key: (-totals[key], key[1], key[0]))
+    return [{'stage': stage, 'reason': reason, 'count': totals[stage, reason]}
+            for stage, reason in ranked[:10]]
+
+
 def run_backfill(settings, *, clock=None, testing=False):
     """Estimate candidate writes from committed snapshots without opening live SQLite files."""
     clock = clock or Clock()
@@ -86,15 +100,17 @@ def run_backfill(settings, *, clock=None, testing=False):
                 inventory = current_inventory(settings, now=now, testing=testing, committed_snapshot=True)
                 inputs = snapshot_assessment_inputs(db, inventory, clock=clock, testing=testing)
                 observed, existing = read_claims(db), stored_candidates(db)
-        report = assess(observed, existing, policy, now=now, **inputs)
+        report = assess(observed, existing, policy, now=now, include_diagnostics=True, **inputs)
         candidates = report['fact_candidates']
         prior = {row['candidate_id']: row for row in existing}
         return {**diagnostic, 'state': 'ok', 'reason': 'ok', 'claims_assessed': len(report['claims']),
+                'claims_eligible': sum(item['promotion_eligible'] for item in report['claims']),
                 'new_candidates': sum(row['candidate_id'] not in prior for row in candidates),
                 'changed_candidates': sum(candidate_changed(row, prior[row['candidate_id']])
                                           for row in candidates if row['candidate_id'] in prior),
                 'fact_candidates_total': len(candidates), 'conflict_groups': len(report['conflicts']),
-                'facts_total': len(report['facts']), 'exclusions': report['eligibility_reason_counts']}
+                'facts_total': len(report['facts']), 'exclusions': report['eligibility_reason_counts'],
+                'by_field': report['by_field'], 'top_rejection_reasons': _top_rejections(report['by_field'])}
     except CollectError as error:
         return {**diagnostic, 'state': 'error', 'reason': error.reason}
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):

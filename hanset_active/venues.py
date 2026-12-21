@@ -161,16 +161,30 @@ def upsert_venue(db, name, *, website='', city='', region='', venue_type='sauna'
     return vid
 
 def apply_observation(db, venue_id, obs_id, *, clock=None):
-    obs=db.execute('SELECT * FROM observations WHERE obs_id=?',(obs_id,)).fetchone()
-    if not obs or obs['label_status']!='fact': return None
-    venue=db.execute('SELECT venue_key FROM venues WHERE venue_id=?',(venue_id,)).fetchone()
-    if not venue or venue[0]!=obs['venue_key']: raise ValueError('Observation belongs to another venue')
-    existing=db.execute('SELECT vf_id FROM venue_fields WHERE venue_id=? AND obs_id=?',(venue_id,obs_id)).fetchone()
-    if existing: return existing[0]
-    now=kst_now(clock).isoformat()
     with db:
+        if not db.in_transaction:
+            db.execute('BEGIN IMMEDIATE')
+        obs = db.execute('SELECT * FROM observations WHERE obs_id=?', (obs_id,)).fetchone()
+        if not obs or obs['label_status'] != 'fact':
+            return None
+        venue = db.execute('SELECT venue_key FROM venues WHERE venue_id=?', (venue_id,)).fetchone()
+        if not venue or venue[0] != obs['venue_key']:
+            raise ValueError('Observation belongs to another venue')
+        # Either link can refer to a superseded version. Replay resolves that link first.
+        existing = db.execute('''SELECT vf_id FROM venue_fields WHERE venue_id=? AND obs_id=?
+            UNION ALL
+            SELECT c.vf_id FROM confirmations c JOIN venue_fields v ON v.vf_id=c.vf_id
+            WHERE v.venue_id=? AND c.obs_id=? LIMIT 1''', (venue_id, obs_id, venue_id, obs_id)).fetchone()
+        if existing:
+            return existing[0]
         current=db.execute('SELECT * FROM venue_fields WHERE venue_id=? AND field=? AND valid_to IS NULL',(venue_id,obs['field'])).fetchone()
-        if current and current['value_hash']==obs['value_hash']: return current['vf_id']
+        if current and current['value_hash'] == obs['value_hash']:
+            vf_id = current['vf_id']
+            db.execute('''INSERT INTO confirmations(confirmation_id,vf_id,obs_id,last_confirmed_at)
+                VALUES (?,?,?,?) ON CONFLICT(vf_id,obs_id) DO NOTHING''',
+                       (deterministic_id('confirmation', vf_id, obs_id), vf_id, obs_id, obs['observed_at']))
+            return vf_id
+        now=kst_now(clock).isoformat()
         # Multiple pages can be processed within one clock tick. Keep temporal
         # natural keys distinct when values change and return during that tick.
         latest=db.execute('SELECT max(valid_from) FROM venue_fields WHERE venue_id=? AND field=?',(venue_id,obs['field'])).fetchone()[0]

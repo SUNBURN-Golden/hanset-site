@@ -279,3 +279,25 @@ def test_recorded_property_cannot_override_known_region_conflicts(host, route, e
     from hanset_active.collect.official_review import _property_path
     url = f'https://{host}/{route}'
     assert _property_path(url, url + '/hours', {'name': '서울 샘플'}) == expected
+
+
+def test_historical_fields_keep_separate_groups_in_audit_and_backfill(setup, monkeypatch):
+    from hanset_active.collect import promotion
+    from hanset_active.collect.promotion_ops import run_backfill
+
+    settings, clock = setup
+    connect(settings.active_dir / 'active.sqlite3').close()
+    for url in (A, B, C):
+        add(settings, url)
+    with closing(store.connect(settings.data_dir)) as db, db:
+        db.execute("UPDATE claims SET field=CASE WHEN source_url=? THEN 'old_a' ELSE 'old_b' END", (A,))
+    normalize = promotion.normalize_value
+    monkeypatch.setattr(promotion, 'normalize_value', lambda field, value: normalize('hours', value))
+    audit = diagnose(settings, clock=clock, testing=True)['by_field']
+    assert audit.keys() == {'other'}
+    counts = run_backfill(settings, clock=clock, testing=True)['by_field']['other']
+    assert counts['qualifier_groups_assessed'] == counts['value_groups_assessed'] == 2
+    assert counts['value_group_rejections'] == {'one_eligible_claim': 1}
+    for key in ('pairs_assessed', 'independent_pairs'):
+        assert audit['other'][key] == counts[key] == 1
+    assert audit['other']['fact_candidates'] == 1

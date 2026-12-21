@@ -18,6 +18,9 @@ from hanset_active.collect.change_feeds import ARTIFACTS, COMMON, canonical_byte
 from hanset_active.collect.changes import DETECTOR_VERSION
 from hanset_active.collect.config import CollectSettings
 from hanset_active.collect.daily_metrics import KEYS, LEGACY_INVENTORY, LEGACY_KEYS
+from hanset_active.collect.daily_metrics import INVENTORY, PRE_PROMOTION_INVENTORY, PRE_PROMOTION_KEYS
+from hanset_active.collect.ground import FIELDS
+from hanset_active.collect.promotion import empty_diagnostics
 from hanset_active.collect.private_io import Busy, json_bytes, lock, replace
 from hanset_active.collect.plan import assemble_targets
 from hanset_active.collect.schedules import JOBS
@@ -660,11 +663,17 @@ def test_metrics_cutoff_rollover_and_partial_append(job, monkeypatch):
         replace(path, json_bytes({'schema_version': 1, 'targets': []}))
         day = at('20T23:30').date()
         report = job.metrics._report(day, day)
+        hours = report['promotion_by_field']['hours']
+        assert hours['claims_assessed'] == hours['claims_eligible'] == 3
+        assert hours['value_group_rejections'] == {}
         assert report == {'date': '2026-11-20', 'seeds_total': 2, 'seeds_new': 1, 'targets': 1,
                           'pages_fetched': 2, 'claims_new': 3, 'facts_total': 1, 'unverified_total': 2,
                           'deploys': 1, 'deploy_failures': 1, 'provider_calls': {'deepseek': 1, 'qwen': 1, 'codex': 1},
                           'tavily_used': 3, 'seed_domains_total': 1, 'seed_venues_total': 1,
-                          'fact_candidates_total': 1, 'seed_tavily_calls': 1}
+                          'fact_candidates_total': 1, 'seed_tavily_calls': 1,
+                          'claims_assessed_total': 3, 'claims_eligible_total': 3,
+                          'new_candidates_if_promoted': 0, 'promotion_policy_absent': 0,
+                          'promotion_by_field': report['promotion_by_field']}
         line = json_bytes(report)
         replace(job.metrics.journal, json_bytes({'offset': 0, 'line': line.decode(),
                                                  'prefix_sha256': hashlib.sha256(b'').hexdigest()}))
@@ -704,6 +713,7 @@ def test_metrics_preserves_observation_when_authorization_is_unavailable(job, ca
         metrics.run()
         before = metrics._path(day).read_bytes()
         assert json.loads(before)['facts_total'] == 1
+        assert json.loads(before)['new_candidates_if_promoted'] == 1
         if unavailable == 'missing_with_superseded_claim':
             with claims:
                 claims.execute('''INSERT INTO claim_reconciliations
@@ -743,16 +753,26 @@ def test_metrics_carries_sleep_days_and_a_nonzero_unobserved_bucket_can_retry(jo
     assert 'metrics_tavily_cutoff_unknown 2026-11-21' in capsys.readouterr().err
 
 
-def test_metrics_recovers_legacy_observations_and_pending_lines(job):
+@pytest.mark.parametrize('inventory,keys', [(LEGACY_INVENTORY, LEGACY_KEYS),
+                                           (PRE_PROMOTION_INVENTORY, PRE_PROMOTION_KEYS),
+                                           (INVENTORY, KEYS)])
+def test_metrics_recovers_all_observations_and_pending_lines(job, inventory, keys):
     day = at('20T23:29').date()
     replace(job.metrics.initialized, json_bytes({'date': day.isoformat()}))
-    observed = {**dict.fromkeys(LEGACY_INVENTORY, 0), 'observed_at': at('20T23:29').isoformat()}
+    observed = {**dict.fromkeys(inventory, 0), 'observed_at': at('20T23:29').isoformat()}
+    if inventory == INVENTORY:
+        observed['promotion_by_field'] = empty_diagnostics()
     replace(job.metrics._path(day), json_bytes(observed))
-    legacy = job.metrics._report(day, day)
-    assert legacy.keys() == LEGACY_KEYS
-    legacy['provider_calls'].pop('codex')
-    assert not job.metrics._valid_line({**legacy, 'seed_tavily_calls': 1})
-    line = json_bytes(legacy)
+    assert job.metrics._observation(day, day).keys() == inventory
+    report = job.metrics._report(day, day)
+    assert report.keys() == keys
+    if keys == LEGACY_KEYS:
+        report['provider_calls'].pop('codex')
+        assert not job.metrics._valid_line({**report, 'seed_tavily_calls': 1})
+    assert job.metrics._valid_line(report)
+    assert ('seed_tavily_calls' in report) == (keys != LEGACY_KEYS)
+    assert not job.metrics._valid_line({**report, 'claims_assessed_total': 1})
+    line = json_bytes(report)
     replace(job.metrics.journal, json_bytes({'offset': 0, 'line': line.decode(),
                                              'prefix_sha256': hashlib.sha256(b'').hexdigest()}))
     replace(job.metrics.output, line[:37])
@@ -886,7 +906,7 @@ def test_failed_promotion_rolls_back_and_preserves_scheduled_handoff(job, monkey
 def test_pending_promotion_warning_metrics_and_no_publication(job, monkeypatch, capsys):
     from hanset_active.collect.promotion_ops import run_backfill
     from hanset_active.collect.service import run_report, run_status
-    from tests.active_bot.test_collect_promotion import add
+    from tests.active_bot.test_collect_promotion import add, persisted
 
     ready(job, monkeypatch)
     job.clock.start = at('20T05:16')
@@ -895,6 +915,7 @@ def test_pending_promotion_warning_metrics_and_no_publication(job, monkeypatch, 
     connect(job.metrics.active_path).close()
     add(job.settings, A, source_type='third_party')
     add(job.settings, 'https://another.test/hours', source_type='third_party')
+    add(job.settings, B, source_type='third_party', disposition='rules_only')
     predicted = run_backfill(job.settings, clock=job.clock, testing=True)
     assert predicted['reason'] == 'ok' and predicted['warning'] == 'promotion_policy_absent'
     assert (predicted['new_candidates'], predicted['facts_total']) == (1, 0)
@@ -915,5 +936,73 @@ def test_pending_promotion_warning_metrics_and_no_publication(job, monkeypatch, 
     after = json.loads(job.metrics._path(day).read_text())
     assert before['fact_candidates_total'] == 0 and after['fact_candidates_total'] == 1
     assert before['facts_total'] == after['facts_total'] == 0
+    assert before['promotion_by_field'] == after['promotion_by_field'] == predicted['by_field']
+    assert before['promotion_policy_absent'] == after['promotion_policy_absent'] == 1
+    assert before['claims_assessed_total'] == after['claims_assessed_total'] == 3
+    assert before['claims_eligible_total'] == after['claims_eligible_total'] == 2
+    assert before['new_candidates_if_promoted'] == 1 and after['new_candidates_if_promoted'] == 0
+    snapshot = persisted(job.settings)
+    job.clock.sleep(60)
+    assert scheduled.run_web(job.settings, clock=job.clock, testing=True)['promotion'] == {
+        **promotion, 'changed_candidates': 0}
+    assert persisted(job.settings) == snapshot
     signal = json.loads((job.stamps / 'wide_collect.publication.json').read_text())
     assert signal['request_id'] is None and not job.outbox.requests.exists()
+
+
+def test_historical_fields_close_without_exposing_raw_field(job):
+    from tests.active_bot.test_collect_promotion import add
+
+    connect(job.metrics.active_path).close()
+    add(job.settings, A)
+    add(job.settings, B, text_hash='duplicate')
+    add(job.settings, C, text_hash='duplicate')
+    with closing(claim_connect(job.settings.data_dir)) as db, db:
+        db.execute("UPDATE claims SET field='historical' WHERE source_url=?", (A,))
+    job.metrics.run()
+    job.clock.start = at('20T23:30')
+    job.metrics.run()
+    line = json.loads(job.metrics.output.read_bytes())
+    assert job.metrics._valid_line(line)
+    fields = line['promotion_by_field']
+    assert fields.keys() == FIELDS | {'other'}
+    assert line['claims_assessed_total'] == 3 and line['claims_eligible_total'] == 2
+    assert fields['hours']['pair_vetoes']['same_content_hash'] == 1
+    assert fields['hours']['value_group_rejections'] == {'no_independent_pair': 1}
+    assert fields['other']['claim_exclusions'] == {'unsupported_or_ambiguous_value': 1}
+    for counts in fields.values():
+        assert counts['claims_eligible'] <= counts['claims_assessed']
+        assert counts['independent_pairs'] + counts['pairs_rejected'] == counts['pairs_assessed']
+        assert sum(counts['value_group_rejections'].values()) == counts['value_groups_without_candidate']
+        assert counts['value_groups_without_candidate'] <= counts['value_groups_assessed']
+
+
+@pytest.mark.parametrize('path,bad', [
+    ('promotion_policy_absent', True), ('promotion_policy_absent', 2), ('claims_eligible_total', 1),
+    ('claims_assessed_total', 1), ('promotion_by_field', {}), ('promotion_by_field.extra', {}),
+    ('promotion_by_field.hours', {}), ('promotion_by_field.hours.extra', 1),
+    ('promotion_by_field.hours.claim_exclusions', []), ('promotion_by_field.hours.pairs_assessed', -1),
+    ('promotion_by_field.hours.pair_vetoes', {'shared_owner': True}),
+    ('promotion_by_field.hours.value_group_reasons', {'no_independent_pair': 1}),
+    ('promotion_by_field.hours.value_group_rejections', {'unknown': 1}),
+    ('promotion_by_field.hours.claim_exclusions', {'shared_owner': 1}),
+    ('promotion_by_field.hours.pairs_rejected', 1), ('promotion_by_field.hours.value_groups_without_candidate', 1),
+])
+def test_reject_invalid_promotion_metrics(job, path, bad):
+    metrics = job.metrics
+    day = job.clock.now().date()
+    metrics.run()
+    observed = json.loads(metrics._path(day).read_bytes())
+    line = metrics._report(day, day)
+    for row in (observed, line):
+        parts = path.split('.')
+        for key in parts[:-1]:
+            row = row[key]
+        row[parts[-1]] = bad
+    assert not metrics._valid_line(line)
+    replace(metrics._path(day), json_bytes(observed))
+    with pytest.raises(ValueError, match='observation_invalid'):
+        metrics._observation(day, day)
+    job.clock.start = at('20T23:30')
+    metrics.run()
+    assert not metrics.output.exists()
