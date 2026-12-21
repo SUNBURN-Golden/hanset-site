@@ -22,7 +22,7 @@ from hanset_active.fetcher import FetchResult
 from hanset_active.search.tavily import SearchLead, SearchOutcome
 from tests.active_bot.test_collect_plan import save_targets, venue
 from tests.active_bot.test_collect_promotion import (
-    A, B, C, HOURS, IG_A, add, add_claim, approval, persisted, policy, setup,
+    A, B, C, HOURS, IG_A, IG_B, add, add_claim, approval, persisted, policy, setup,
 )
 from tests.active_bot.test_collect_targets import seed_rows
 from tests.active_bot.test_collect_web import _targets
@@ -109,6 +109,10 @@ def test_receipt_binding_and_grant_revocations(setup, monkeypatch, unrelated, re
     dry = run_backfill(settings, clock=clock, testing=True)
     assert (dry['new_candidates'], dry['changed_candidates'], dry['facts_total']) == (0, 1, 0)
     assert dry['exclusions'] == {'source_binding_changed': 1}
+    hours = dry['by_field']['hours']
+    assert hours['claim_exclusions'] == {'source_binding_changed': 1}
+    assert hours['claims_assessed'] == 2 and hours['claims_eligible'] == 1
+    assert hours['value_groups_without_candidate'] == 1 and hours['pairs_assessed'] == 0
     assert run_web(settings, clock=clock, testing=True)['promotion']['changed_candidates'] == 1
     report = run_report(settings, clock=clock, testing=True)
     assert report['fact_candidates'][0]['review_state'] == 'evidence_hold'
@@ -320,7 +324,7 @@ def test_http_receipt_endpoint_is_ineligible(setup, endpoint):
 
 
 @pytest.mark.parametrize('case,exclusion', [
-    ('same_domain', None), ('redirect_overlap', None), ('same_hash', None),
+    ('instagram_pair', None), ('same_domain', None), ('redirect_overlap', None), ('same_hash', None),
     ('unsupported_suffix', 'source_domain_unreviewed'), ('suffix_only', 'source_domain_unreviewed'),
     ('ip', 'source_domain_unreviewed'), ('malformed_host', 'source_domain_unreviewed'),
     ('manual_chain', None), ('recorded_chain', None), ('naver_family', None),
@@ -334,8 +338,8 @@ def test_ineligible_or_related_claims_do_not_pair(setup, monkeypatch, case, excl
     settings, clock = setup
     left, right, left_metadata, right_metadata, approvals = A, B, {}, {}, []
     with closing(active_connect(settings.active_dir / 'active.sqlite3')) as active:
-        if case == 'recorded_chain':
-            for n, url in enumerate((A, B)):
+        if case in ('recorded_chain', 'same_domain'):
+            for n, url in enumerate((A, B) if case == 'recorded_chain' else (A,)):
                 target = venue(active, n)
                 with active:
                     active.execute('UPDATE venues SET website=?,domains=? WHERE venue_id=?',
@@ -374,6 +378,9 @@ def test_ineligible_or_related_claims_do_not_pair(setup, monkeypatch, case, excl
         right_metadata['value'] = {**HOURS, 'scope': 'weekend'}
     elif case == 'rules':
         right_metadata['disposition'] = 'rules_only'
+    elif case == 'instagram_pair':
+        left, right = IG_A, IG_B
+        approvals = [approval(left), approval(right)]
     elif case == 'instagram_unapproved':
         right = IG_A
     elif case == 'ambiguous_approval':
@@ -388,6 +395,59 @@ def test_ineligible_or_related_claims_do_not_pair(setup, monkeypatch, case, excl
     assert result['reason'] == 'ok'
     assert result['new_candidates'] == result['facts_total'] == result['conflict_groups'] == 0
     assert result['exclusions'] == ({exclusion: 1} if exclusion else {})
+    hours = result['by_field']['hours']
+    assert hours['claims_assessed'] == 2 and hours['claims_eligible'] == 2 - bool(exclusion)
+    assert hours['claim_exclusions'] == ({exclusion: 1} if exclusion else {})
+    vetoes = {
+        'instagram_pair': ['no_web_source', 'overlapping_domain', 'shared_document_origin'],
+        'same_domain': ['shared_owner', 'overlapping_domain'],
+        'redirect_overlap': ['shared_endpoint', 'overlapping_domain'],
+        'same_hash': ['same_content_hash'],
+        'manual_chain': ['shared_owner'],
+        'recorded_chain': ['shared_owner'],
+        'naver_family': ['shared_owner'],
+        'reviewed_mirror': ['shared_document_origin'],
+        'redirect_to_reviewed_mirror': ['shared_document_origin'],
+    }.get(case, [])
+    assert hours['pairs_assessed'] == hours['pairs_rejected'] == int(bool(vetoes))
+    assert hours['pair_vetoes'] == dict.fromkeys(vetoes, 1)
+    groups = 2 if case == 'qualifier' else 1
+    assert hours['qualifier_groups_assessed'] == hours['value_groups_assessed'] == groups
+    assert hours['value_groups_without_candidate'] == hours['value_groups_without_official_source'] == groups
+    assert hours['value_group_rejections'] == ({'no_independent_pair': 1} if vetoes
+                                               else {'one_eligible_claim': groups})
+    assert hours['value_group_reasons'] == ({} if vetoes else {'one_eligible_claim': groups})
+
+
+def test_backfill_field_report_ranks_reasons_and_includes_zero_inputs(setup):
+    settings, clock = setup
+    active_connect(settings.active_dir / 'active.sqlite3').close()
+    for url in (A, B):
+        add(settings, url, field='tattoo_policy', value='allowed', disposition='rules_only')
+    add(settings, 'https://review.xyz/policy', field='tattoo_policy', value='allowed')
+    add(settings, 'https://example.com/entry', field='foreigner_policy', value='accepted')
+    before = persisted(settings)
+    report = run_backfill(settings, clock=clock, testing=True)
+    assert report['claims_assessed'] == 4 and report['claims_eligible'] == 1
+    assert report['top_rejection_reasons'] == [
+        {'stage': 'claim', 'reason': 'model_confirmation_required', 'count': 2},
+        {'stage': 'value_group', 'reason': 'no_eligible_claims', 'count': 1},
+        {'stage': 'value_group', 'reason': 'one_eligible_claim', 'count': 1},
+        {'stage': 'claim', 'reason': 'source_domain_unreviewed', 'count': 1},
+    ]
+    output = cli(settings, 'backfill', '--dry-run')
+    assert output.returncode == 0 and json.loads(output.stdout) == report
+    fields = report['by_field']
+    tattoo = fields['tattoo_policy']
+    assert tattoo['claims_assessed'] == 3 and tattoo['claims_eligible'] == 0
+    assert tattoo['claim_exclusions'] == {'model_confirmation_required': 2, 'source_domain_unreviewed': 1}
+    assert tattoo['value_group_reasons'] == {'no_eligible_claims': 1}
+    assert fields['foreigner_policy']['value_group_reasons'] == {'one_eligible_claim': 1}
+    for field in ('hours', 'price_day_pass', 'rapid_cold_plunge', 'drop_in_available',
+                  'sauna_temp_c', 'cold_bath_temp_c'):
+        assert not any(fields[field].values())
+    assert not any(marker in json.dumps(report) for marker in ('https://', 'sample', 'allowed', 'accepted'))
+    assert persisted(settings) == before
 
 
 @pytest.mark.parametrize('redirect_origin', [
@@ -560,6 +620,9 @@ def test_commands_do_not_create_empty_state_or_draft(setup, monkeypatch):
     assert cli_result.returncode == 0
     result = json.loads(cli_result.stdout)
     assert result['claims_assessed'] == result['fact_candidates_total'] == 0
+    assert result['top_rejection_reasons'] == []
+    assert len(result['by_field']) == 13
+    assert all(not any(counts.values()) for counts in result['by_field'].values())
     assert result['warning'] == 'promotion_policy_absent'
     assert cli(settings, 'backfill').returncode == 2
     assert not settings.data_dir.exists() and not settings.active_dir.exists()
@@ -616,3 +679,68 @@ def test_backfill_reads_both_committed_wals_without_touching_files(setup, monkey
         assert cli_result.returncode == 0, cli_result.stderr
         assert json.loads(cli_result.stdout) == report
         assert freshness() == before
+
+
+def test_successful_official_group_excludes_only_its_group_rejection(setup):
+    settings, clock = setup
+    active_connect(settings.active_dir / 'active.sqlite3').close()
+    settings.data_dir.mkdir()
+    _targets(settings.data_dir / 'web_targets.json', A, venue_id='sample', venue_key='sample')
+    target, = plan.assemble_targets(settings, now=clock.now(), testing=True)['authorization']
+    add(settings, A, source_type='own_site', requested_url=A, final_url=A, domains=target['domains'],
+        authorization=source_authorization(target, A, testing=True), testing=True, text_hash='shared')
+    (settings.data_dir / 'promotion_policy.json').write_bytes(policy(settings, approval(A)).read_bytes())
+    add(settings, B, value={**HOURS, 'scope': 'weekend'})
+    mixed = run_backfill(settings, clock=clock, testing=True)
+    hours = mixed['by_field']['hours']
+    assert mixed['new_candidates'] == 1
+    assert hours['value_group_reasons'] == {'one_eligible_claim': 2}
+    assert hours['value_group_rejections'] == {'one_eligible_claim': 1}
+    single = {'stage': 'value_group', 'reason': 'one_eligible_claim', 'count': 1}
+    assert mixed['top_rejection_reasons'] == [single]
+    add(settings, C, text_hash='shared')
+    paired = run_backfill(settings, clock=clock, testing=True)
+    assert paired['new_candidates'] == 1
+    assert paired['top_rejection_reasons'] == [single, {'stage': 'pair', 'reason': 'same_content_hash', 'count': 1}]
+
+
+@pytest.mark.parametrize('veto', [
+    'no_web_source', 'shared_endpoint', 'shared_owner', 'shared_document_origin',
+    'overlapping_domain', 'same_content_hash',
+])
+def test_each_independence_veto_preserves_pair_contract(veto):
+    from hanset_active.collect.independence import Independence
+
+    def evidence(name):
+        return {'claim_id': name, 'source_kind': 'web', 'approval': None, 'content_hash': name,
+                'source_relationships': {'urls': [name], 'owners': {name}, 'origins': {name},
+                                         'domains': {name + '.test'}}}
+
+    left, right = evidence('first'), evidence('second')
+    rationale, reasons = Independence.evaluate_pair(left, right)
+    assert rationale == Independence.pair(left, right) and rationale['claim_ids'] == ['first', 'second']
+    assert not reasons
+    if veto == 'no_web_source':
+        left['source_kind'] = right['source_kind'] = 'instagram'
+    elif veto == 'same_content_hash':
+        right['content_hash'] = left['content_hash']
+    else:
+        key = {'shared_endpoint': 'urls', 'shared_owner': 'owners', 'shared_document_origin': 'origins',
+               'overlapping_domain': 'domains'}[veto]
+        right['source_relationships'][key] = left['source_relationships'][key]
+    assert Independence.pair(left, right) is None
+    assert Independence.evaluate_pair(left, right) == (None, [veto])
+
+
+def test_ranking_aggregates_fields_and_preserves_all_reasons():
+    from hanset_active.collect.promotion import FIELD_REASONS, empty_diagnostics
+    from hanset_active.collect.promotion_ops import _top_rejections
+
+    fields = empty_diagnostics()
+    reasons = sorted(FIELD_REASONS['claim_exclusions'])
+    fields['hours']['claim_exclusions'].update(reversed(reasons))
+    fields['closures']['claim_exclusions'][reasons[-1]] = 1
+    ranked = _top_rejections(fields)
+    assert ranked[0] == {'stage': 'claim', 'reason': reasons[-1], 'count': 2}
+    assert [entry['reason'] for entry in ranked[1:]] == reasons[:9]
+    assert sorted(fields['hours']['claim_exclusions']) == reasons

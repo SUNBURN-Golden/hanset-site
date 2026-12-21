@@ -222,9 +222,14 @@ events from midnight up to, but excluding, the cutoff.
 | `seed_domains_total`, `seed_venues_total` | Domain and venue rows belonging to the current `seed_freeze` cursor |
 | `seed_tavily_calls` | Seed-tagged Tavily API dispatches in the window |
 | `tavily_used` | Shared Tavily usage across consumers at the saved observation |
-| `fact_candidates_total` | Persisted fact candidates, including holds and conflicts |
-| `facts_total` | Internal facts that currently qualify under reviewed policy and current authorization |
-| `unverified_total` | Current source claims outside those facts’ supporting evidence |
+| `fact_candidates_total` | Persisted candidate rows in `ig/collector.sqlite3`, including holds and conflicts |
+| `facts_total` | Internal facts from the reconciled `ig/collector.sqlite3` snapshot that qualify under reviewed policy and current authorization |
+| `claims_assessed_total` | Current claim rows assessed from that snapshot |
+| `claims_eligible_total` | Assessed claims that passed the eligibility checks |
+| `new_candidates_if_promoted` | Proposed candidate IDs absent from that snapshot’s persisted rows |
+| `promotion_policy_absent` | 1 when the default promotion policy is missing, otherwise 0 |
+| `promotion_by_field` | Counts of claims, groups, pairs and rejection reasons for each field |
+| `unverified_total` | Current source claims from that snapshot outside the qualified facts’ supporting evidence |
 | `targets` | Distinct enabled venue identities |
 | `pages_fetched` | Completed, successful, nonempty body transfers |
 | `claims_new` | Distinct claims counted by receipt creation time |
@@ -237,10 +242,35 @@ own timestamped events. A missing Tavily bucket is zero. A nonzero bucket
 without a pre-cutoff observation leaves that date retryable. Unreadable
 state can delay an affected date while later dates close independently.
 A recovered older date may appear last in the file. Historical observations
-without the extended inventory still close using the original fields, and
-pending appends of either format recover in place. Each emitted line stays
-byte-identical on subsequent runs. Dates before metrics initialization are
-outside the report.
+close using the fields they recorded, and pending appends in any supported
+format recover in place, including partial writes. Legacy lines omit
+`seed_tavily_calls`. Both later formats include it, and only the newest adds
+promotion diagnostics. Each emitted line stays byte-identical on subsequent
+runs. Dates before metrics initialization are outside the report.
+
+The promotion counters come from the same reconciled collector snapshot at the
+saved pre-cutoff observation. Assessment uses the current active venue inventory
+and authorization. If assessment is unavailable, metrics retains the last valid
+observation. A positive `new_candidates_if_promoted` shows proposals awaiting
+persistence by a default web run. For a current breakdown of claim exclusions,
+eligible value groups and independence vetoes, run
+`python3 -m hanset_active collect backfill --dry-run`.
+[How to read the dry run](SOURCE_CLAIM_PROMOTION.md#commands-and-persistence)
+
+Use this table for the saved daily observation or the current dry run. Field
+counts appear in `promotion_by_field` and `by_field`, respectively.
+
+| Observed diagnostic | Interpretation |
+| --- | --- |
+| `claims_assessed == 0` | No input was assessed for this field. |
+| `claims_assessed > 0`, `claims_eligible == 0` | Every assessed claim failed eligibility. Inspect `claim_exclusions`. |
+| `value_group_rejections.no_eligible_claims > 0` | Normalizable values lack eligible supporting claims. |
+| `value_group_rejections.one_eligible_claim > 0` | A single eligible claim lacks qualifying official evidence. |
+| `value_group_rejections.no_independent_pair > 0` | Multiple eligible claims failed to establish independence. |
+| `pairs_rejected > 0` | Inspect `pair_vetoes` for shared sources or other relationship failures. |
+| `promotion_policy_absent == 1` | The missing policy prevents reviewed official-source qualification. |
+| `new_candidates_if_promoted > 0` | Current proposals await persistence. |
+| Daily `fact_candidates_total > 0`, `facts_total == 0` | Candidates are stored and no internal facts currently qualify. |
 
 ## Reading reports
 
@@ -256,6 +286,10 @@ coverage; `inaccessible` means all attempted source pages were blocked;
 `conflict` requires review of different facts from distinct source URLs.
 An open gap still lacks sufficient evidence or exhausted coverage. Third-party
 claims do not fill gaps. Historical values are kept in `field_changes`.
+In `active/active.sqlite3`, `confirmations` records distinct fact observations
+that repeat a venue field version's value. Each row links the repeat observation
+to its field version and stores the observation time. Replaying an observation
+uses its original link, including after a newer field version is recorded.
 
 `duplicate_check.total` must be zero. A positive value requires investigating
 the reported table's natural keys before using exports. `structure_alerts`

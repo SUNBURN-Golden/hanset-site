@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from hanset_active.db import deterministic_id
 from hanset_active.venues import (seed, is_article_title, is_listing_url, is_new, upsert_venue, apply_observation,
                                   normalize_name)
 from hanset_active.labeling import store_observation
@@ -132,3 +133,40 @@ def test_listing_site_page_is_never_a_venue(bot):
     assert upsert_venue(bot.db, 'Example Sauna Stay', website='https://www.airbnb.example.travelmyth.com/x') is None
     assert upsert_venue(bot.db, 'Example Sauna Stay', website='https://www.airbnb.fr/x/stays/sauna') is None
     assert upsert_venue(bot.db, 'Example Sauna Stay', website='https://sauna.example')
+
+
+def test_repeat_observation_confirms_original_version(bot):
+    db = bot.db
+    venue = upsert_venue(db, 'Sample Sauna', website='https://sample.test')
+    other = upsert_venue(db, 'Other Sauna')
+    key = db.execute('SELECT venue_key FROM venues WHERE venue_id=?', (venue,)).fetchone()[0]
+
+    def observe(path, price=25000, source_type='own_site'):
+        return store_observation(db, key, extract(f'Day pass {price} KRW')[0],
+                                 source_url='https://sample.test/' + path, source_type=source_type,
+                                 clock=bot.clock)
+
+    original = observe('price')
+    version = apply_observation(db, venue, original, clock=bot.clock)
+    bot.clock.sleep(60)
+    repeat = observe('price-detail')
+    third_party = observe('review', source_type='third_party')
+    observed_at = db.execute('SELECT observed_at FROM observations WHERE obs_id=?', (repeat,)).fetchone()[0]
+    bot.clock.sleep(60)
+    with pytest.raises(ValueError, match='belongs to another venue'):
+        apply_observation(db, other, repeat, clock=bot.clock)
+    for observation in (repeat, original, repeat):
+        assert apply_observation(db, venue, observation, clock=bot.clock) == version
+    assert apply_observation(db, venue, third_party, clock=bot.clock) is None
+    assert db.execute('SELECT count(*) FROM venue_fields').fetchone()[0] == 1
+    assert db.execute('SELECT count(*) FROM field_changes').fetchone()[0] == 0
+    confirmations = [tuple(row) for row in db.execute('SELECT * FROM confirmations')]
+    assert confirmations == [(deterministic_id('confirmation', version, repeat), version, repeat, observed_at)]
+
+    changed = apply_observation(db, venue, observe('price', 27000), clock=bot.clock)
+    assert changed != version
+    assert apply_observation(db, venue, repeat, clock=bot.clock) == version
+    assert db.execute('SELECT vf_id FROM venue_fields WHERE valid_to IS NULL').fetchone()[0] == changed
+    assert db.execute('SELECT count(*) FROM venue_fields').fetchone()[0] == 2
+    assert db.execute('SELECT count(*) FROM field_changes').fetchone()[0] == 1
+    assert [tuple(row) for row in db.execute('SELECT * FROM confirmations')] == confirmations

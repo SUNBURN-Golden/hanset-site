@@ -12,10 +12,12 @@ import pytest
 
 from hanset_active.collect import CollectError
 from hanset_active.collect.config import CollectSettings
+from hanset_active.collect.ground import FIELDS
+from hanset_active.collect.promotion import assess
 from hanset_active.collect.promotion_policy import load_policy
 from hanset_active.collect.promotion_ops import run_backfill
 from hanset_active.collect.service import run_promote, run_report, run_status, run_web
-from hanset_active.collect.store import connect, digest, record
+from hanset_active.collect.store import connect, digest, read_claims, record
 from hanset_active.db import connect as active_connect
 from hanset_active.util.timeutil import FakeClock
 from tests.active_bot.test_collect_provenance import OLD_SCHEMA
@@ -264,6 +266,14 @@ def test_legacy_readonly_migration_and_nulls_untouched(setup):
     agreement = run_web(settings, clock=clock, testing=True)
     assert agreement['promotion'] == {'reason': 'ok', 'changed_candidates': 0}
     add(settings, C, value={**HOURS, 'hours': '10:00-18:00'})
+    dry = run_backfill(settings, clock=clock, testing=True)
+    hours = dry['by_field']['hours']
+    assert hours['claims_assessed'] == 3 and hours['claims_eligible'] == 2
+    assert hours['claim_exclusions'] == {'legacy_provenance_unrecorded': 1}
+    assert hours['qualifier_groups_assessed'] == hours['conflict_groups'] == 1
+    assert hours['value_groups_assessed'] == hours['value_groups_without_candidate'] == 2
+    assert hours['value_group_reasons'] == {'one_eligible_claim': 2}
+    assert hours['pairs_assessed'] == 0
     promoted = run_promote(settings, policy_path=path, clock=clock)
     assert promoted['fact_candidates'] == [] and promoted['conflicts'][0]['state'] == '확인 필요'
     db = connect(settings.data_dir)
@@ -321,8 +331,6 @@ def test_invalid_values_and_all_invalid_dates_remain_visible(setup):
 def test_order_determinism_and_model_network_boundary(setup, monkeypatch):
     import socket
     from hanset_active.collect import service
-    from hanset_active.collect.promotion import assess
-    from hanset_active.collect.store import read_claims
     settings, clock = setup
     add(settings, A)
     add(settings, B)
@@ -530,10 +538,17 @@ def test_already_complete_web_recovers_agreement_and_newer_conflict(setup, monke
     def web():
         return run_web(settings, clock=clock, qwen_session=answer, testing=True)
 
-    assert run_backfill(settings, clock=clock, testing=True) == {
+    dry = run_backfill(settings, clock=clock, testing=True)
+    hours = dry.pop('by_field')['hours']
+    assert dry == {
         'state': 'ok', 'reason': 'ok', 'dry_run': True, 'warning': 'promotion_policy_absent',
-        'claims_assessed': 2, 'new_candidates': 1, 'changed_candidates': 0,
+        'top_rejection_reasons': [], 'claims_assessed': 2, 'claims_eligible': 2, 'new_candidates': 1, 'changed_candidates': 0,
         'fact_candidates_total': 1, 'conflict_groups': 0, 'facts_total': 0, 'exclusions': {}}
+    assert hours == {'claims_assessed': 2, 'claims_eligible': 2, 'qualifier_groups_assessed': 1,
+                     'conflict_groups': 0, 'value_groups_assessed': 1, 'value_groups_without_candidate': 0,
+                     'value_groups_without_official_source': 1, 'pairs_assessed': 1, 'pairs_rejected': 0,
+                     'independent_pairs': 1, 'claim_exclusions': {}, 'value_group_reasons': {},
+                     'value_group_rejections': {}, 'pair_vetoes': {}}
     first = {'reason': 'ok', 'changed_candidates': 1, 'warning': 'promotion_policy_absent'}
     assert web()['promotion'] == first
     assert run_status(settings, clock=clock)['promotion'] == first
@@ -601,10 +616,23 @@ def test_web_checks_current_official_binding_without_relabeling_or_using_adhoc_t
                                                          'quote': 'Sample evidence', 'rule_id': 'sample.v1'}],
                source_type='own_site', requested_url=A, final_url=A, domains=target['domains'],
                authorization=source_authorization(target, A, testing=True), testing=True)
+    missing = run_backfill(settings, clock=clock, testing=True)
+    assert missing['warning'] == 'promotion_policy_absent'
+    assert missing['new_candidates'] == missing['facts_total'] == 0
+    assert missing['by_field']['hours']['value_group_rejections'] == {'one_eligible_claim': 1}
     (default.parent / 'promotion_policy.json').write_bytes(policy(settings, approval(A)).read_bytes())
     monkeypatch.setattr('hanset_active.collect.service.Fetcher.fetch', lambda self, url, **kwargs:
                         FetchResult(url, 'forbidden', status=403))
+    dry = run_backfill(settings, clock=clock, testing=True)
+    assert dry['new_candidates'] == dry['facts_total'] == 1
+    hours = dry['by_field']['hours']
+    assert hours['value_groups_without_official_source'] == hours['value_groups_without_candidate'] == 0
+    assert hours['value_group_reasons'] == {'one_eligible_claim': 1}
+    assert hours['value_group_rejections'] == {} and dry['top_rejection_reasons'] == []
     assert run_web(settings, clock=clock, testing=True)['promotion'] == {'reason': 'ok', 'changed_candidates': 1}
+    report = run_report(settings, clock=clock, testing=True)
+    fact, = report['facts']
+    assert fact['qualification_basis'] == 'official' and report['auto_publish_to_site'] is False
     before = persisted(settings)
     adhoc = default.with_name('adhoc.json')
     adhoc.write_text('{"schema_version": 1, "targets": []}')
@@ -622,7 +650,6 @@ def test_web_checks_current_official_binding_without_relabeling_or_using_adhoc_t
 def test_rules_only_claim_requires_model_confirmation(setup):
     from hanset_active.collect.normalize import normalize_value
     from hanset_active.collect.promotion import _eligibility
-    from hanset_active.collect.store import read_claims
 
     settings, _ = setup
     add(settings, A)
@@ -637,3 +664,69 @@ def test_rules_only_claim_requires_model_confirmation(setup):
     assert 'model_confirmation_required' in reasons
     _, confirmed = _eligibility({**claim, 'model_confirmed': True}, loaded)
     assert 'model_confirmation_required' not in confirmed
+
+
+@pytest.mark.parametrize('reason,changes,approvals', [
+    ('superseded_evidence', {'superseded': True}, []),
+    ('model_confirmation_required', {'model_confirmed': False}, []),
+    ('claim_not_internal_source', {'status': 'unknown'}, []),
+    ('unresolved_venue', {'venue_id': 'unknown'}, []),
+    ('venue_approval_mismatch', {}, [approval(A, venue_key='other')]),
+    ('legacy_provenance_unrecorded', {'evidence_role': None}, []),
+    ('provenance_invalid', {'verbatim_source': 0}, []),
+    ('source_not_approved', {}, []),
+    ('source_binding_changed', {'binding_current': 0}, []),
+    ('ambiguous_source_approval', {}, [approval(A), approval(A)]),
+    ('source_approval_identity_mismatch', {'requested_url': B}, [approval(A)]),
+    ('invalid_source_url', {'source_url': 'invalid'}, []),
+    ('source_domain_unreviewed', {'final_url': 'https://review.xyz/hours'}, []),
+    ('source_origin_ambiguous', {}, [approval(A + '/a', group='first'), approval(A + '/b', group='second')]),
+    ('unsafe_evidence', {'quote': '[redacted]'}, []),
+    ('unsupported_or_ambiguous_value', {'value': {}}, []),
+    ('ambiguous_midnight_range', {'value': {**HOURS, 'hours': '00:00-00:00'}}, []),
+])
+def test_diagnostic_exclusions(setup, reason, changes, approvals):
+    settings, clock = setup
+    add(settings, A)
+    with closing(connect(settings.data_dir)) as db:
+        claim, = read_claims(db)
+    reviewed = load_policy(policy(settings, *approvals), today=clock.now().date())
+    result = assess([{**claim, **changes}], [], reviewed, now=clock.now(), testing=True,
+                    authorization=None if reason == 'source_not_approved' else [], include_diagnostics=True)
+    hours = result['by_field']['hours']
+    assert hours['claims_assessed'] == 1 and hours['claims_eligible'] == 0
+    assert hours['claim_exclusions'] == result['eligibility_reason_counts'] == {reason: 1}
+
+
+@pytest.mark.parametrize('field', sorted(FIELDS | {'historical'}))
+def test_diagnostic_inventory_and_overlapping_exclusions(setup, field):
+    settings, clock = setup
+    add(settings, A, disposition='rules_only')
+    with closing(connect(settings.data_dir)) as db:
+        claim, = read_claims(db)
+    result = assess([{**claim, 'field': field, 'binding_current': 0}], [], load_policy(),
+                    now=clock.now(), authorization=[], include_diagnostics=True)
+    fields = result['by_field']
+    assert fields.keys() == FIELDS | {'other'}
+    counts = fields[field if field in FIELDS else 'other']
+    assert counts['claims_assessed'] == 1 and counts['claims_eligible'] == 0
+    assert counts['claim_exclusions']['model_confirmation_required'] == 1
+    assert counts['claim_exclusions']['source_binding_changed'] == 1
+    if field not in FIELDS:
+        assert counts['claim_exclusions']['unsupported_or_ambiguous_value'] == 1
+
+
+def test_diagnostics_do_not_change_assessment(setup):
+    settings, clock = setup
+    add(settings, A)
+    add(settings, B)
+    add(settings, C, value={**HOURS, 'hours': '10:00-18:00'})
+    with closing(connect(settings.data_dir)) as db:
+        claims = read_claims(db)
+    args = (claims, [], load_policy())
+    baseline = assess(*args, now=clock.now(), authorization=[], testing=True)
+    detailed = assess(*args, now=clock.now(), authorization=[], testing=True, include_diagnostics=True)
+    counts = detailed.pop('by_field')['hours']
+    assert detailed == baseline
+    assert counts['conflict_groups'] == counts['independent_pairs'] == len(baseline['fact_candidates']) == 1
+    assert counts['value_group_rejections'] == {'one_eligible_claim': 1}

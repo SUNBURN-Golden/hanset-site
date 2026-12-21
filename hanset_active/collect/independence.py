@@ -149,18 +149,28 @@ class Independence:
 
     @staticmethod
     def pair(left, right):
-        """Hashes, redirects and known relationships can rule out agreement."""
-        if left['source_kind'] == right['source_kind'] == 'instagram':
-            return None
+        return Independence.evaluate_pair(left, right)[0]
+
+    @staticmethod
+    def evaluate_pair(left, right):
+        """Return the original rationale or all applicable vetoes for an eligible pair."""
         a, b = left['source_relationships'], right['source_relationships']
-        if (set(a['urls']).intersection(b['urls']) or a['origins'] & b['origins']
-                or a['owners'] & b['owners']):
-            return None
+        vetoes = []
+        if left['source_kind'] == right['source_kind'] == 'instagram':
+            vetoes.append('no_web_source')
+        if set(a['urls']).intersection(b['urls']):
+            vetoes.append('shared_endpoint')
+        if a['owners'] & b['owners']:
+            vetoes.append('shared_owner')
+        if a['origins'] & b['origins']:
+            vetoes.append('shared_document_origin')
         if any(_covers(first, second) or _covers(second, first)
                for first, second in product(a['domains'], b['domains'])):
-            return None
+            vetoes.append('overlapping_domain')
         if left.get('content_hash') and left['content_hash'] == right.get('content_hash'):
-            return None
+            vetoes.append('same_content_hash')
+        if vetoes:
+            return None, vetoes
         approvals = sorted((item['approval'] for item in (left, right) if item['approval']),
                            key=lambda row: row['source_url'])
         return {'claim_ids': sorted([left['claim_id'], right['claim_id']]),
@@ -170,4 +180,4 @@ class Independence:
                     for row in approvals],
                 'registrable_domains': sorted(a['domains'] | b['domains']),
                 'document_origin_groups': sorted(a['origins'] | b['origins']),
-                'web_source_required': True}
+                'web_source_required': True}, []

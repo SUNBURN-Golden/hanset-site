@@ -1,7 +1,6 @@
 """Counts-only policy, promotion, and reconciliation diagnostics. No writes."""
 from collections import Counter, defaultdict
 from contextlib import closing
-from itertools import combinations
 from pathlib import Path
 import sqlite3
 from time import monotonic
@@ -10,14 +9,12 @@ from hanset_active.util.timeutil import Clock, kst_now
 
 from . import CollectError
 from .diagnostic_db import ledger
-from .ground import FIELDS, offline_diagnostics
-from .independence import Independence
-from .normalize import stable_json
+from .ground import offline_diagnostics
 from .official_review import OfficialReview, direct_evidence, public_evidence
 from .plan import identity
-from .promotion import assess
+from .promotion import assess, diagnostic_field
 from .promotion_ops import automatic_policy, current_inventory, snapshot_assessment_inputs
-from .promotion_policy import PolicyInvalid, approval_for, load_policy
+from .promotion_policy import PolicyInvalid, load_policy
 from .store import read_claims, stored_candidates
 
 _COUNTS = ('claims_assessed', 'claims_eligible', 'eligible_value_groups',
@@ -80,28 +77,6 @@ def audit_approvals(approvals, review):
             'duplicate_urls': sum(n > 1 for n in urls.values())}, current
 
 
-def _field(row):
-    return row['field'] if row['field'] in FIELDS else 'other'
-
-
-def _vetoes(left, right):
-    """Explain rejected pairs only. The assessor is authoritative for passage."""
-    a, b = left['source_relationships'], right['source_relationships']
-    if left['source_kind'] == right['source_kind'] == 'instagram':
-        yield 'no_web_source'
-    if set(a['urls']).intersection(b['urls']):
-        yield 'shared_endpoint'
-    if a['owners'] & b['owners']:
-        yield 'shared_owner'
-    if a['origins'] & b['origins']:
-        yield 'shared_document_origin'
-    if any(x == y or x.endswith('.' + y) or y.endswith('.' + x)
-           for x in a['domains'] for y in b['domains']):
-        yield 'overlapping_domain'
-    if left.get('content_hash') and left['content_hash'] == right.get('content_hash'):
-        yield 'same_content_hash'
-
-
 def _backlog(claim, review):
     if claim['receipt_disposition'] in ('applied', 'empty_extraction'):
         return 'completed_mismatch'
@@ -118,35 +93,29 @@ def _backlog(claim, review):
     return 'review_required'
 
 
-def _summary(report, policy, review, approved_urls, now, testing):
+def _summary(report, review, approved_urls, now):
     fields = defaultdict(lambda: Counter(dict.fromkeys(_COUNTS, 0)))
-    exclusions, vetoes = defaultdict(Counter), defaultdict(Counter)
-    groups = defaultdict(list)
-    relationships = Independence(policy, targets=review.targets.values(),
-                                 venues=review.venues.values(), testing=testing)
+    for field, counts in report['by_field'].items():
+        if not counts['claims_assessed']:
+            continue
+        metrics = fields[field]
+        for key in ('claims_assessed', 'claims_eligible', 'pairs_assessed', 'independent_pairs',
+                    'pairs_rejected', 'conflict_groups'):
+            metrics[key] = counts[key]
+        volume = counts['value_group_reasons']
+        metrics['eligible_value_groups'] = counts['value_groups_assessed'] - volume.get('no_eligible_claims', 0)
+        metrics['multiple_evidence_groups'] = counts['value_groups_assessed'] - sum(volume.values())
     backlog, receipts, strict = Counter(), Counter(), Counter()
     by_id = {row['claim_id']: row for row in report['claims']}
     for row in report['claims']:
-        field = _field(row)
-        metrics = fields[field]
-        metrics['claims_assessed'] += 1
-        exclusions[field].update(row['eligibility_reasons'])
         if row['extraction_method'] == 'rules' and not row['model_confirmed']:
             backlog[_backlog(row, review)] += 1
             state = row['receipt_disposition']
             receipts[state if state in ('applied', 'empty_extraction', 'rules_only') else 'other'] += 1
-        if not row['promotion_eligible']:
-            continue
-        metrics['claims_eligible'] += 1
-        norm = row['normalization']
-        key = identity(row), field, stable_json(norm['qualifiers']), norm['comparison_key']
-        groups[key].append(row)
 
-    accepted = set()
     for candidate in report['fact_candidates']:
-        metrics = fields[_field(candidate)]
+        metrics = fields[diagnostic_field(candidate['field'])]
         metrics['fact_candidates'] += 1
-        accepted.update(tuple(sorted(pair['claim_ids'])) for pair in candidate['independence_rationale'])
         # Keep legacy internal corroboration separate from the stricter
         # official-web preview. Neither count grants publication rights.
         basis = candidate['qualification_basis']
@@ -167,31 +136,12 @@ def _summary(report, policy, review, approved_urls, now, testing):
             strict['evidence_hold' if candidate['review_state'] == 'evidence_hold'
                    else 'needs_confirmation'] += 1
 
-    for row in report['conflicts']:
-        fields[_field(row)]['conflict_groups'] += 1
-    for (_, field, _, _), rows in groups.items():
-        metrics = fields[field]
-        metrics['eligible_value_groups'] += 1
-        if len(rows) < 2:
-            continue
-        metrics['multiple_evidence_groups'] += 1
-        for row in rows:
-            approved, _ = approval_for(row, policy)
-            row['source_relationships'], _ = relationships.describe(row, approved)
-        for a, b in combinations(rows, 2):
-            metrics['pairs_assessed'] += 1
-            if tuple(sorted((a['claim_id'], b['claim_id']))) in accepted:
-                metrics['independent_pairs'] += 1
-            else:
-                metrics['pairs_rejected'] += 1
-                vetoes[field].update(list(_vetoes(a, b)) or ['other'])
-
     totals = Counter(dict.fromkeys(_COUNTS, 0))
     for counts in fields.values():
         totals.update(counts)
     return {'totals': totals, 'exclusions': report['eligibility_reason_counts'],
-            'by_field': {field: {**fields[field], 'exclusions': exclusions[field],
-                                 'pair_vetoes': vetoes[field]} for field in sorted(fields)},
+            'by_field': {field: {**fields[field], 'exclusions': report['by_field'][field]['claim_exclusions'],
+                                 'pair_vetoes': report['by_field'][field]['pair_vetoes']} for field in sorted(fields)},
             'official_review': strict, 'unconfirmed_rules': sum(backlog.values()),
             'rules_backlog': backlog, 'rules_receipt_status': receipts}
 
@@ -244,8 +194,8 @@ def diagnose(settings, *, policy_path=None, audit_only=False, clock=None, testin
                 result.update(state='error', reason='policy_review_required')
             return result
         report = assess(claims, stored, policy, now=now, authorization=inventory['authorization'],
-                        venues=inventory['recorded_venues'], testing=testing)
-        return {**result, **_summary(report, policy, review, approved, now, testing),
+                        venues=inventory['recorded_venues'], testing=testing, include_diagnostics=True)
+        return {**result, **_summary(report, review, approved, now),
                 'confirmations': _same_value(settings)}
     except PolicyInvalid as error:
         return {**base, 'state': 'error', 'reason': error.reason, 'detail': error.detail}

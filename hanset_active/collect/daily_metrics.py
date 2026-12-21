@@ -15,17 +15,20 @@ from . import CollectError
 from .handoff import Outbox, kst_timestamp
 from .plan import identity
 from .private_io import Busy, json_bytes, lock, read, read_json, replace, sync_directory
-from .promotion import assess
-from .promotion_ops import automatic_policy, current_inventory, snapshot_assessment_inputs
+from .promotion import DIAGNOSTIC_FIELDS, FIELD_COUNTS, FIELD_REASONS, assess
+from .promotion_ops import POLICY_ABSENT, automatic_policy, current_inventory, snapshot_assessment_inputs
 from .runtime import PROVIDERS
-from .store import connect_readonly, read_claims
+from .store import connect_readonly, read_claims, stored_candidates
 
 CLOSE = time(23, 30)
 LEGACY_PROVIDERS = ('deepseek', 'qwen')
 LEGACY_INVENTORY = {'seeds_total', 'targets', 'facts_total', 'unverified_total', 'tavily_used'}
-INVENTORY = LEGACY_INVENTORY | {'seed_domains_total', 'seed_venues_total', 'fact_candidates_total'}
+PRE_PROMOTION_INVENTORY = LEGACY_INVENTORY | {'seed_domains_total', 'seed_venues_total', 'fact_candidates_total'}
+INVENTORY = PRE_PROMOTION_INVENTORY | {'claims_assessed_total', 'claims_eligible_total', 'new_candidates_if_promoted',
+                                     'promotion_policy_absent', 'promotion_by_field'}
 EVENTS = {'date', 'provider_calls', 'seeds_new', 'pages_fetched', 'claims_new', 'deploys', 'deploy_failures'}
 LEGACY_KEYS = LEGACY_INVENTORY | EVENTS
+PRE_PROMOTION_KEYS = PRE_PROMOTION_INVENTORY | EVENTS | {'seed_tavily_calls'}
 KEYS = INVENTORY | EVENTS | {'seed_tavily_calls'}
 SOURCE_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error, CollectError, BudgetUnavailable)
 
@@ -82,6 +85,33 @@ def frozen_seed_total(db, table):
 
 def counts_valid(row, keys):
     return all(type(row[key]) is int and row[key] >= 0 for key in keys)
+
+
+def field_valid(counts):
+    if (not isinstance(counts, dict) or counts.keys() != FIELD_COUNTS | FIELD_REASONS.keys()
+            or not counts_valid(counts, FIELD_COUNTS)):
+        return False
+    for key, allowed in FIELD_REASONS.items():
+        reasons = counts[key]
+        if not isinstance(reasons, dict) or not reasons.keys() <= allowed or not counts_valid(reasons, reasons):
+            return False
+    return (counts['claims_eligible'] <= counts['claims_assessed']
+            and counts['independent_pairs'] + counts['pairs_rejected'] == counts['pairs_assessed']
+            and sum(counts['value_group_rejections'].values()) == counts['value_groups_without_candidate']
+            <= counts['value_groups_assessed'])
+
+
+def metrics_valid(row, keys):
+    if not counts_valid(row, keys - {'promotion_by_field'}):
+        return False
+    if 'promotion_by_field' not in keys:
+        return True
+    fields = row['promotion_by_field']
+    return (row['promotion_policy_absent'] in (0, 1)
+            and isinstance(fields, dict) and fields.keys() == DIAGNOSTIC_FIELDS
+            and all(field_valid(counts) for counts in fields.values())
+            and all(row[key + '_total'] == sum(counts[key] for counts in fields.values())
+                    for key in ('claims_assessed', 'claims_eligible')))
 
 
 class DailyMetrics:
@@ -185,10 +215,11 @@ class DailyMetrics:
             if assembled['db_status'] == 'ok':
                 inputs = snapshot_assessment_inputs(claims, assembled, clock=self.clock, testing=self.testing)
             observed = read_claims(claims)
-            candidates = (claims.execute('SELECT count(*) FROM fact_candidates').fetchone()[0]
-                          if has_table(claims, 'fact_candidates') else 0)
-        policy, _ = automatic_policy(self.settings, today=day)
-        facts = assess(observed, [], policy, now=now, **inputs)['facts']
+            existing = stored_candidates(claims)
+        policy, warning = automatic_policy(self.settings, today=day)
+        assessment = assess(observed, existing, policy, now=now, include_diagnostics=True, **inputs)
+        facts = assessment['facts']
+        persisted = {row['candidate_id'] for row in existing}
         with ledger(self.active_path) as active:
             seeds = (active.execute('SELECT count(DISTINCT id) FROM seed_candidates').fetchone()[0]
                      if has_table(active, 'seed_candidates') else 0)
@@ -204,7 +235,13 @@ class DailyMetrics:
                 'targets': len({identity(row) for row in assembled['authorization']}),
                 'facts_total': len(facts), 'unverified_total': len(unverified), 'tavily_used': tavily,
                 'seed_domains_total': seed_domains, 'seed_venues_total': seed_venues,
-                'fact_candidates_total': candidates,
+                'fact_candidates_total': len(existing),
+                'promotion_policy_absent': int(warning.get('warning') == POLICY_ABSENT),
+                'promotion_by_field': assessment['by_field'],
+                'claims_assessed_total': len(assessment['claims']),
+                'claims_eligible_total': sum(row['promotion_eligible'] for row in assessment['claims']),
+                'new_candidates_if_promoted': sum(row['candidate_id'] not in persisted
+                                                  for row in assessment['fact_candidates']),
             }))
 
     def _observation(self, day, first):
@@ -215,7 +252,8 @@ class DailyMetrics:
                 taken_at = kst_timestamp(row['observed_at'])
                 keys = row.keys() - {'observed_at'}
                 if (taken_at.date() != observed_day or taken_at >= cutoff(observed_day)
-                        or keys not in (LEGACY_INVENTORY, INVENTORY) or not counts_valid(row, keys)):
+                        or keys not in (LEGACY_INVENTORY, PRE_PROMOTION_INVENTORY, INVENTORY)
+                        or not metrics_valid(row, keys)):
                     raise ValueError('observation_invalid')
             except FileNotFoundError:
                 continue
@@ -238,7 +276,7 @@ class DailyMetrics:
                 seeds_new = active.execute('''SELECT count(DISTINCT id) FROM seed_candidates
                      WHERE first_seen>=? AND first_seen<?''', bounds).fetchone()[0]
             pages = fetched_pages(active, bounds)
-            if observed.keys() == INVENTORY:
+            if 'fact_candidates_total' in observed:
                 observed['seed_tavily_calls'] = (active.execute("""SELECT count(*) FROM request_log
                     WHERE ts>=? AND ts<? AND kind='api' AND adapter='seeds:tavily'""", bounds).fetchone()[0]
                     if request_log_has(active, 'adapter') else 0)
@@ -264,12 +302,12 @@ class DailyMetrics:
 
     @staticmethod
     def _valid_line(row):
-        return (isinstance(row, dict) and row.keys() in (LEGACY_KEYS, KEYS)
+        return (isinstance(row, dict) and row.keys() in (LEGACY_KEYS, PRE_PROMOTION_KEYS, KEYS)
                 and date.fromisoformat(row['date']).isoformat() == row['date']
                 and isinstance(row['provider_calls'], dict)
                 and set(row['provider_calls']) in (set(PROVIDERS), set(LEGACY_PROVIDERS))
                 and counts_valid(row['provider_calls'], row['provider_calls'])
-                and counts_valid(row, row.keys() - {'date', 'provider_calls'}))
+                and metrics_valid(row, row.keys() - {'date', 'provider_calls'}))
 
     def _recover_append(self):
         try:

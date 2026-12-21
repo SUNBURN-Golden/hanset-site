@@ -217,11 +217,19 @@ including a missing configured override, returns `promotion_policy_invalid`.
 Assessment defers with `promotion_authorization_unavailable` when the current
 target inventory cannot be assembled. An independently supported pending
 candidate has no qualification basis or current fact-support IDs. Daily
-metrics count it in `fact_candidates_total` and exclude it from `facts_total`.
-Web promotion, default reports, backfill, and daily fact counts reconcile
-collection grants against their current inventory in an in-memory copy before
-assessing claims. When stored evidence exists and authorization is unavailable,
-daily metrics defer the observation and retain the last valid counts.
+metrics count persisted candidates, including holds, in `fact_candidates_total`.
+`facts_total` counts currently qualified internal facts. `claims_assessed_total`
+counts current claim rows checked, `claims_eligible_total` counts those that pass
+eligibility, and `new_candidates_if_promoted` counts proposed IDs absent from
+storage. These are point-in-time counts from the same `ig/collector.sqlite3`
+snapshot saved before the 23:30 KST cutoff, using the current venue inventory
+from `active/active.sqlite3`. Active field confirmations are repeat observations
+of an active field version and belong to `active/active.sqlite3`.
+
+Web promotion, default reports, backfill and daily metrics reconcile collection
+grants against the current inventory in an in-memory copy before assessing
+claims. When stored evidence exists and authorization is unavailable, daily
+metrics defer the observation and retain the last valid counts.
 
 Draft an operator policy from the complete local first-party inventory:
 
@@ -249,6 +257,52 @@ leads. It prints counts for claims, new and changed candidates, resulting
 candidate total, conflicts, qualified internal facts, and exclusions. A missing
 collector database yields zero counts. If authorization is unavailable, the
 command returns the diagnostic without an estimate.
+
+Daily `promotion_by_field` and dry-run `by_field` include zero-input fields.
+The inventory covers `hours`, `price_day_pass`, `closures` (including Sunday
+closures), `rapid_cold_plunge`, `drop_in_available`, `sauna_temp_c`,
+`cold_bath_temp_c`, `tattoo_policy`, `foreigner_policy`, `bath_composition`,
+`parking` and `showers`. Historical fields appear under `other` only for
+reporting. Evidence matching still uses the original field names.
+
+For each field, `claims_assessed` counts rows and `claims_eligible` counts rows
+passing all checks. A row can contribute to several `claim_exclusions`, such as
+`model_confirmation_required` and `source_binding_changed`. Reason maps omit
+zero counts. An empty map means no occurrences.
+
+`qualifier_groups_assessed` counts groups of current normalizable evidence
+sharing a venue, field and normalized qualifiers. Multiple values within one
+group add one to `conflict_groups`. Each distinct normalized value contributes
+one to `value_groups_assessed`. The `value_group_reasons` map describes evidence
+volume with `no_eligible_claims` and `one_eligible_claim`. A single qualifying
+official claim produces a candidate and contributes to the latter volume count.
+
+`value_groups_without_official_source` measures gaps in reviewed official
+coverage. Independent agreement can still produce a proposal. The dry-run
+warning `promotion_policy_absent` sets the corresponding daily flag to 1 and
+means the default policy cannot supply official approvals.
+
+`value_groups_without_candidate` counts groups without a current proposal.
+Each has exactly one entry in `value_group_rejections` based on eligible
+claim count — `no_eligible_claims` for zero, `one_eligible_claim` for one or
+`no_independent_pair` for two or more. A proposed candidate still counts
+when in conflict or awaiting confirmation. A stored hold alone cannot satisfy
+the group. Dry-run `new_candidates` corresponds to daily
+`new_candidates_if_promoted`.
+
+`pairs_assessed` counts eligible pairs within each value group. Each pair adds
+one to either `independent_pairs` or `pairs_rejected`. A rejected pair can
+contribute several `pair_vetoes` — `no_web_source`, `shared_endpoint`,
+`shared_owner`, `shared_document_origin`, `overlapping_domain` or
+`same_content_hash`.
+
+The dry run sums positive counts across fields by stage and reason.
+`top_rejection_reasons` lists up to ten entries by descending count, then
+ascending reason code and stage. The stages are `claim` for `claim_exclusions`,
+`value_group` for `value_group_rejections` and `pair` for `pair_vetoes`.
+A successful group contributes no group rejection. Its excluded claims and
+vetoed pairs still count at their respective stages. The field maps retain all
+reasons. [Operator interpretation](RUNBOOK.md#cron)
 
 Both write paths hold the existing collector `daemon.lock` and assess and
 persist candidates and links in one SQLite write transaction. A failed write
