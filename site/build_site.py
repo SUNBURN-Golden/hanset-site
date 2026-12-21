@@ -162,7 +162,7 @@ def _is_confirmed(val):
                 not re.match(r"^not confirmed(?: yet\b|\s*\(|\.?$)|^확인 중", val.strip(), re.I) and
                 val.strip().lower() != "not stated for non-guests.")
 
-def fchk(v, today):
+def fchk(v, today, *, pending=None):
     d = FOREIGNER.get(v["slug"], {})
     keys = SAUNA_PKG_KEYS if (v["kind_key"] == "sauna" and "public_access" in d) else FCHK_KEYS
     rows = []
@@ -170,7 +170,13 @@ def fchk(v, today):
         value = d.get(key, "")
         parts = venue_field_parts(v, key, value, today, visitor=True) if _is_confirmed(value) else []
         cell = f'<td>{field_parts_html(parts)}</td>' if parts else '<td class="unk">Not confirmed</td>'
-        rows.append(f'<tr><th>{E(label)}</th>{cell}</tr>')
+        row = f'<tr><th>{E(label)}</th>{cell}</tr>'
+        if pending is not None and (not parts or all(text.startswith("Not confirmed") for text, _ in parts)):
+            pending.append((label, row))
+        else:
+            rows.append(row)
+    if not rows:
+        return ""
     return f'<h2>Foreigner &amp; visitor access checklist</h2><table class="facts"><tbody>{"".join(rows)}</tbody></table>'
 
 GUIDES = [  # (slug, title, description); page bodies are built in guides()
@@ -488,10 +494,64 @@ def venue_media(v):
     return '<div class="card-image card-placeholder" aria-hidden="true"></div>'
 
 
+ARTICLE_IMAGE = re.compile(r"Image: (/assets/img/magazine/[\w.-]+) \| (.+)")
+DEFAULT_IMAGE = "/assets/img/og-image.png"
+
+
+def social_metadata(path, title, *, venue=None, article=None, listing=None):
+    """Only include fields visible to visitors. No source or contact records."""
+    url = SITE_URL + path
+    publisher = {"@type": "Organization", "name": BRAND_EN, "url": SITE_URL + "/"}
+    image, alt = DEFAULT_IMAGE, "HANSET - hand-drawn floor plan of a CrossFit box"
+    parent = None
+    if path == "/":
+        item = {"@type": "WebSite", "name": BRAND_EN, "url": url, "publisher": publisher}
+    elif listing is not None:
+        item = {"@type": "ItemList", "url": url, "itemListElement": [
+            {"@type": "ListItem", "position": i, "url": f'{SITE_URL}/finder/{v["slug"]}/'}
+            for i, v in enumerate(listing, 1)]}
+    elif venue is not None:
+        item = {"@type": "Place", "name": title, "url": url}
+        parent = (FINDER_LABEL, "/finder/")
+        sketch = venue_image_path(venue)
+        if sketch:
+            image, alt = "/assets/venue-sketch/" + sketch.name, title
+    elif article is not None:
+        for block in re.split(r"\n\s*\n", article["본문"]):
+            match = ARTICLE_IMAGE.fullmatch(block.strip())
+            if match and (ROOT / "static" / match[1].removeprefix("/assets/")).is_file():
+                image, alt = match.groups()
+                break
+        item = {"@type": "Article", "headline": title, "url": url, "image": SITE_URL + image,
+                "datePublished": article["date"], "dateModified": article.get("modified", article["date"]),
+                "publisher": publisher}
+        parent = ("Magazine", "/magazine/")
+    else:
+        item = {"@type": "WebPage", "name": title, "url": url}
+    nodes = [item]
+    if parent:
+        nodes.append({"@type": "BreadcrumbList", "itemListElement": [
+            {"@type": "ListItem", "position": i, "name": name, "item": SITE_URL + route}
+            for i, (name, route) in enumerate(((BRAND_EN, "/"), parent, (title, path)), 1)]})
+    tags = [f'<meta property="og:image" content="{E(SITE_URL + image)}">',
+            f'<meta property="og:image:alt" content="{E(alt)}">']
+    if image == DEFAULT_IMAGE:
+        tags.append('<meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">')
+    if article is not None:
+        tags.append(f'<meta property="article:published_time" content="{E(item["datePublished"])}">')
+    for node in nodes:
+        # Script data is raw text in HTML. Escape '<' even within JSON strings.
+        encoded = json.dumps({"@context": "https://schema.org", **node}, ensure_ascii=False,
+                             separators=(",", ":"), allow_nan=False).replace("<", r"\u003c")
+        tags.append(f'<script type="application/ld+json">{encoded}</script>')
+    return "".join(tags)
+
+
 class Site:
     def __init__(self, today, release, *, pretendard=False):
         self.today, self.release = today, release
         self.pages = {}  # path -> html
+        self.modified = {}  # known content dates only, never the build timestamp
         self.noindex = set()  # pages kept out of canonical/sitemap even in release (e.g. /join/welcome/)
         self.creators = False
         self.feature = None
@@ -506,7 +566,7 @@ class Site:
             self.css = font_faces.encode("utf-8") + self.css
         self.css_version = content_ver(self.css)
 
-    def head(self, title, desc, path, noindex=False):
+    def head(self, title, desc, path, noindex=False, *, venue=None, article=None, listing=None):
         full = title if title.startswith(BRAND_EN) else f"{title} · {BRAND_EN}"
         indexable = self.release and not noindex
         robots = "" if indexable else '<meta name="robots" content="noindex,nofollow">\n'
@@ -515,12 +575,13 @@ class Site:
             f'<link rel="preload" href="/assets/fonts/{pretendard_filename(400)}" as="font" type="font/woff2" crossorigin>'
             if self.pretendard else ""
         )
-        og = (f'<meta property="og:type" content="website"><meta property="og:site_name" content="{BRAND_EN}">'
+        og_type = "article" if article is not None else "website"
+        og = (f'<meta property="og:type" content="{og_type}"><meta property="og:site_name" content="{BRAND_EN}">'
               f'<meta property="og:title" content="{E(full)}"><meta property="og:description" content="{E(desc)}">'
               + (f'<meta property="og:url" content="{SITE_URL}{path}"><meta property="og:locale" content="en_US">'
-                 f'<meta property="og:image" content="{SITE_URL}/assets/img/og-image.png"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">'
-                 f'<meta property="og:image:alt" content="HANSET - hand-drawn floor plan of a CrossFit box">'
                  f'<meta name="twitter:card" content="summary_large_image">' if indexable else ""))
+        if indexable and path != "/404.html":
+            og += social_metadata(path, title, venue=venue, article=article, listing=listing)
         return (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
                 f'<title>{E(full)}</title><meta name="description" content="{E(desc)}">\n{robots}{canon}{og}'
                 f'<meta name="msvalidate.01" content="5986AEB0A3C1E9F1E558DA5CA02E1CE0" /><meta name="theme-color" content="#F5F2EC"><link rel="icon" href="/favicon.svg" type="image/svg+xml">'
@@ -544,11 +605,22 @@ class Site:
                 f'<p>Prices and closing days change. Every entry shows its check date and source. Confirm with the venue before you go.</p>'
                 f'<p>© 2026 {BRAND_EN}</p></div></footer>')
 
-    def add(self, path, title, desc, body, active="", scripts=(), noindex=False):
+    def add(self, path, title, desc, body, active="", scripts=(), noindex=False, *,
+            venue=None, article=None, listing=None):
         if noindex: self.noindex.add(path)
+        dates = []
+        if article is not None:
+            dates.append(ymd(article.get("modified", article["date"])))
+        if venue is not None:
+            dates.extend((venue["last_verified"], venue["price_checked"]))
+            if venue["sunday"] != "unk":
+                dates.append(venue["sunday_evidence"].checked_on)
+            closure = CLOSED_ALL.get(venue["slug"])
+            if closure_is_active(closure, self.today) and venue_closure_applies(venue, closure):
+                dates.append(parse_evidence_date(closure["checked"]))
+        self.modified[path] = max((d for d in dates if d and d <= self.today), default=None)
         sc = "".join(f'<script src="/assets/js/{s}?v={asset_ver("js/"+s)}" defer></script>' for s in scripts)
-        out_path = path
-        self.pages[out_path] = (self.head(title, desc, path, noindex)
+        self.pages[path] = (self.head(title, desc, path, noindex, venue=venue, article=article, listing=listing)
             + (f'<body class="home"><a class="skip" href="#main">Skip to content</a><main id="main" class="wrap">{body}</main>'
                '<footer class="home-footer"><a href="mailto:hanset@soulbound.co.kr">hanset@soulbound.co.kr</a></footer>'
                if active == "home" else f'<body>{self.nav(active)}<main id="main" class="wrap">{body}</main>{self.foot(active)}')
@@ -1151,7 +1223,7 @@ def fact_provenance(v, value, today, *, link_claims=False, publication=None):
         if checked_text != "date not confirmed" or not any(c.lower().startswith("(official page and ") for c in citations):
             status = "Unconfirmed" if evidence_status(v, value) == "unverified" else "Source claim"
             return (f'<small class="fact-source">Venue reply · {E(checked_text)} · {status} · '
-                    f'Public source: {UNKNOWN} {freshness(checked, today)}</small>')
+                    f'Public source pending {freshness(checked, today)}</small>')
     status = evidence_status(v, value)
     label = {"fact": "Official source", "source_claim": "Source claim", "unverified": "Unconfirmed"}[status]
     checked_text, checked = fact_check_date(v, value)
@@ -1162,7 +1234,7 @@ def fact_provenance(v, value, today, *, link_claims=False, publication=None):
             f'{source} {freshness(checked, today)}</small>')
 
 
-def fact_value_html(row, v, today):
+def fact_value_html(row, v, today, *, compact=False):
     key, value = row
     if isinstance(row, SundayStatus):
         _, claims = route_sunday_facts(v["facts"], v["facts_ko"])
@@ -1180,6 +1252,8 @@ def fact_value_html(row, v, today):
     claim_id = VISITOR_FACT_IDS[key] if visitor else "Tip" if key == "Entry restriction" else key
     parts = venue_field_parts(v, claim_id, value, today, visitor=visitor or key == "Entry restriction",
                               sunday_scope=isinstance(row, SundayClaim))
+    if compact and len(parts) > 1:
+        parts = [("Pending official confirmation" if text == UNKNOWN else text, note) for text, note in parts]
     return field_parts_html(parts) if parts else UNKNOWN
 
 
@@ -1264,6 +1338,74 @@ def venue_facts(v, today):
     return '<dl class="card-facts">' + "".join(groups) + '</dl>'
 
 
+def detail_facts(v, today):
+    """Order the existing publication decisions without changing evidence or wording."""
+    groups = dict(fact_groups(v))
+    access = groups["Access / Booking"]
+    rules = groups["Visitor / Tattoo rules"]
+    booking_keys = {"Booking", "Booking method", "Request", "Korean phone number", "Foreign card payment"}
+    fees = {"Full admission rates", "Body scrub (seshin) fee"}
+    admission = [row for row in access + rules if row[0] not in booking_keys | fees]
+    sections = [
+        ("Entry & visitor rules", admission),
+        ("Price", [row for row in access + rules if row[0] in fees]),
+        ("Hours & Closed", groups["Hours & Closed"]),
+        ("Booking", [row for row in access if row[0] in booking_keys]),
+        ("Facilities & temperatures", groups["Facilities & temperatures"]),
+        ("Programs", groups["Programs"]),
+    ]
+    visible, pending, labels = [], [], set()
+    for heading, rows in sections:
+        shown, missing = [], []
+        hours_shown = False
+        if heading == "Price":
+            shown.append(price_html(v, today))
+        for row in rows:
+            value = fact_value_html(row, v, today, compact=True)
+            line = f'<span class="fact-line"><strong>{E(row[0])}:</strong> {value}</span>'
+            if ((value.startswith("Not confirmed") and not value.startswith(UNKNOWN + " · Official page"))
+                    or (isinstance(row, SundayStatus) and v["sunday"] == "unk")):
+                missing.append(line)
+                labels.add(row[0])
+                if row[0] == "Visitor access":
+                    shown.append('<span class="unk">Visitor access pending official confirmation.</span>')
+                elif isinstance(row, SundayStatus):
+                    shown.append('<span class="unk">Sunday opening pending official confirmation.</span>')
+            else:
+                shown.append(line)
+                if row[0].lower().startswith(("hours", "class times", "timetable")):
+                    hours_shown = True
+        if heading == "Hours & Closed" and not hours_shown:
+            shown.insert(0, '<span class="unk">Hours pending official confirmation.</span>')
+        if shown:
+            visible.append(f'<div><h3>{E(heading)}</h3>{"".join(shown)}</div>')
+        if missing:
+            pending.append(f'<div><h3>{E(heading)}</h3>{"".join(missing)}</div>')
+
+    source, missing_rows = [], []
+    for row in route_sunday_facts(v["facts"], v["facts_ko"])[0]:
+        if row[0] == "Operator":
+            continue
+        value = fact_value_html(row, v, today)
+        markup = f'<tr><th>{E(row[0])}</th><td>{value}</td></tr>'
+        if value.startswith("Not confirmed"):
+            missing_rows.append((row[0], markup))
+        else:
+            source.append(markup)
+    checklist = fchk(v, today, pending=missing_rows)
+    if missing_rows:
+        labels.update(label for label, _ in missing_rows)
+        pending.append('<table class="facts"><caption>Source notes and visitor checklist</caption><tbody>'
+                       + "".join(row for _, row in missing_rows) + '</tbody></table>')
+    notes = venue_notes_html(v, "Unconfirmed", "Unconfirmed", v["unverified"], today, unconfirmed=True)
+    extra = ""
+    if pending or notes:
+        count = len(labels) + notes.count("<li>")
+        extra = (f'<details class="pending-facts"><summary>Not yet confirmed ({count})</summary>'
+                 + "".join(pending) + notes + '</details>')
+    return '<div class="glance-grid">' + "".join(visible) + '</div>' + extra, "".join(source), checklist
+
+
 HANGUL = re.compile(r"[\u3131-\u318e\uac00-\ud7a3]")
 
 def en_only(s):
@@ -1310,7 +1452,7 @@ def venue_contents(v, today, *, show_sunday=False):
 def venue_card(v, today):
     checked = v["last_verified"].isoformat() if v["last_verified"] else ""
     attrs = (f'data-slug="{v["slug"]}" data-city="{v["city_key"]}" data-type="{v["kind_key"]}" data-sunday="{v["sunday"]}" data-price="{int(headline_publication(v, today) is not None)}" data-cf="{1 if v["off"]["cf"] else 0}" data-hyrox="{1 if v["off"]["hyrox"] else 0}" data-sub="{v["sub"]}" data-order="{v["order"]}" data-date="{checked}" data-title="{E(v["title"])}" '
-             f'data-name="{E((v["title"] + " " + (v.get("name") or v["title"]) + " " + v["location"] + " " + v["area"] + " " + v["kind"] + " " + v["title_ko"] + " " + v["location_ko"]).lower())}"')
+             f'data-name="{E(search_text(v))}"')
     return f'<article class="card venue-card" {attrs}>{venue_contents(v, today, show_sunday=True)}</article>'
 
 def mini_card(v, today):
@@ -1415,7 +1557,7 @@ def article_html(a):
         if not blk: continue
         m = re.match(r"^Original post: (https://x\.com/\S+)$", blk)
         if m: parts.append(f'<p>Original post: <a href="{E(m.group(1))}" rel="noopener noreferrer">{E(m.group(1).split("//")[1])}</a></p>'); continue
-        m = re.match(r"^Image: (/assets/img/magazine/[\w.-]+) \| (.+)$", blk)
+        m = ARTICLE_IMAGE.fullmatch(blk)
         if m: parts.append(f'<figure class="a-fig"><img src="{E(m.group(1))}" width="960" height="720" loading="lazy" decoding="async" alt="{E(m.group(2))}"></figure>'); continue
         if blk.startswith("Finder: "): parts.append(f'<p><a href="/finder/">{E(blk[8:].strip())}</a></p>'); continue
         parts.append(f'<h2>{E(blk[4:].strip())}</h2>' if blk.startswith("### ") else f"<p>{cite(blk)}</p>")
@@ -1466,7 +1608,9 @@ def build(site, venues, events, today, vevents=(), creators=()):
 </form>
 <p class="count" id="f-count" aria-live="polite">{len(venues)} places</p>
 <div class="grid" id="finder-list">{"".join(venue_card(v, today) for v in ordered)}</div>
-<div class="empty" id="f-empty" hidden><p>Nothing here yet.</p><p class="muted">Try fewer filters. More verified places are on the way.</p><button type="button" class="btn btn-d" data-reset>Start over</button></div>
+<div class="empty" id="f-empty" hidden><p id="f-no-match">No matching places. Try fewer filters.</p>
+<p id="f-no-sunday" hidden>Sunday opening is unverified for these places. Check the venue’s official page before you go.</p>
+<button type="button" class="btn btn-d" data-reset>Start over</button></div>
 <div class="note">"Verified" means we read the info directly on the venue’s official page. "Partly verified" means only some items, like the address. Sunday status uses its own official source and check date on the venue page. "CrossFit affiliate verified" and "HYROX official gym list verified" appear only where we saw the place ourselves in that official page or list on the check date. No mark means still checking.</div>
 <noscript><p class="muted">Filters need JavaScript. The full list still works without it.</p></noscript>'''
     # ---- home: search records stay hidden until a nonblank query.
@@ -1478,7 +1622,7 @@ def build(site, venues, events, today, vevents=(), creators=()):
     body = f'''<div class="home-search"><h1>HANSET, Sweat on Korea</h1>
 <form class="search-form" action="/finder/" role="search"><label class="vh" for="home-q">Where do you want to sweat in Korea?</label>
 <input id="home-q" name="q" type="search" placeholder="Where do you want to sweat in Korea?" autocomplete="off" aria-controls="search-results"></form>
-<div class="home-switch" role="group" aria-label="Browse"><a class="selected" href="/sauna/">Sweat</a><a href="/magazine/">Magazine</a></div>
+<div class="home-switch" role="group" aria-label="Browse"><a class="selected" href="/sauna/">Sweat</a><a id="open-finder" href="finder/">Finder</a><a href="/magazine/">Magazine</a></div>
 <div id="search-results" hidden><p id="search-count" role="status" aria-live="polite"></p><ul class="search-records">{records}</ul></div></div>
 <section class="home-illustrations" aria-labelledby="home-pictures"><h2 id="home-pictures">In pictures</h2>
 <p>Hand-drawn guides for first-timers. Tap to open.</p><ul class="home-ill-list">{illustrations}</ul>
@@ -1496,7 +1640,7 @@ def build(site, venues, events, today, vevents=(), creators=()):
 <p class="lead"><b>{cnt_box}</b> boxes · <b>{cnt_sauna}</b> saunas</p></div>
 <h2 class="sr-only">All venues</h2>
 {explorer}'''
-    site.add("/finder/", f"{FINDER_LABEL} — Korea", "CrossFit and HYROX boxes, hotel and boutique saunas in Korea. Filter by city, type, Sunday hours and confirmed prices. Every entry with a check date and source.", fbody, "finder", ("finder.js",))
+    site.add("/finder/", f"{FINDER_LABEL} — Korea", "CrossFit and HYROX boxes, hotel and boutique saunas in Korea. Filter by city, type, Sunday hours and confirmed prices. Every entry with a check date and source.", fbody, "finder", ("finder.js",), listing=ordered)
 
     # ---- venue pages
     hyrox_v = [v for v in venues if v["hyrox"]]
@@ -1507,9 +1651,7 @@ def build(site, venues, events, today, vevents=(), creators=()):
         by_city[city].sort(key=lambda v: v["order"])
     all_ordered = sorted(venues, key=lambda v: v["order"])
     for v in venues:
-        source_facts, _ = route_sunday_facts(v["facts"], v["facts_ko"])
-        source_rows = "".join(f'<tr><th>{E(row[0])}</th><td>{fact_value_html(row, v, today)}</td></tr>'
-                              for row in source_facts if row[0] != "Operator")
+        glance, source_rows, checklist = detail_facts(v, today)
         links = []
         if v["website"] and "map.naver.com" not in v["website"]:
             links.append(f'<a class="btn btn-d" href="{E(v["website"])}" rel="noopener noreferrer">Official site</a>')
@@ -1518,7 +1660,6 @@ def build(site, venues, events, today, vevents=(), creators=()):
         links.append(f'<a class="btn btn-d" href="{E(map_url(v))}" rel="noopener noreferrer">Open in map</a>')
         srcs = [f'<a href="{E(v["source"])}" rel="noopener noreferrer">{E(source_host_label(v["source"]))}</a>'] + [f'<a href="{E(u)}" rel="noopener noreferrer">{E(l)}</a>' for l, u in v["extra_sources"]]
         tips = venue_notes_html(v, "Tip", "Tips · Heads-up", v["tips"], today)
-        unv = venue_notes_html(v, "Unconfirmed", "Unconfirmed", v["unverified"], today, unconfirmed=True)
         stale = (f'<div class="note">{OUTDATED} · Last checked over {STALE_DAYS} days ago. Confirm with the venue before you go.</div>' if is_outdated(v["last_verified"], today) else "")
         safety = f'<p class="safety">{SAFETY}</p>' if v["kind_key"] == "sauna" else ""
         offrows = f'<tr><th>Official list</th><td>{off_html(v, today)}</td></tr>' if v["off"]["cf"] or v["off"]["hyrox"] else ""
@@ -1546,16 +1687,16 @@ def build(site, venues, events, today, vevents=(), creators=()):
 <div class="detail-media">{venue_media(v)}</div>
 <div class="btnrow detail-actions">{"".join(links)}</div>
 <section class="detail-glance" aria-labelledby="glance-heading"><h2 id="glance-heading">At a glance</h2>
-<div class="glance-grid"><div><h3>Price</h3>{price_html(v, today)}</div>{"".join(f'<div><h3>{E(label)}</h3>{fact_lines(values, v, today)}</div>' for label, values in fact_groups(v))}</div>
+{glance}
 <p class="meta">Checked {dot(v["last_verified"])} {freshness(v["last_verified"], today)} · Reference <a href="{E(v["source"])}" rel="noopener noreferrer">{E(source_host_label(v["source"]))}</a></p></section>
 <h2>Source notes</h2><table class="facts"><tbody>{source_rows}{extra_addr}{sunrow}{closed_row(v, today)}{offrows}</tbody></table>
-{tips}{unv}{fchk(v, today)}{aer_blk}{arch_blk}
+{tips}{checklist}{aer_blk}{arch_blk}
 <div class="verify"><p><strong>Last checked {dot(v["last_verified"])}</strong> {freshness(v["last_verified"], today)}</p><p>Source: {" · ".join(srcs)}</p>
 <p><a href="/corrections/">Report a correction</a></p></div>
 {next_html}
 <div class="btnrow">{"".join(links)}</div>{safety}</div>'''
         site.add(f"/finder/{v['slug']}/", f"{v['title']}", clip(f"{v['title']} — {v['kind']} in {v['city']}. Sources, verification status and visitor information."), body,
-                 next((key for key in ("sauna", "crossfit", "gym", "hyrox") if key in venue_categories(v)), ""))
+                 next((key for key in ("sauna", "crossfit", "gym", "hyrox") if key in venue_categories(v)), ""), venue=v)
 
     # ---- events
     cards = "".join(event_card(e, today, detail_link=e is feat) for e in upcoming)
@@ -1582,7 +1723,7 @@ def build(site, venues, events, today, vevents=(), creators=()):
     # ---- magazine
     arts = [parse_article(m) for m in ARTICLES]
     for a in arts:  # magazine pages only when there are articles
-        site.add(f"/magazine/{a['slug']}/", a["title_en"], clip(a["deck_en"]), article_html(a), "magazine")
+        site.add(f"/magazine/{a['slug']}/", a["title_en"], clip(a["deck_en"]), article_html(a), "magazine", article=a)
     mcards = "".join(f'<article class="card mag-card"><div class="chips">{badge(a["category"])}</div><h3><a href="/magazine/{a["slug"]}/">{E(a["title_en"])}</a></h3>'
                      f'<div class="loc">{E(a["deck_en"])}</div><div class="meta">{BYLINE} · {dot(dt.date.fromisoformat(a["date"]))}{"" if a.get("lang") == "en" else " · Article in Korean"}</div></article>' for a in arts)
     site.add("/magazine/", "Magazine", "Wellness reports from HANSET editors. Research and official sources, made easy to read.",
@@ -2356,7 +2497,12 @@ def main(*, release_date=None):
     urls = [p for p in site.pages if p != "/404.html" and p not in site.noindex]
     if a.release:
         (dist / "robots.txt").write_text(f"User-agent: *\nAllow: /\nSitemap: {SITE_URL}/sitemap.xml\n")
-        (dist / "sitemap.xml").write_text('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + "".join(f"<url><loc>{SITE_URL}{u}</loc><lastmod>{today}</lastmod></url>" for u in urls) + "</urlset>\n")
+        entries = []
+        for url in urls:
+            modified = site.modified[url]
+            lastmod = f"<lastmod>{modified}</lastmod>" if modified else ""
+            entries.append(f"<url><loc>{E(SITE_URL + url)}</loc>{lastmod}</url>")
+        (dist / "sitemap.xml").write_text('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + "".join(entries) + "</urlset>\n")
     else:
         (dist / "robots.txt").write_text("User-agent: *\nDisallow: /\n")
     (dist / "_headers").write_text("/*\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n  X-Frame-Options: DENY\n  Permissions-Policy: camera=(), microphone=(), geolocation=()\n"

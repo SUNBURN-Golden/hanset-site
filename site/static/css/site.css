@@ -330,6 +330,11 @@ table.t th{background:var(--surface-2);font-size:.82rem}
 .glance-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;overflow-wrap:anywhere}
 .glance-grid>div{min-width:0;border:1px solid var(--line);border-radius:12px;padding:14px;background:var(--surface);font-size:.88rem}
 .glance-grid h3{font-size:.85rem;color:var(--muted);margin:0 0 10px}
+.detail-glance .unk{display:block;color:var(--muted)}
+.pending-facts{margin-top:14px;border-block:1px solid var(--line);font-size:.88rem;overflow-wrap:anywhere}
+.pending-facts summary{min-height:44px;align-content:center;cursor:pointer;font-weight:700}
+.pending-facts h3,.pending-facts h2{font-size:.94rem;margin:16px 0 4px}
+.detail .facts,.detail h1,.search-records a,.venue-card h3{overflow-wrap:anywhere}
 #finder-list{grid-template-columns:minmax(0,1fr);align-items:start}
 @media(max-width:719px){
  .filters{padding:10px;gap:10px}

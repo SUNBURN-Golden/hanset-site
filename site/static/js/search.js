@@ -6,21 +6,25 @@
   if (!input || !results) return;
   var records = Array.from(results.querySelectorAll('[data-search]'));
   var count = document.getElementById('search-count');
+  var finder = document.getElementById('open-finder');
   function normalize(value) { return value.trim().toLowerCase().replace(/\s+/g, ' '); }
+  function matchesWords(text, words) {
+    var index = normalize(text);
+    return words.every(function (word) { return index.includes(word); });
+  }
   function apply(writeURL) {
-    var query = normalize(input.value), total = 0;
+    var query = normalize(input.value), words = query.split(' '), total = 0;
     records.forEach(function (record) {
-      var matches = !!query && query.split(' ').every(function (word) {
-        return normalize(record.dataset.search).includes(word);
-      });
+      var matches = !!query && matchesWords(record.dataset.search, words);
       record.hidden = !matches;
       if (matches) total++;
     });
     results.hidden = !query;
     count.textContent = !query ? '' : total === 0 ? 'No matching places.' : total + (total === 1 ? ' place' : ' places');
+    var params = new URLSearchParams();
+    if (query) params.set('q', input.value.trim());
+    if (finder) finder.search = params.toString();
     if (writeURL) {
-      var params = new URLSearchParams();
-      if (query) params.set('q', input.value.trim());
       history.replaceState(null, '', location.pathname + (params.toString() ? '?' + params.toString() : '') + location.hash);
     }
   }

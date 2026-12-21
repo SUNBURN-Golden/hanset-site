@@ -8,15 +8,14 @@ from hanset_active.util.timeutil import Clock, kst_now
 from hanset_active.util.urls import registrable_domain
 
 from . import CollectError
-from .config import official_site, outside
-from .ground import secrets
+from .config import outside
+from .ground import offline_diagnostics
 from .plan import assemble_targets, identity
 from .private_io import json_bytes
 from .promotion import assess
 from .promotion_policy import MAX_APPROVALS, MAX_POLICY_BYTES, configured_policy, load_policy, source_identity
-from .safety import venue_identity_safe
 from .store import candidate_changed, connect_readonly, read_claims, stored_candidates
-from .targets import eligible_jobs, resolve_jobs, source_authorization
+from .targets import eligible_jobs, resolve_jobs
 from .web_grants import WebGrants
 
 POLICY_ABSENT = 'promotion_policy_absent'
@@ -142,34 +141,36 @@ def _write_draft(path, data):
             raise
 
 
+@offline_diagnostics()
 def run_policy_propose(settings, *, out, clock=None):
     """Draft exact first-party approvals for operator review."""
     try:
         path = _draft_path(settings, out)
-        targets = current_inventory(settings, now=kst_now(clock or Clock()),
-                                    committed_snapshot=True)['authorization']
-        credentials = secrets()
-        owners, rows = {}, {}
+        from .official_review import OfficialReview, public_evidence
+        now = kst_now(clock or Clock())
+        inventory = current_inventory(settings, now=now, bounded=True)
+        targets = inventory['authorization']
+        review = OfficialReview(inventory, claims=public_evidence(settings, targets), now=now)
+        rows = {}
         for target in targets:
-            venue = identity(target)
+            key = identity(target)
             for url in target['official_urls']:
-                try:
-                    canonical = source_identity(url, 'web')
-                    if not official_site(canonical) or not source_authorization(target, url):
-                        continue
-                except (ValueError, CollectError):
-                    continue
-                owners.setdefault(canonical, set()).add(venue)
-                if target.get('manual_identity_ambiguous') or not venue_identity_safe(*venue, credentials):
-                    continue
-                domain = registrable_domain(canonical)
-                row = {'venue_id': venue[0], 'venue_key': venue[1], 'source_url': canonical,
-                       'source_kind': 'web', 'registrable_domain': domain, 'document_origin_group': domain,
-                       'domain_boundary_reviewed': False, 'approved_at': ''}
-                rows[(*venue, canonical)] = row
-        approvals = [row for _, row in sorted(rows.items()) if len(owners[row['source_url']]) == 1]
+                reason = review.reason(target, url)
+                if reason:
+                    source = source_identity(url, 'web')
+                    name = review.venues.get(key, target)['name']
+                    rows[(*key, source)] = (name, reason)
+        # Preserve the exact v1 row schema. Review metadata stays separate,
+        # so even filling approval dates cannot make this draft installable.
+        approvals, reviews = [], []
+        for (vid, key, url), (name, reason) in sorted(rows.items()):
+            domain = registrable_domain(url)
+            reviews.append({'approval_index': len(approvals), 'venue_name': name, 'reason': reason})
+            approvals.append({'venue_id': vid, 'venue_key': key, 'source_url': url,
+                              'source_kind': 'web', 'registrable_domain': domain, 'document_origin_group': domain,
+                              'domain_boundary_reviewed': False, 'approved_at': ''})
         if approvals:
-            data = json_bytes({'schema_version': 1, 'approvals': approvals})
+            data = json_bytes({'schema_version': 1, 'approvals': approvals, 'reviews': reviews})
             if len(approvals) > MAX_APPROVALS or len(data) > MAX_POLICY_BYTES:
                 raise CollectError('promotion_draft_too_large')
             _write_draft(path, data)
@@ -178,3 +179,5 @@ def run_policy_propose(settings, *, out, clock=None):
         return {'state': 'error', 'reason': error.reason}
     except OSError:
         return {'state': 'error', 'reason': 'promotion_draft_write_failed'}
+    except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
+        return {'state': 'error', 'reason': 'state_corrupt'}

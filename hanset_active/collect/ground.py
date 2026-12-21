@@ -1,13 +1,15 @@
 """Model output is accepted only when deterministic field rules agree."""
 import json
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 import re
 
 from hanset_active.extract import fields as field_rules
 from hanset_active.util.pii import strip_pii
 
-from . import CollectError
+from . import CollectError, ModelInvalid
 from .config import MAX_TEXT
 from .credentials import qwen_key
 from .normalize import normalize_value
@@ -63,6 +65,23 @@ def _datago_key(path):
     return credential(path)[0]
 
 
+_offline = ContextVar('offline_diagnostics', default=False)
+
+
+def in_offline_diagnostics():
+    return _offline.get()
+
+
+@contextmanager
+def offline_diagnostics():
+    """Aggregate-only reads must not open credential files, even via URL checks."""
+    token = _offline.set(True)
+    try:
+        yield
+    finally:
+        _offline.reset(token)
+
+
 def secrets():
     found = []
     for name in ('DEEPSEEK_API_KEY', 'TAVILY_API_KEY', 'DATA_GO_KR_API_KEY', 'DATAGO_API_KEY',
@@ -70,6 +89,8 @@ def secrets():
         value = os.environ.get(name, '').strip()
         if len(value) >= 8:
             found.append(value)
+    if _offline.get():
+        return found
     backup = qwen_key()
     if backup:
         found.append(backup)
@@ -191,27 +212,50 @@ def summary_items(documents):
     return [{'index': index, 'operator_summary': bounded_text(document['text'])} for index, document in enumerate(documents)]
 
 
-def parse_items(answer, documents, *, web=False):
-    if not isinstance(answer, dict) or set(answer) != {'items'} or not isinstance(answer['items'], list):
-        raise CollectError('model_invalid')
-    if len(answer['items']) != len(documents):
-        raise CollectError('model_invalid')
-    found = {}
-    for row in answer['items']:
-        if not isinstance(row, dict) or set(row) != {'index', 'claims'} or type(row.get('index')) is not int:
-            raise CollectError('model_invalid')
-        if not 0 <= row['index'] < len(documents) or row['index'] in found:
-            raise CollectError('model_invalid')
-        claims = row['claims']
-        if (not isinstance(claims, list) or len(claims) > 32 or any(
-                not isinstance(claim, dict) or set(claim) != {'field', 'value', 'quote'}
+def _claim_error(claims, web):
+    if not isinstance(claims, list) or len(claims) > 32:
+        return 'claim_schema'
+    for claim in claims:
+        if (not isinstance(claim, dict) or set(claim) != {'field', 'value', 'quote'}
                 or not isinstance(claim['field'], str)
                 or (web and claim['field'] not in FIELDS)
-                or not isinstance(claim['quote'], str) or not 0 < len(claim['quote']) <= 240
-                or (claim['field'] in FIELDS and not valid_claim_value(claim['field'], claim['value']))
-                for claim in claims)):
-            raise CollectError('model_invalid')
-        document = documents[row['index']]
-        found[row['index']] = ground(document['text'], claims,
-                                      base_offset=document.get('offset', 0), web=web)
-    return [found[index] for index in range(len(documents))]
+                or not isinstance(claim['quote'], str)):
+            return 'claim_schema'
+        if not 0 < len(claim['quote']) <= 240:
+            return 'quote_length'
+        if claim['field'] in FIELDS and not valid_claim_value(claim['field'], claim['value']):
+            return 'claim_value'
+    return None
+
+
+def parse_items(answer, documents, *, web=False):
+    if not isinstance(answer, dict) or set(answer) != {'items'} or not isinstance(answer['items'], list):
+        raise ModelInvalid('batch_schema')
+    if len(answer['items']) != len(documents):
+        raise ModelInvalid('index_missing')
+    # Establish a bijection before using *any* row. A bad claim invalidates
+    # its whole document, including other claims in that document.
+    indexed = {}
+    for row in answer['items']:
+        if not isinstance(row, dict) or set(row) != {'index', 'claims'}:
+            raise ModelInvalid('batch_schema')
+        index = row['index']
+        if type(index) is not int or not 0 <= index < len(documents):
+            raise ModelInvalid('index_missing')
+        if index in indexed:
+            raise ModelInvalid('index_duplicate')
+        indexed[index] = row['claims']
+
+    parsed, primary = [], None
+    for index, document in enumerate(documents):
+        claims = indexed[index]
+        reason = _claim_error(claims, web)
+        if reason:
+            primary = primary or reason
+            parsed.append(None)
+        else:
+            parsed.append(ground(document['text'], claims,
+                                 base_offset=document.get('offset', 0), web=web))
+    if primary:
+        raise ModelInvalid(primary, partial=parsed if web else None)
+    return parsed

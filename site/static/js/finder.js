@@ -10,6 +10,11 @@
   var fields = {sub: $('f-sub'), sort: $('f-sort'), q: $('f-q'), sunday: $('f-sunday'), price: $('f-price'), hyrox: $('f-hyrox'), cf: $('f-cf')};
   var choices = {city: ['', 'seoul', 'busan', 'jeju', 'gyeonggi'], type: ['', 'box', 'sauna'], sub: ['', 'hotel', 'boutique', 'spa'], sort: ['', 'date', 'name'], sunday: ['', 'yes', 'no', 'unk'], price: ['', '1'], hyrox: ['', '1'], cf: ['', '1']};
   var st;
+  function normalize(value) { return value.trim().toLowerCase().replace(/\s+/g, ' '); }
+  function matchesWords(text, words) {
+    var index = normalize(text);
+    return words.every(function (word) { return index.includes(word); });
+  }
   function readState() {
     var params = new URLSearchParams(location.search);
     st = {q: params.get('q') || ''};
@@ -52,12 +57,14 @@
     if (st.sort === 'date') ordered.sort(function (a, b) { return b.dataset.date.localeCompare(a.dataset.date); });
     else if (st.sort === 'name') ordered.sort(function (a, b) { return a.dataset.title.localeCompare(b.dataset.title, 'en'); });
     ordered.forEach(function (card) { list.appendChild(card); });
-    var count = 0, query = st.q.trim().toLowerCase();
+    var count = 0, words = normalize(st.q).split(' '), unknownSunday = false;
     ordered.forEach(function (card) {
       var d = card.dataset;
-      var matches = ['city', 'type', 'sub', 'sunday'].every(function (key) { return !st[key] || d[key] === st[key]; }) &&
+      var eligible = ['city', 'type', 'sub'].every(function (key) { return !st[key] || d[key] === st[key]; }) &&
         ['price', 'hyrox', 'cf'].every(function (key) { return st[key] !== '1' || d[key] === '1'; }) &&
-        (!query || d.name.includes(query));
+        matchesWords(d.name, words);
+      if (eligible && d.sunday === 'unk') unknownSunday = true;
+      var matches = eligible && (!st.sunday || d.sunday === st.sunday);
       card.hidden = !matches;
       if (matches) count++;
     });
@@ -67,6 +74,9 @@
     });
     if ($('f-count')) $('f-count').textContent = count + (count === 1 ? ' place' : ' places');
     if ($('f-empty')) $('f-empty').hidden = count !== 0;
+    var sundayHint = st.sunday === 'yes' && unknownSunday;
+    if ($('f-no-match')) $('f-no-match').hidden = sundayHint;
+    if ($('f-no-sunday')) $('f-no-sunday').hidden = !sundayHint;
     var moreCount = ['sub', 'sunday', 'price', 'hyrox', 'cf', 'sort'].filter(function (key) { return !!st[key]; }).length;
     if ($('f-more-count')) $('f-more-count').textContent = moreCount ? '(' + moreCount + ' applied)' : '';
     if (writeURL) {

@@ -12,7 +12,7 @@ from ..fetcher import USER_AGENT
 from ..locks import host_lock, hostname
 from ..util.timeutil import KST, kst_now
 
-from . import CollectError, codex_exec, runtime
+from . import CollectError, ModelInvalid, codex_exec, runtime
 from .config import DEFAULT_MODEL, QWEN_MODEL, configured_model
 from .credentials import qwen_key
 from .ground import INSTRUCTION
@@ -61,7 +61,12 @@ MODEL_ONLY_ENV = 'HANSET_COLLECT_MODEL_ONLY'
 
 
 def model_only():
-    return os.environ.get(MODEL_ONLY_ENV, 'deepseek').strip().lower()
+    raw = os.environ.get(MODEL_ONLY_ENV, 'deepseek')
+    if raw == '':
+        return ''  # explicit legacy opt-in only
+    return 'qwen' if raw.strip().lower() == 'qwen' else 'deepseek'
+
+
 _TRANSIENT = frozenset({'rate_limited', 'timeout', 'transport'})
 _CONFIRMED = 'confirmed_'
 
@@ -84,6 +89,10 @@ def eligible_qwen_key(clock):
 
 
 def credentials_present(clock):
+    if model_only() == 'deepseek':
+        return bool(deepseek_key())
+    if model_only() == 'qwen':
+        return bool(eligible_qwen_key(clock))
     return bool(deepseek_key() or eligible_qwen_key(clock) or codex_exec.available())
 
 
@@ -128,9 +137,11 @@ def _locked_response(request, endpoint, key, *, timeout, **kwargs):
             for chunk in response.iter_content(8192):
                 body.extend(chunk)
                 if len(body) > BODY_LIMIT:
-                    raise CollectError('model_invalid')
+                    raise ModelInvalid('response_envelope')
             envelope = json.loads(body, object_pairs_hook=_pairs, parse_constant=_invalid_constant)
         except (CollectError, requests.RequestException, UnicodeError, ValueError, TypeError, RecursionError):
+            if http_error == 'model_invalid':
+                raise ModelInvalid('http_bad_request') from None
             if http_error:
                 raise CollectError(http_error) from None
             raise
@@ -144,16 +155,18 @@ def _locked_response(request, endpoint, key, *, timeout, **kwargs):
                                  and reason not in ('model_insufficient_balance', 'model_auth')):
                 reason = http_error
         if reason or http_error or error is not None:
+            if not reason and http_error == 'model_invalid':
+                raise ModelInvalid('http_bad_request')
             raise CollectError(reason or http_error or 'model_transport')
         if not isinstance(envelope, dict):
-            raise CollectError('model_invalid')
+            raise ModelInvalid('response_envelope')
         return envelope
     except requests.Timeout:
         raise CollectError('model_timeout') from None
     except requests.RequestException:
         raise CollectError('model_transport') from None
     except (UnicodeError, ValueError, TypeError, RecursionError):
-        raise CollectError('model_invalid') from None
+        raise ModelInvalid('response_envelope') from None
     finally:
         if response is not None:
             response.close()
@@ -162,27 +175,37 @@ def _locked_response(request, endpoint, key, *, timeout, **kwargs):
 def _pairs(pairs):
     value = dict(pairs)
     if len(value) != len(pairs):
-        raise CollectError('model_invalid')
+        raise ModelInvalid('duplicate_key')
     return value
 
 
 def _invalid_constant(_value):
-    raise CollectError('model_invalid')
+    raise ModelInvalid('json_parse')
 
 
-def _completion_json(envelope, provider):
+def _completion_json(envelope, provider, *, metrics=None):
     try:
-        choice = envelope['choices'][0]
+        choices = envelope['choices']
+        if not isinstance(choices, list) or len(choices) != 1:
+            raise ModelInvalid('response_envelope')
+        choice = choices[0]
         if choice.get('finish_reason') not in (None, 'stop'):
-            raise CollectError('model_invalid')
+            raise ModelInvalid('finish_reason')
         content = choice['message']['content']
-        if provider == 'qwen' and isinstance(content, str):
-            content = content.strip()
-            fence = re.fullmatch(r'```json[ \t]*\r?\n(.*?)\r?\n```', content, re.DOTALL)
-            if fence:
-                content = fence[1]
+        if not isinstance(content, str):
+            raise ModelInvalid('response_envelope')
     except (AttributeError, IndexError, KeyError, ValueError, TypeError, RecursionError):
-        raise CollectError('model_invalid') from None
+        raise ModelInvalid('response_envelope') from None
+
+    content = content.strip()
+    if provider in ('deepseek', 'qwen') and content.startswith('```'):
+        fence = re.fullmatch(r'```json[ \t]*\r?\n(.*?)\r?\n```', content, re.DOTALL)
+        if not fence or '```' in fence[1]:
+            raise ModelInvalid('fence')
+        parsed = decode_answer(fence[1])
+        if metrics is not None:
+            metrics['fence_recovered'] = True
+        return parsed
     return decode_answer(content)
 
 
@@ -190,9 +213,9 @@ def decode_answer(content):
     try:
         parsed = json.loads(content, object_pairs_hook=_pairs, parse_constant=_invalid_constant)
     except (ValueError, TypeError, RecursionError):
-        raise CollectError('model_invalid') from None
+        raise ModelInvalid('json_parse') from None
     if not isinstance(parsed, dict):
-        raise CollectError('model_invalid')
+        raise ModelInvalid('batch_schema')
     return parsed
 
 
@@ -252,7 +275,7 @@ class DeepSeek:
                                  host_dir=self.state.active_dir, timeout=DEEPSEEK_TIMEOUT)
             available = envelope.get('is_available')
             if type(available) is not bool or not isinstance(envelope.get('balance_infos', []), list):
-                raise CollectError('model_invalid')
+                raise ModelInvalid('response_envelope')
             outcome = 'healthy' if available else 'insufficient_balance'
         except CollectError as error:
             outcome = 'unavailable' if error.reason == 'model_invalid' else error.reason.removeprefix('model_')
@@ -290,19 +313,24 @@ class DeepSeek:
         attempt = runtime.dispatched(db, provider, model, 'completion', self.state.clock, chars, output)
         self.state.record_provider(provider)
         usage, outcome, completion_received = {}, 'model_interrupted', False
+        metrics = {'channel': self.channel, 'split_child': self.split_child}
         try:
             envelope = _response(self._session(provider).post, QWEN_ENDPOINT if qwen else ENDPOINT, key,
                                  host_dir=self.state.active_dir,
                                  timeout=QWEN_TIMEOUT if qwen else DEEPSEEK_TIMEOUT, json=payload)
             usage = _usage(envelope)
             completion_received = isinstance(envelope.get('choices'), list) and bool(envelope['choices'])
-            result = validate(_completion_json(envelope, provider))
+            result = validate(_completion_json(envelope, provider, metrics=metrics))
             outcome = 'ok'
         except CollectError as error:
             outcome = error.reason
+            if outcome == 'model_invalid':
+                metrics['invalid_reason'] = getattr(error, 'detail', 'unknown')
+                if isinstance(error, ModelInvalid) and error.partial is not None:
+                    metrics['isolated_items'] = error.partial.count(None)
             raise
         finally:
-            runtime.finished(db, attempt, outcome, **usage)
+            runtime.finished(db, attempt, outcome, **usage, **metrics)
             self.state.reconcile_output(output, usage.get('completion'))
             if not qwen:
                 reason = outcome.removeprefix('model_')
@@ -399,17 +427,19 @@ class DeepSeek:
             raise CollectError(codex_reason)
         raise CollectError(deepseek_reason or qwen_reason or hold or codex_reason)
 
-    def ask(self, documents, *, policy, instruction=INSTRUCTION, validate=lambda answer: answer):
+    def ask(self, documents, *, policy, instruction=INSTRUCTION, validate=lambda answer: answer, split_child=False):
         self.last_model = None
         content = encode_payload(documents)
         count = len(documents) if isinstance(documents, list) else 1
         if not 1 <= count <= MAX_BATCH_ITEMS or not fits(content, instruction):
             raise CollectError('model_input_limit')
         batch = content, instruction, OUTPUT_TOKENS_PER_ITEM * count, validate
-        qwen, deepseek = eligible_qwen_key(self.state.clock), deepseek_key()
+        self.channel, self.split_child = policy.value, split_child
+        only = model_only()
+        qwen = '' if only == 'deepseek' else eligible_qwen_key(self.state.clock)
+        deepseek = '' if only == 'qwen' else deepseek_key()
         with closing(runtime.connect(self.state.active_dir)) as db:
             try:
-                only = model_only()
                 if only == 'qwen':
                     if not qwen:
                         raise CollectError('missing_credentials')

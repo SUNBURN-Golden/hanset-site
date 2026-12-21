@@ -385,7 +385,9 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
         completed = runtime.web_completed(ledger, state, testing=testing)
         scheduled = {}
         waiting = {tuple(row) for row in ledger.execute(
-            'SELECT requested_url,venue_id,venue_key FROM extraction_retries WHERE retry_at>?',
+            # Hash-based holds still need a guarded fetch to detect new content.
+            '''SELECT requested_url,venue_id,venue_key FROM extraction_retries
+               WHERE retry_at>? AND retry_state='pending' ''',
             (kst_now(clock).isoformat(),))} if facts_only else set()
         eligible, eligibility_notes, unsafe_jobs = eligible_jobs(jobs, grant_scope=scope_id, testing=testing)
         notes.extend(eligibility_notes)
@@ -414,7 +416,8 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
                 parents[(auth['requested_url'], job['venue_id'], job['venue_key'])] = job
         for key, venue_id, venue_key, parent_url, fetch_url, identity_mode in ledger.execute(
                 '''SELECT requested_url,venue_id,venue_key,parent_url,fetch_url,identity_mode
-                   FROM extraction_retries WHERE retry_at<=? AND parent_url IS NOT NULL''',
+                   FROM extraction_retries WHERE (retry_at<=? OR retry_state!='pending')
+                   AND parent_url IS NOT NULL''',
                 (kst_now(clock).isoformat(),)):
             if key in scheduled or key in completed or cooling(key, identity_mode):
                 continue
@@ -551,7 +554,7 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
                                                   clock, 'transport_retry', delay=600)
                                 stop_reason = 'transport_retry_pending'
                             elif not proxy_outage and fetched.status not in BACKOFF_STATUSES and not transient:
-                                runtime.complete_web(ledger, state.data['day'], job_key, disposition)
+                                runtime.complete_web(ledger, state.data['day'], job_key, disposition, venue=target_key)
                             sample(job['url'], disposition)
                             continue
                         row = {**job, 'requested_url': job_key, 'source_authorization': authorization,

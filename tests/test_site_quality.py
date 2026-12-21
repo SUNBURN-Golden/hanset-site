@@ -1,0 +1,197 @@
+"""Synthetic release pages and browser-free search checks. No live files or requests."""
+import datetime as dt
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'site'))
+import build_site as B
+import check_mobile
+import check_quality as Q
+from test_explorer import Elements, FINDER_HARNESS
+
+TODAY = dt.date(2026, 12, 20)
+
+
+def venue(slug, city, *, box=False):
+    return dict(
+        slug=slug, title='Fixture ' + slug, title_ko='테스트 지점', city=city, city_ko=city,
+        location='District', location_ko='지역', area='Center', city_key=city.lower(),
+        kind='CrossFit Box' if box else 'Hotel Sauna', kind_key='box' if box else 'sauna',
+        sub='box' if box else 'hotel', c={'kind': '크로스핏 박스' if box else '호텔 사우나', 'hyrox': box},
+        facts=[('Booking', 'Book ahead.'), ('Facilities', 'Showers.')], facts_ko=[], tips=[], unverified=[],
+        price=None, price_checked=None, source='https://fixture.test/venue', website='', booking='',
+        off={'cf': '', 'hyrox': ''}, last_verified=TODAY - dt.timedelta(days=90), status='verified',
+        sunday='unk', sunday_evidence=None, hyrox=box, order=0, address='', extra_sources=[])
+
+
+@pytest.fixture
+def rendered(monkeypatch):
+    venues = [venue('alpha', 'Seoul'), venue('beta', 'Busan'), venue('gamma', 'Seoul', box=True)]
+    article = dict(slug='story', title_en='The fixture', deck_en='A sample story.', category='Sauna',
+                   date='2026-10-12', lang='en', 본문='A paragraph.', 출처='')
+    article.update({'3줄 요약': '', '안내 문구': ''})
+    monkeypatch.setattr(B, 'ARTICLES', [article])
+    monkeypatch.setattr(B, 'parse_article', lambda row: row)
+    monkeypatch.setattr(B, 'FOREIGNER', {})
+    monkeypatch.setattr(B, 'CLOSED_ALL', {})
+    monkeypatch.setattr(B, 'CLOSED_MONTH', {})
+    for key in ('ARCHIVE', 'AERIAL'):
+        monkeypatch.setattr(B, key, [])
+    result = B.Site(TODAY, True)
+    B.build(result, venues, [], TODAY)
+    return result
+
+
+def test_home_finder_same_results_and_history(rendered):
+    elements = Elements(rendered.pages['/']).elements
+    records = [(a['data-search'], elements[i+1][1]['href'].split('/')[2])
+               for i, (tag, a) in enumerate(elements) if 'data-search' in a]
+    finder = Elements(rendered.pages['/finder/']).elements
+    assert sorted(records) == sorted((a['data-name'], a['data-slug']) for tag, a in finder if 'data-slug' in a)
+    payload = {'elements': finder, 'records': records,
+               'script': (B.ROOT / 'static/js/finder.js').read_text(),
+               'home': (B.ROOT / 'static/js/search.js').read_text()}
+    check = FINDER_HARNESS + r"""
+    const field = new Element(), list = new Element(), finder = new Element(), count = new Element();
+    field.form = new Element();
+    const records = input.records.map(([text, slug]) => Object.assign(new Element({'data-search': text}), {slug}));
+    list.querySelectorAll = () => records;
+    const document = {getElementById: id => ({'home-q': field,'search-results': list, 'search-count': count, 'open-finder': finder}[id])};
+    const location = {search: '', pathname: '/', hash: ''};
+    const window = new Element();
+    vm.runInNewContext(input.home, {document, location, window, URLSearchParams, history: {replaceState(){}}});
+    for (const [query, expected] of [
+      ['seoul sauna', 'alpha'], ['busan sauna', 'beta'], ['서울 사우나', 'alpha'],
+      ['  SEOUL  crossfit  ', 'gamma'], ['hyrox', 'gamma'], ['지역   서울  크로스핏', 'gamma']
+    ]) {
+      field.value = query; field.fire('input');
+      const home = records.filter(r => !r.hidden).map(r => r.slug);
+      assert.deepEqual(home, [expected]);
+      const state = boot('?' + finder.search);
+      assert.deepEqual(state.visible().map(r => r.dataset.slug), home);
+      state.change('sunday','yes');
+      assert.equal(state.ids['f-no-sunday'].hidden, false);
+      state.change('q', 'missing');
+      assert.equal(state.ids['f-no-sunday'].hidden, true);
+      state.location.search = '?' + finder.search; state.window.fire('popstate');
+      assert.deepEqual(state.visible().map(r => r.dataset.slug), home);
+    }
+    """
+    subprocess.run(['node', '-e', check], input=json.dumps(payload), text=True, timeout=15, check=True)
+
+
+def test_detail_order_and_unknowns(rendered):
+    for key in ('alpha', 'beta', 'gamma'):
+        page = rendered.pages[f'/finder/{key}/']
+        headings = ['Entry &amp; visitor rules', 'Price', 'Hours &amp; Closed', 'Booking', 'Facilities &amp; temperatures']
+        positions = [page.index(f'<h3>{title}</h3>') for title in headings]
+        assert positions == sorted(positions)
+        assert page.count('<details class="pending-facts">') == 1
+        outside = re.sub('<details.*?</details>', '', page, flags=re.S)
+        assert outside.count('Not confirmed') <= 3
+        assert 'Book ahead.' in outside and 'Showers.' in outside
+        assert 'Checked 2026.09.21' in outside and 'https://fixture.test/venue' in outside
+
+
+def test_release_metadata_and_mutations(rendered, tmp_path):
+    pages = rendered.pages
+    for route, markup in pages.items():
+        path = tmp_path / route.lstrip('/')
+        if route.endswith('/'):
+            path /= 'index.html'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(markup)
+    default = tmp_path / B.DEFAULT_IMAGE.lstrip('/')
+    default.parent.mkdir(parents=True)
+    default.write_bytes(b'fixture')
+    (tmp_path / Q.artifact.VERIFICATION).write_text('verified')
+    (tmp_path / 'robots.txt').write_text(f'User-agent: *\nAllow: /\nSitemap: {B.SITE_URL}/sitemap.xml\n')
+    urls = [u for u in pages if u not in rendered.noindex and u != '/404.html']
+    entries = ''.join(f'<url><loc>{B.SITE_URL}{u}</loc></url>' for u in urls)
+    sitemap = tmp_path / 'sitemap.xml'
+    sitemap.write_text('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + entries + '</urlset>')
+    assert Q.release_report(tmp_path) == {'pages': len(urls), 'errors': {}}
+    assert rendered.modified['/finder/alpha/'] == TODAY - dt.timedelta(days=90)
+    assert rendered.modified['/magazine/story/'] == dt.date(2026, 10, 12)
+    assert rendered.modified['/'] is None
+    for route in urls:
+        for raw in Q.Page(pages[route]).fields['script']:
+            assert not re.search('telephone|email|price|hours|rating|address', raw, re.I)
+    page = tmp_path / 'finder/alpha/index.html'
+    page.write_text(page.read_text().replace('"Place"', '"Place","rating":5')
+                    .replace('rel="canonical"', 'rel="alternate"')
+                    .replace('property="og:type"', 'property="og:unknown"')
+                    .replace('</head>', '<meta name="robots" content="noindex"></head>'))
+    sitemap.write_text(sitemap.read_text().replace(f'<url><loc>{B.SITE_URL}/guide/</loc></url>', ''))
+    assert Q.release_report(tmp_path)['errors'] == {
+        'sitemap_coverage': 1, 'json_ld': 1, 'canonical': 1, 'open_graph': 1, 'noindex': 1}
+
+
+def test_social_image_and_safe_script(monkeypatch, tmp_path):
+    monkeypatch.setattr(B, 'ROOT', tmp_path)
+    image = tmp_path / 'static/img/magazine/example.webp'
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b'fixture')
+    article = {'본문': 'Image: /assets/img/magazine/example.webp | An illustration', 'date': '2026-11-01'}
+    title = '</script><b>sample</b>'
+    html = B.social_metadata('/magazine/example/', title, article=article)
+    assert title not in html
+    page = Q.Page(html)
+    assert page.one('og:image') == B.SITE_URL + '/assets/img/magazine/example.webp'
+    assert json.loads(page.fields['script'][0])['headline'] == title
+    assert json.loads(page.fields['script'][1])['@type'] == 'BreadcrumbList'
+
+
+def test_source_review_and_content_age():
+    old = venue('old', 'Seoul')
+    old.update(website='https://blog.example.org/', last_verified=TODAY - dt.timedelta(days=91))
+    event = dict(slug='invalid identifier', end=TODAY - dt.timedelta(days=1))
+    report = Q.content_report(TODAY, [old, venue('due', 'Seoul')], [event], closures={},
+                              month={'month': '2026-11', 'items': [{}]}, feed=[], creators=[], articles=[])
+    assert report['counts'] == {'due_soon': 1, 'outdated': 1, 'refresh_calendar': 1, 'ended': 1, 'review_source': 1}
+    assert 'invalid identifier' not in str(report) and 'blog.example.org' not in str(report)
+
+
+def test_offline_browser_asset_guard(tmp_path):
+    (tmp_path / 'index.html').write_text('<h1>Fixture</h1>')
+    assert check_mobile.local_asset(tmp_path, 'https://release.test/?q=abc') == tmp_path / 'index.html'
+    for url in ['https://other.test/', 'https://release.test/../index.html',
+                'https://release.test/%2e%2e/index.html', 'https://release.test/test.env']:
+        assert check_mobile.local_asset(tmp_path, url) is None
+
+
+def test_public_input_review_scans_only_projected_csv_data(tmp_path):
+    content = tmp_path / 'site/content'
+    content.mkdir(parents=True)
+    (content / 'venues.json').write_text(json.dumps({'Sample': {'csv': 'boxes'}}))
+    (content / 'events.json').write_text('{}')
+    (tmp_path / 'events.csv').write_text('name\n')
+    (tmp_path / 'saunas.csv').write_text('name\n')
+    field = 'fixture' + chr(64) + 'example.invalid'
+    (tmp_path / 'boxes.csv').write_text(f'name,website,private\nOther,{field},\nSample,,{field}\n')
+    assert Q.public_input_review(tmp_path) == {}
+    (tmp_path / 'boxes.csv').write_text(f'name,website\nSample,{field}\n')
+    (content / 'venues_en.json').write_text(json.dumps({'sample': {'title': field}}))
+    assert Q.public_input_review(tmp_path) == {'contact.email': 2}
+
+
+def test_release_check_rejects_unrelated_directories(tmp_path, monkeypatch):
+    monkeypatch.setattr(Q.manifest, 'artifact_manifest', lambda *_: pytest.fail('unexpected digest'))
+    assert Q.release_report(tmp_path)['errors'] == {'invalid_release': 1}
+
+
+def test_mobile_finder_matches_exact_url_and_all_restored_cards():
+    url = check_mobile.ORIGIN + '/finder/?sunday=unk&price=1&type=sauna'
+    args = check_mobile.FILTERS, ['alpha', 'beta']
+    assert check_mobile.finder_matches(url, *args, ['beta', 'alpha'])
+    for visible in ([], ['alpha'], ['alpha', 'alpha'], ['alpha', 'beta', 'gamma']):
+        assert not check_mobile.finder_matches(url, *args, visible)
+    for changed in (url + '&q=old', url + '&price=1', url.replace('unk', 'yes')):
+        assert not check_mobile.finder_matches(changed, *args, ['alpha', 'beta'])
+    assert check_mobile.finder_matches(check_mobile.ORIGIN + '/finder/?q=Seoul++sauna',
+                                       {'q': check_mobile.QUERY}, ['alpha'], ['alpha'])

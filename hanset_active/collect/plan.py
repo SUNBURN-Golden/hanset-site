@@ -6,6 +6,7 @@ import re
 import sqlite3
 from time import monotonic
 from collections import Counter, defaultdict
+from contextlib import ExitStack, closing
 from datetime import date, datetime, timedelta
 from typing import Protocol
 
@@ -16,11 +17,11 @@ from hanset_active.util.urls import is_excluded
 from hanset_active.venues import is_article_title
 from hanset_twin.daemon import AlreadyRunning, ProcessLock
 
-from . import CollectError
+from . import CollectError, ModelInvalid
 from .config import (IG_READ_MAX, MAX_TARGETS, PLAN_MODELS, QWEN_MODEL,
                      configured_model, handle_valid, outside)
 from .deepseek import DeepSeek, Policy
-from .ground import redact
+from .ground import in_offline_diagnostics, redact
 from .ingest import load_watchlist
 from .state import State, atomic_json
 from .targets import derive_promoted_targets, derive_seed_targets, derive_target, merge_targets, ownership_index, parse_targets
@@ -195,12 +196,20 @@ def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bo
     watchlist = _watchlist(settings, notes) if include_watchlist else []
     targets, authorization, db_status, db = manual, manual, 'ok', None
     recorded_venues = []
+    resources = ExitStack()
     try:
-        if committed_snapshot:
+        if in_offline_diagnostics():
+            # A plain read-only connection can still create new WAL sidecars.
+            from .diagnostic_db import ledger
+            db = resources.enter_context(ledger(settings.active_dir / 'active.sqlite3',
+                                                seconds=BOUNDED_READ_SECONDS))
+            if db is None:
+                raise FileNotFoundError
+        elif committed_snapshot:
             from .store import connect_snapshot
-            db = connect_snapshot(settings.active_dir / 'active.sqlite3')
+            db = resources.enter_context(closing(connect_snapshot(settings.active_dir / 'active.sqlite3')))
         else:
-            db = _readonly(settings, bounded=bounded)
+            db = resources.enter_context(closing(_readonly(settings, bounded=bounded)))
         venues = [dict(r) for r in db.execute('SELECT * FROM venues ORDER BY venue_id')]
         aliases = [dict(r) for r in db.execute('SELECT * FROM venue_aliases ORDER BY alias_id')]
         marker = db.execute("SELECT cursor FROM run_checkpoints WHERE checkpoint_id='seed_freeze'").fetchone()
@@ -265,8 +274,7 @@ def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bo
         targets = manual[:MAX_TARGETS]
         materialized = _snapshot_rows(None, targets, watchlist, now=now)
     finally:
-        if db is not None:
-            db.close()
+        resources.close()
     rows, fingerprint, snapshot_notes = materialized
     notes.update(snapshot_notes)
     return {'targets': targets, 'authorization': authorization, 'targets_status': status, 'db_status': db_status,
@@ -333,7 +341,7 @@ class DeepSeekRanker:
         try:
             def validate(answer):
                 if not valid_order(answer, len(candidates)):
-                    raise CollectError('model_invalid')
+                    raise ModelInvalid('ranking_permutation')
                 return answer['order']
 
             order = brain.ask(model_payload(candidates), policy=Policy.RANKING,

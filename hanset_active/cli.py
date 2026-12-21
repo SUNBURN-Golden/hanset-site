@@ -51,6 +51,10 @@ def parser():
     commands.add_parser('ig-stub-check')
     collect = commands.add_parser('collect')
     modes = collect.add_subparsers(dest='collect_command', required=True)
+    from .collect import published_gaps, diagnostics
+    from .collect.policy_audit import add_policy_commands
+    published_gaps.register(modes)
+    diagnostics.register(modes)
     web = modes.add_parser('web')
     web.add_argument('--targets', type=Path)
     ingest = modes.add_parser('ingest')
@@ -63,7 +67,9 @@ def parser():
     promote.add_argument('--policy', type=Path, required=True)
     promote.add_argument('--dry-run', action='store_true')
     policy = modes.add_parser('policy')
-    propose = policy.add_subparsers(dest='policy_command', required=True).add_parser('propose')
+    policy_modes = policy.add_subparsers(dest='policy_command', required=True)
+    add_policy_commands(policy_modes)
+    propose = policy_modes.add_parser('propose')
     propose.add_argument('--out', type=Path, required=True)
     backfill = modes.add_parser('backfill')
     backfill.add_argument('--dry-run', action='store_true', required=True)
@@ -126,6 +132,14 @@ def _collect_main(args):
     """Dispatch before the active collector opens its store for unrelated commands."""
     from .collect import CollectError
     from .collect.service import _review_error, load_settings, public_result, run_ingest, run_promote, run_report, run_status, run_web
+    from .collect import diagnostics, published_gaps
+    from .collect.ground import offline_diagnostics
+    if args.collect_command in diagnostics.COMMANDS or args.collect_command in ('gaps', 'inventory') or (
+            args.collect_command == 'policy' and args.policy_command != 'propose'):
+        with offline_diagnostics():
+            if args.collect_command in ('gaps', 'inventory'):
+                return published_gaps.dispatch(args)
+            return diagnostics.dispatch(args)
     counts_command = args.collect_command in ('policy', 'backfill')
     review_command = counts_command or args.collect_command in (
         'report', 'promote', 'detect-changes', 'export-changes', 'reconcile-report')

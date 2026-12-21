@@ -26,6 +26,21 @@ _TEST_SUFFIXES = {'example', 'test', 'invalid'}
 _HOST_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
 
 
+class PolicyInvalid(CollectError):
+    """Keep the original public error code and a bounded audit detail."""
+
+    def __init__(self, detail):
+        super().__init__('promotion_policy_invalid')
+        self.detail = detail
+
+
+def _policy_object(pairs):
+    row = dict(pairs)
+    if len(row) != len(pairs):
+        raise PolicyInvalid('duplicate_json_key')
+    return row
+
+
 def source_identity(url, kind, *, review_only=False):
     if not isinstance(url, str) or len(url) > 2000:
         raise ValueError
@@ -87,6 +102,7 @@ def load_policy(path=None, *, today=None):
     """Missing policy grants nothing. A supplied malformed file fails closed."""
     if path is None:
         return {'approvals': [], 'fingerprint': None}
+    detail = 'policy_file'
     try:
         raw_path = Path(path)
         outside(raw_path)
@@ -98,7 +114,8 @@ def load_policy(path=None, *, today=None):
             blob = stream.read(MAX_POLICY_BYTES + 1)
         if len(blob) > MAX_POLICY_BYTES:
             raise ValueError
-        data = json.loads(blob)
+        detail = 'policy_schema'
+        data = json.loads(blob, object_pairs_hook=_policy_object)
         if not isinstance(data, dict) or set(data) != {'schema_version', 'approvals'} or type(data['schema_version']) is not int or data['schema_version'] != 1:
             raise ValueError
         rows = data['approvals']
@@ -106,20 +123,26 @@ def load_policy(path=None, *, today=None):
             raise ValueError
         approvals = []
         for row in rows:
+            detail = 'approval_schema'
             required = _KEYS - {'official_handle', 'review_only'}
             if not isinstance(row, dict) or set(row) - _KEYS or not required <= set(row):
                 raise ValueError
-            if not all(isinstance(row[key], str) and 0 < len(row[key]) <= 200 for key in ('venue_id', 'venue_key', 'document_origin_group', 'approved_at')):
+            if not all(isinstance(row[key], str) and row[key].strip() and len(row[key]) <= 200
+                       for key in ('venue_id', 'venue_key', 'document_origin_group')):
                 raise ValueError
+            detail = 'approval_date'
             approved = date.fromisoformat(row['approved_at'])
             if approved.isoformat() != row['approved_at'] or (today and approved > today):
                 raise ValueError
+            detail = 'source_identity'
             review_only = row.get('review_only', False)
             if type(review_only) is not bool or ('review_only' in row and row['source_kind'] != 'web'):
                 raise ValueError
             url = source_identity(row['source_url'], row['source_kind'], review_only=review_only)
+            detail = 'domain_boundary'
             if row['domain_boundary_reviewed'] is not True or not _reviewed_domain(url, row['registrable_domain']):
                 raise ValueError
+            detail = 'source_handle'
             if row['source_kind'] == 'instagram':
                 if not handle_valid(row.get('official_handle')):
                     raise ValueError
@@ -129,8 +152,10 @@ def load_policy(path=None, *, today=None):
             approvals.append({**row, 'source_url': url})
         approvals.sort(key=stable_json)
         return {'approvals': approvals, 'fingerprint': hashlib.sha256(stable_json(approvals).encode()).hexdigest()}
+    except PolicyInvalid:
+        raise
     except (OSError, UnicodeError, ValueError, TypeError, KeyError, RuntimeError, CollectError):
-        raise CollectError('promotion_policy_invalid') from None
+        raise PolicyInvalid(detail) from None
 
 
 def configured_policy(settings, *, today):
