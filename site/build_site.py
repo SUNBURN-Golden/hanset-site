@@ -232,6 +232,54 @@ def guides(site, venues, today):
     site.add("/guides/", "Guides for visitors to Korea", "Verified guides for international visitors: saunas, tattoos, hotel saunas, CrossFit and HYROX drop-ins in Korea.",
              f'<div class="page"><h1>Visiting Korea? Start here.</h1><p class="lead">Short guides. Official facts only.</p><ul class="clean">{links}</ul></div>', "visitors")
 
+KOREA_COUNTRIES = frozenset({"", "kr", "kor", "korea", "south korea", "republic of korea", "대한민국", "한국"})
+KOREA_CITIES = frozenset({
+    "seoul", "busan", "jeju", "gyeonggi", "incheon", "daegu", "daejeon", "gwangju", "ulsan", "sejong",
+    "gangwon", "chungbuk", "chungnam", "jeonbuk", "jeonnam", "gyeongbuk", "gyeongnam",
+    "goyang", "suwon", "icheon", "pohang", "seogwipo", "jebudo", "cheongju", "gongju",
+    "서울", "부산", "제주", "경기", "인천", "대구", "대전", "광주", "울산", "세종",
+    "강원", "충북", "충남", "전북", "전남", "경북", "경남", "고양", "수원", "이천", "포항", "서귀포",
+})
+
+def is_korea_entry(row, meta=None, *, allow_online=False):
+    """Reversible Korea-only publication gate; hides overseas/unpublished items without deleting data."""
+    for obj in (meta, row):
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("overseas") is True or str(obj.get("overseas", "")).strip().lower() in ("1", "true", "yes"):
+            return False
+        if obj.get("published") is False or str(obj.get("published", "")).strip().lower() in ("0", "false", "no"):
+            return False
+        country = str(obj.get("country") or obj.get("country_code") or "").strip().lower()
+        if country and country not in KOREA_COUNTRIES:
+            return False
+    city = str((row.get("city") if isinstance(row, dict) else None) or (meta.get("city") if isinstance(meta, dict) else None) or "").strip().lower()
+    if not city:
+        return True
+    if allow_online and city.startswith("online"):
+        return True
+    tokens = [t for t in re.split(r"[/,()\s]+", city) if t]
+    return any(tok in KOREA_CITIES for tok in tokens)
+
+def is_korea_venue(v):
+    return is_korea_entry(v, v.get("c") if isinstance(v, dict) else None)
+
+def published_articles(articles=None):
+    src = ARTICLES if articles is None else articles
+    return [a for a in src if a.get("published", True) is not False and not a.get("overseas")]
+
+def unpublished_redirects(articles=None):
+    src = ARTICLES if articles is None else articles
+    rules = []
+    for a in src:
+        if a.get("published", True) is False or a.get("overseas"):
+            target = a.get("redirect_to")
+            slug = a.get("slug")
+            if slug and target:
+                rules.append(f"/magazine/{slug} {target} 301")
+                rules.append(f"/magazine/{slug}/ {target} 301")
+    return rules
+
 # ------------------------------------------------------------------ data
 def load(today):
     ads_error = "ERROR: content/ads.json must contain an empty JSON object."
@@ -257,6 +305,9 @@ def load(today):
         if name.startswith("_"): continue
         r = rows[c["csv"]].get(name)
         if r is None: sys.exit(f"ERROR: {name!r} not found in {c['csv']}.csv")
+        if not is_korea_entry(r, c):
+            skipped.append((c["csv"], name, "overseas/unpublished"))
+            continue
         conf = r["confidence"].strip().lower()
         if c["csv"] == "boxes":
             if conf not in ("verified", "partial"): sys.exit(f"ERROR: refusing to publish box {name!r} with confidence {conf!r}")
@@ -310,6 +361,8 @@ def load(today):
         if name.startswith("_"): continue
         r = next((x for x in read_csv("events.csv") if x["name"] == name), None)
         if r is None: sys.exit(f"ERROR: event {name!r} not in events.csv")
+        if not is_korea_entry(r, c, allow_online=True):
+            continue
         conf = r["confidence"].lower()
         if not (conf.startswith("verified") or conf.startswith("dates verified")): sys.exit(f"ERROR: refusing to publish event {name!r} ({conf})")
         s, e = ymd(r["start_date"]), ymd(r["end_date"])
@@ -1524,7 +1577,8 @@ def feature_body(feat, venues, today):
 ARTICLES = [  # newest first; the Magazine index remains available when empty.
     # 2026-10-20: old Wellness Report removed (archived in content/articles/_archive/). New English articles go here.
     {"slug": "the-cabinet-sauna-story", "file": "the-cabinet-sauna-story.md", "date": "2026-12-04", "category": "Sauna", "lang": "en",
-     "title_en": "The Cabinet", "deck_en": "She leaves her phone and her clothes in a small cabinet. Then she goes in."},
+     "title_en": "The Cabinet", "deck_en": "She leaves her phone and her clothes in a small cabinet. Then she goes in.",
+     "published": False, "overseas": True, "redirect_to": "/sauna/"},
     {"slug": "bryan-johnson-sauna-protocol", "file": "bryan-johnson-sauna-protocol.md", "date": "2026-10-22", "category": "Sauna", "lang": "en",
      "title_en": "Bryan Johnson's Sauna Protocol, Read Closely", "deck_en": "Hot room, ice on the face. Here is what he says, and what the research says."},
 ]
@@ -1585,6 +1639,8 @@ def article_html(a):
             + f'<p><a href="/magazine/">← All articles</a></p></article>')
 
 def build(site, venues, events, today, vevents=(), creators=()):
+    venues = [v for v in venues if is_korea_venue(v)]
+    events = [e for e in events if not e.get("overseas") and e.get("published", True) is not False]
     by_slug = {v["slug"]: v for v in venues}
     feat = next((e for e in events if e.get("feature")), None)
     site.feature = feat  # Set before any page/footer is rendered.
@@ -1627,7 +1683,7 @@ def build(site, venues, events, today, vevents=(), creators=()):
 <section class="home-illustrations" aria-labelledby="home-pictures"><h2 id="home-pictures">In pictures</h2>
 <p>Hand-drawn guides for first-timers. Tap to open.</p><ul class="home-ill-list">{illustrations}</ul>
 <p class="safety">{SAFETY}</p></section>'''
-    site.add("/", "HANSET, Sweat on Korea", "Find saunas, CrossFit, HYROX and gyms in Korea.", body, "home", ("search.js",))
+    site.add("/", "HANSET, Sweat on Korea", "English guide to Korean boutique & hotel saunas, HYROX gyms, and CrossFit boxes for visitors to Korea. Verified prices and check dates.", body, "home", ("search.js",))
 
     # ---- category lists: shared classification, scoped URL-searchable cards.
     for key, label in TABS[:-1]:
@@ -1721,7 +1777,7 @@ def build(site, venues, events, today, vevents=(), creators=()):
         site.add("/hyrox-seoul/", title, desc, feature_body(feat, hyrox_v, today), "", ("dday.js",))
 
     # ---- magazine
-    arts = [parse_article(m) for m in ARTICLES]
+    arts = [parse_article(m) for m in published_articles()]
     for a in arts:  # magazine pages only when there are articles
         site.add(f"/magazine/{a['slug']}/", a["title_en"], clip(a["deck_en"]), article_html(a), "magazine", article=a)
     mcards = "".join(f'<article class="card mag-card"><div class="chips">{badge(a["category"])}</div><h3><a href="/magazine/{a["slug"]}/">{E(a["title_en"])}</a></h3>'
@@ -2508,6 +2564,9 @@ def main(*, release_date=None):
     (dist / "_headers").write_text("/*\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n  X-Frame-Options: DENY\n  Permissions-Policy: camera=(), microphone=(), geolocation=()\n"
         "  Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'self' https://accounts.google.com; frame-ancestors 'none'\n"
         "/assets/*\n  Cache-Control: public, max-age=86400\n/*.html\n  Cache-Control: public, max-age=0, must-revalidate\n")
+    redirects = unpublished_redirects()
+    if redirects:
+        (dist / "_redirects").write_text("\n".join(redirects) + "\n", encoding="utf-8")
     if pretendard:
         subset_fonts(dist, deterministic=managed)
     bad = leak_check(dist)
