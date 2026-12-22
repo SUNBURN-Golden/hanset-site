@@ -84,6 +84,7 @@ def test_misrecorded_chain_website_conflicts_with_known_venue_city():
 
 
 @pytest.mark.parametrize('name,domains', [
+    ('Sample Spa', ['sample.test']),
     ('Sample Spa', []),
     ('Sample Spa', ['sample.test', 'another.test']),
     ('NotSample Spa', ['sample.test']),
@@ -92,7 +93,7 @@ def test_misrecorded_chain_website_conflicts_with_known_venue_city():
     ('Sample Spa @handle', ['sample.test']),
     ('Sample Spa manager: fixture', ['sample.test']),
 ])
-def test_manual_rows_cannot_turn_inferred_domains_or_contact_data_into_drafts(setup, name, domains):
+def test_unregistered_manual_targets_never_produce_drafts(setup, name, domains):
     settings, clock = setup
     connect(settings.active_dir / 'active.sqlite3').close()
     settings.data_dir.mkdir()
