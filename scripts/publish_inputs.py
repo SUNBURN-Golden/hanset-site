@@ -200,6 +200,8 @@ class PublicationInputs:
     def allowed(self, slug, registry, *, identities=(), urls=()):
         name = self.slugs[slug]
         record, en, row = self.venue(slug)
+        if not builder.is_korea_entry(row, record):
+            return False
         names = [name, slug, record['title'], en['title'], *identities,
                  *(record.get('aliases') or []), *(en.get('aliases') or [])]
         official = [row.get(k) for k in ('website', 'booking_url', 'cf_listing_url',

@@ -280,7 +280,7 @@ def main():
         venues, events, *_ = site.load(args.today)
         report['content'] = content_report(
             args.today, venues, events, closures=site.CLOSED_ALL, month=site.CLOSED_MONTH,
-            feed=feed_rows('events'), creators=feed_rows('creators'), articles=site.ARTICLES)
+            feed=feed_rows('events'), creators=feed_rows('creators'), articles=site.published_articles())
     except (OSError, ValueError, TypeError, KeyError, SystemExit):
         report['invalid_inputs'] = True
     print(json.dumps(report, ensure_ascii=False, sort_keys=True))
