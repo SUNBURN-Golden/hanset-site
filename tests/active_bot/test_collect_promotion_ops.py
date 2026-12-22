@@ -569,11 +569,16 @@ def test_policy_proposal_filters_inventory_and_uses_exclusive_private_output(set
             eligible(db, n, website=url)
             seed_rows(db, name=f'Discovery {n}', website=url, approved=False)
 
+        zeta = eligible(db, 7, website='https://zeta.com/hours')
+        alpha = eligible(db, 6, website='https://alpha.com/hours')
+
     def target(vid, name, domain):
         return {'venue_id': vid, 'venue_key': vid, 'name': name, 'domains': {domain},
                 'urls': [f'https://{domain}/hours'], 'tavily': None}
 
-    rows = [target('zeta', 'Zeta Spa', 'zeta.com'), target('alpha', 'Alpha Spa', 'alpha.com'),
+    rows = [dict(zeta, urls=['https://zeta.com/hours'], domains={'zeta.com'}),
+            dict(alpha, urls=['https://alpha.com/hours'], domains={'alpha.com'}),
+            target('sample', 'Sample Spa', 'sample.test'),
             target('ambiguous', 'Unmatched', 'unique.com'), target('ambiguous', 'Fixture 1', 'identity.com'),
             target('duplicate-a', 'Duplicate A', 'duplicate.com'), target('duplicate-b', 'Duplicate B', 'duplicate.com')]
     targets_file = settings.data_dir / 'web_targets.json'
@@ -589,10 +594,14 @@ def test_policy_proposal_filters_inventory_and_uses_exclusive_private_output(set
     result = cli(settings, 'policy', 'propose', '--out', draft)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)['proposed_approvals'] == 2
-    approvals = json.loads(draft.read_text())['approvals']
-    assert approvals == [{**approval(url, venue_id=vid, venue_key=vid),
-                          'domain_boundary_reviewed': False, 'approved_at': ''}
-                         for vid, url in [('alpha', 'https://alpha.com/hours'), ('zeta', 'https://zeta.com/hours')]]
+    data = json.loads(draft.read_text())
+    assert data['approvals'] == [
+        {**approval(url, venue_id=row['venue_id'], venue_key=row['venue_key']),
+         'domain_boundary_reviewed': False, 'approved_at': ''}
+        for row, url in [(alpha, 'https://alpha.com/hours'), (zeta, 'https://zeta.com/hours')]]
+    assert [(r['approval_index'], r['venue_name']) for r in data['reviews']] == [
+        (0, alpha['name']), (1, zeta['name'])]
+    assert all('웹사이트' in r['reason'] for r in data['reviews'])
     assert draft.stat().st_mode & 0o777 == 0o600
     with pytest.raises(CollectError, match='promotion_policy_invalid'):
         load_policy(draft)

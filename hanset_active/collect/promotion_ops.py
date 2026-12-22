@@ -170,12 +170,14 @@ def run_policy_propose(settings, *, out, clock=None):
         rows = {}
         for target in targets:
             key = identity(target)
+            venue = review.venues.get(key)
+            if venue is None:
+                continue
             for url in target['official_urls']:
                 reason = review.reason(target, url)
                 if reason:
                     source = source_identity(url, 'web')
-                    name = review.venues.get(key, target)['name']
-                    rows[(*key, source)] = (name, reason)
+                    rows[(*key, source)] = (venue['name'], reason)
         # Preserve the exact v1 row schema. Review metadata stays separate,
         # so even filling approval dates cannot make this draft installable.
         approvals, reviews = [], []
