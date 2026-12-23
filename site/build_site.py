@@ -531,6 +531,46 @@ def amenity_badges(v, limit=None):
             "".join(badge(label) for label in labels[:limit]) + '</div>') if labels else ""
 
 
+def confirmed_dropin(v):
+    value = (FOREIGNER.get(v["slug"]) or {}).get("dropin") or ""
+    return value.strip().lower().startswith("yes")
+
+
+def confirmed_visitor(v):
+    data = FOREIGNER.get(v["slug"]) or {}
+    dropin = (data.get("dropin") or "").strip().lower()
+    english = (data.get("english") or "").strip().lower()
+    english_ok = bool(english) and not english.startswith(("not ", "no")) and "not confirmed" not in english
+    return dropin.startswith("yes") or english_ok
+
+
+def confirmed_cold(v):
+    return "Great cold plunge" in amenity_labels(v)
+
+
+def save_button(v):
+    return (f'<button type="button" class="save-btn" data-save="{E(v["slug"])}" '
+            f'data-title="{E(v["title"])}" aria-pressed="false">Save</button>')
+
+
+def fact_strip(v, today):
+    price = price_short(v) if headline_publication(v, today) else E("Pending")
+    dropin = ((FOREIGNER.get(v["slug"]) or {}).get("dropin") or "").strip()
+    if confirmed_dropin(v):
+        visitor = "Open to visitors"
+    elif dropin and _is_confirmed(dropin):
+        visitor = "See venue rules"
+    else:
+        visitor = "Pending"
+    cold = "Yes" if confirmed_cold(v) else "Pending"
+    checked = dot(v["last_verified"]) if v["last_verified"] else "date not confirmed"
+    source = source_host_label(v["source"]) if v.get("source") else "Pending"
+    cells = (("Checked", E(checked)), ("Price", price), ("Visitors", E(visitor)),
+             ("Cold plunge", E(cold)), ("Source", E(source)))
+    items = "".join(f'<li><span>{label}</span><b>{value}</b></li>' for label, value in cells)
+    return f'<ul class="fact-strip" aria-label="Checked facts">{items}</ul>'
+
+
 def venue_image_path(v):
     """Consume optional assets from the separate image job; never generate images."""
     for extension in ("webp", "png"):
@@ -637,7 +677,7 @@ class Site:
             og += social_metadata(path, title, venue=venue, article=article, listing=listing)
         return (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
                 f'<title>{E(full)}</title><meta name="description" content="{E(desc)}">\n{robots}{canon}{og}'
-                f'<meta name="msvalidate.01" content="5986AEB0A3C1E9F1E558DA5CA02E1CE0" /><meta name="theme-color" content="#F5F2EC"><link rel="icon" href="/favicon.svg" type="image/svg+xml">'
+                f'<meta name="msvalidate.01" content="5986AEB0A3C1E9F1E558DA5CA02E1CE0" /><meta name="theme-color" content="#F4F1EB" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#121110" media="(prefers-color-scheme: dark)"><link rel="icon" href="/favicon.svg" type="image/svg+xml">'
                 f'{pretendard_preload}'
                 f'<link rel="preload" href="/assets/fonts/Excalifont/Excalifont-Regular.woff2" as="font" type="font/woff2" crossorigin>'
                 f'<link rel="stylesheet" href="/assets/css/site.css?v={self.css_version}"></head>')
@@ -647,12 +687,13 @@ class Site:
                        + f'>{tab_icon(key)}<span>{label}</span></a>' for key, label in TABS)
         return ('<a class="skip" href="#main">Skip to content</a><header class="site-header"><div class="wrap">'
                 f'<a class="brand" href="/">{BRAND_EN}</a><nav class="section-tabs" aria-label="Explore">{tabs}</nav>'
+                '<div class="header-tools"><a href="/finder/">Finder</a><a href="/saved/">Saved</a></div>'
                 '</div></header>')
 
     def foot(self, active):
         feature_link = '<a href="/hyrox-seoul/">Event guide</a>' if self.feature else ""
         return (f'<footer class="site-footer"><div class="wrap"><strong class="site-title">{BRAND_EN}</strong> · Train. Sweat. One set.'
-                f'<div class="flinks"><a href="/finder/">Finder</a><a href="/join/">Join</a><a href="/about/">About</a><a href="/guide/">Guide</a><a href="/archive/">Venue Sketches</a><a href="/events/">Events</a>{CREATORS_LINK if self.creators else ""}{feature_link}<a href="/faq/">FAQ</a><a href="/corrections/">Corrections</a>'
+                f'<div class="flinks"><a href="/finder/">Finder</a><a href="/saved/">Saved</a><a href="/join/">Join</a><a href="/about/">About</a><a href="/guide/">Guide</a><a href="/archive/">Venue Sketches</a><a href="/events/">Events</a>{CREATORS_LINK if self.creators else ""}{feature_link}<a href="/faq/">FAQ</a><a href="/corrections/">Corrections</a>'
                 f'<a href="/privacy/">Privacy</a></div>'
                 f'<p class="fsocial"><a class="ig ig-f" {IG_ATTRS}>{IG_SVG}<span>@hanset.mag</span></a></p>'
                 f'<p>Prices and closing days change. Every entry shows its check date and source. Confirm with the venue before you go.</p>'
@@ -672,6 +713,7 @@ class Site:
             if closure_is_active(closure, self.today) and venue_closure_applies(venue, closure):
                 dates.append(parse_evidence_date(closure["checked"]))
         self.modified[path] = max((d for d in dates if d and d <= self.today), default=None)
+        scripts = tuple(scripts) + (("saved.js",) if "saved.js" not in scripts else ())
         sc = "".join(f'<script src="/assets/js/{s}?v={asset_ver("js/"+s)}" defer></script>' for s in scripts)
         self.pages[path] = (self.head(title, desc, path, noindex, venue=venue, article=article, listing=listing)
             + (f'<body class="home"><a class="skip" href="#main">Skip to content</a><main id="main" class="wrap">{body}</main>'
@@ -1499,12 +1541,18 @@ def venue_contents(v, today, *, show_sunday=False):
     return (f'<a class="card-media" href="/finder/{v["slug"]}/" tabindex="-1" aria-hidden="true">{venue_media(v)}</a>'
             f'<div class="card-body"><h3><a href="/finder/{v["slug"]}/">{E(v["title"])}</a></h3>'
             f'<p class="card-type">{E(v["kind"])}</p><p class="card-meta">{E(v["area"] or v["location"])}'
-            f'{(" · " + price_short(v)) if headline_publication(v, today) else ""}</p>{sunday}{amenity_badges(v, limit=3)}'
+            f'{(" · " + price_short(v)) if headline_publication(v, today) else ""}</p>'
+            f'<p class="card-status"><span><b>Checked</b> {dot(v["last_verified"]) if v["last_verified"] else "date not confirmed"}</span>'
+            f'<span><b>Visitors</b> {"Open" if confirmed_dropin(v) else ("See rules" if _is_confirmed(((FOREIGNER.get(v["slug"]) or {}).get("dropin") or "")) else "Pending")}</span>'
+            f'<span><b>Cold plunge</b> {"Yes" if confirmed_cold(v) else "Pending"}</span></p>'
+            f'{sunday}{amenity_badges(v, limit=3)}'
+            f'<div class="card-tools">{save_button(v)}</div>'
             f'<p class="card-evidence">{fact_provenance(v, "Venue information", today, link_claims=True)}</p></div>')
 
 def venue_card(v, today):
     checked = v["last_verified"].isoformat() if v["last_verified"] else ""
     attrs = (f'data-slug="{v["slug"]}" data-city="{v["city_key"]}" data-type="{v["kind_key"]}" data-sunday="{v["sunday"]}" data-price="{int(headline_publication(v, today) is not None)}" data-cf="{1 if v["off"]["cf"] else 0}" data-hyrox="{1 if v["off"]["hyrox"] else 0}" data-sub="{v["sub"]}" data-order="{v["order"]}" data-date="{checked}" data-title="{E(v["title"])}" '
+             f'data-dropin="{1 if confirmed_dropin(v) else 0}" data-cold="{1 if confirmed_cold(v) else 0}" data-visitor="{1 if confirmed_visitor(v) else 0}" '
              f'data-name="{E(search_text(v))}"')
     return f'<article class="card venue-card" {attrs}>{venue_contents(v, today, show_sunday=True)}</article>'
 
@@ -1648,11 +1696,18 @@ def build(site, venues, events, today, vevents=(), creators=()):
     ordered = sorted(venues, key=lambda v: (not v["price"], v["status"] != "verified", -len(v["facts"]), v["order"]))
     cnt_box = sum(v["kind_key"] == "box" for v in venues); cnt_sauna = len(venues) - cnt_box
     seg = lambda g, items: '<div class="seg" data-seg="%s" role="group" aria-label="%s">' % (g, g.title()) + "".join(f'<button type="button" data-v="{k}" aria-pressed="false">{E(t)}</button>' for k, t in items) + "</div>"
+    city_count = lambda key: sum(v["city_key"] == key for v in venues)
+    place_word = lambda n: "place" if n == 1 else "places"
     explorer = f'''
 <form class="filters" aria-label="Filters">
  <div class="fgroup"><span>City</span>{seg("city", [("", "All"), ("seoul", "Seoul"), ("busan", "Busan"), ("jeju", "Jeju"), ("gyeonggi", "Gyeonggi")])}</div>
  <div class="fgroup"><span>Type</span>{seg("type", [("", "All"), ("box", "CrossFit · HYROX boxes"), ("sauna", "Saunas")])}</div>
  <div class="fgroup"><label for="f-q">Search name or area</label><input id="f-q" type="search" placeholder="e.g. Hannam, Busan, hotel" autocomplete="off"></div>
+ <div class="fgroup"><span>Visit</span><div class="seg" role="group" aria-label="Visit">
+ <label class="chip-check"><input id="f-dropin" type="checkbox"> Drop-in</label>
+ <label class="chip-check"><input id="f-cold" type="checkbox"> Cold plunge</label>
+ <label class="chip-check"><input id="f-visitor" type="checkbox"> Visitor-friendly</label>
+ </div></div>
  <details class="more-filters"><summary>More filters <span id="f-more-count"></span></summary><div class="more-filter-fields">
  <div class="fgroup"><label for="f-sub">Sauna type</label><select id="f-sub"><option value="">All</option><option value="hotel">Hotel Saunas</option><option value="boutique">Boutique Saunas</option><option value="spa">Large Spa · Hot Spring</option></select></div>
  <div class="fgroup"><label for="f-sort">Sort</label><select id="f-sort"><option value="">Default</option><option value="date">Recently checked</option><option value="name">A–Z</option></select></div>
@@ -1662,7 +1717,17 @@ def build(site, venues, events, today, vevents=(), creators=()):
  <div class="fgroup"><span>&nbsp;</span><button id="f-reset" data-reset type="button" class="btn btn-d">Start over</button></div>
  </div></details>
 </form>
-<p class="count" id="f-count" aria-live="polite">{len(venues)} places</p>
+<div class="finder-toolbar"><p class="count" id="f-count" aria-live="polite">{len(venues)} places</p>
+<div class="view-switch" role="group" aria-label="View"><button type="button" id="view-list" aria-pressed="true">List</button><button type="button" id="view-area" aria-pressed="false">Areas</button></div></div>
+<section class="area-board" id="area-board" hidden>
+<p>Choose a city. Street directions open from each place.</p>
+<div class="area-cities">
+<button type="button" id="jump-all" data-city="" aria-pressed="true"><b>All cities</b><span>{len(venues)} {place_word(len(venues))}</span></button>
+<button type="button" id="jump-seoul" data-city="seoul" aria-pressed="false"><b>Seoul</b><span>{city_count("seoul")} {place_word(city_count("seoul"))}</span></button>
+<button type="button" id="jump-gyeonggi" data-city="gyeonggi" aria-pressed="false"><b>Gyeonggi</b><span>{city_count("gyeonggi")} {place_word(city_count("gyeonggi"))}</span></button>
+<button type="button" id="jump-busan" data-city="busan" aria-pressed="false"><b>Busan</b><span>{city_count("busan")} {place_word(city_count("busan"))}</span></button>
+<button type="button" id="jump-jeju" data-city="jeju" aria-pressed="false"><b>Jeju</b><span>{city_count("jeju")} {place_word(city_count("jeju"))}</span></button>
+</div></section>
 <div class="grid" id="finder-list">{"".join(venue_card(v, today) for v in ordered)}</div>
 <div class="empty" id="f-empty" hidden><p id="f-no-match">No matching places. Try fewer filters.</p>
 <p id="f-no-sunday" hidden>Sunday opening is unverified for these places. Check the venue’s official page before you go.</p>
@@ -1675,7 +1740,8 @@ def build(site, venues, events, today, vevents=(), creators=()):
     illustrations = "".join(f'<li><a class="home-ill-link" href="/guide/#{k}">'
                             f'<img src="/assets/img/guide/{f}-thumb.png" width="252" height="315" loading="lazy" decoding="async" alt="{E(d)}">'
                             f'<span><b>{E(t)}</b><em>Open guide ›</em></span></a></li>' for k, f, t, d in ILLUSTRATIONS)
-    body = f'''<div class="home-search"><h1>HANSET, Sweat on Korea</h1>
+    body = f'''<div class="home-search"><p class="home-kicker">Korea wellness finder</p><h1>HANSET, Sweat on Korea</h1>
+<p class="home-lead">Saunas and training boxes, each with a check date.</p>
 <form class="search-form" action="/finder/" role="search"><label class="vh" for="home-q">Where do you want to sweat in Korea?</label>
 <input id="home-q" name="q" type="search" placeholder="Where do you want to sweat in Korea?" autocomplete="off" aria-controls="search-results"></form>
 <div class="home-switch" role="group" aria-label="Browse"><a class="selected" href="/sauna/">Sweat</a><a id="open-finder" href="finder/">Finder</a><a href="/magazine/">Magazine</a></div>
@@ -1697,6 +1763,13 @@ def build(site, venues, events, today, vevents=(), creators=()):
 <h2 class="sr-only">All venues</h2>
 {explorer}'''
     site.add("/finder/", f"{FINDER_LABEL} — Korea", "CrossFit and HYROX boxes, hotel and boutique saunas in Korea. Filter by city, type, Sunday hours and confirmed prices. Every entry with a check date and source.", fbody, "finder", ("finder.js",), listing=ordered)
+    saved_items = "".join(
+        f'<li data-saved-item="{E(v["slug"])}" hidden><a href="/finder/{E(v["slug"])}/">{E(v["title"])}</a></li>'
+        for v in ordered)
+    site.add("/saved/", "Saved places", "Places saved on this device. Nothing is sent to HANSET.",
+             '<div class="page"><h1>Saved places</h1><p class="lead">Saved on this device only.</p>'
+             f'<ul id="saved-list">{saved_items}</ul><p id="saved-empty">No saved places yet.</p>'
+             '<p><a class="btn btn-d" href="/finder/">Open Finder</a></p></div>', "finder", ("saved.js",))
 
     # ---- venue pages
     hyrox_v = [v for v in venues if v["hyrox"]]
@@ -1739,9 +1812,9 @@ def build(site, venues, events, today, vevents=(), creators=()):
         next_label = f'Next in this city: {E(nxt["title"])} ›' if same_city else f'Next: {E(nxt["title"])} ›'
         next_html = f'<p class="next-venue"><a href="/finder/{nxt["slug"]}/">{next_label}</a></p>'
         body = f'''<div class="detail"><p class="crumb"><a href="/finder/">{FINDER_LABEL}</a> › {E(v["city_ko"])}</p>
-{v_badges(v, today)}{amenity_badges(v)}<h1>{E(v["title"])}</h1><p class="muted">{E(v["location"])}</p>{stale}
+{v_badges(v, today)}{amenity_badges(v)}<h1>{E(v["title"])}</h1><p class="muted">{E(v["location"])}</p>{fact_strip(v, today)}{stale}
+<div class="btnrow detail-actions">{"".join(links)}{save_button(v)}</div>
 <div class="detail-media">{venue_media(v)}</div>
-<div class="btnrow detail-actions">{"".join(links)}</div>
 <section class="detail-glance" aria-labelledby="glance-heading"><h2 id="glance-heading">At a glance</h2>
 {glance}
 <p class="meta">Checked {dot(v["last_verified"])} {freshness(v["last_verified"], today)} · Reference <a href="{E(v["source"])}" rel="noopener noreferrer">{E(source_host_label(v["source"]))}</a></p></section>
