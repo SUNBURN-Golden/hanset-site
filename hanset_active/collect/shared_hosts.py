@@ -1,0 +1,28 @@
+"""Shared offline host veto for official review and Twin identity."""
+import re
+
+from hanset_active.util.urls import registrable_domain
+from .config import official_site
+from .promotion_policy import domain_host
+
+# Additional shared platforms seen in discovery. Match labels, including
+# country-specific variants, before considering any recorded ownership.
+SHARED = re.compile(
+    r'(?:^|[.-])(?:airbnb|agoda|expedia|hotels\w*|travelmyth|tripadvisor|'
+    r'kayak|trip|trivago|klook|yanolja|goodchoice|myrealtrip|traveloka|'
+    r'visitseoul|visitkorea|tourism|touristinfo|tourportal|'
+    r'obud|saunaasia|findmy\w*|hyresult\w*|hyrox\w*|roxskin|daangn|coupang|'
+    r'gmarket|carrot|tavily|gwangjunewsgic|wikipedia|wikimedia|namu|reddit|threads|twitter|'
+    r'x|tiktok|linkedin|facebook|youtube|instagram|naver|pstatic|daum|kakao|'
+    r'google|googleapis|googleusercontent|gstatic|amazonaws|cloudfront|'
+    r'cloudflare|jsdelivr|github|githubusercontent|wordpress|blogspot|'
+    r'blog\w*|news\w*|apis?\d*|cdn\d*|static|assets?|fonts?|maps?|search|'
+    r'listings?|directories|directory|reviews?|portal|marketplace|aggregator|ota)(?:[.-]|$)')
+
+
+def excluded_host(host):
+    """One-way veto only. A passing host is never proof of ownership."""
+    host = host.lower().rstrip('.')
+    return (not domain_host(host) or bool(SHARED.search(host))
+            or registrable_domain(host).startswith('booking.')
+            or not official_site('https://' + host))

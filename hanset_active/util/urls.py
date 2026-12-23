@@ -7,7 +7,8 @@ from .pii import strip_pii
 COLLECT_DENIED = ('instagram.com', 'instagr.am', 'cdninstagram.com')
 DENIED = COLLECT_DENIED
 DECLINED_LISTING_TERMS = ('runport', '런포트')
-MULTI_LABEL_SUFFIXES = frozenset({'co.kr', 'or.kr', 'go.kr', 'ac.kr', 'co.uk', 'com.au', 'co.jp'})
+MULTI_LABEL_SUFFIXES = frozenset({'co.kr', 'or.kr', 'go.kr', 'ac.kr', 'co.uk', 'com.au', 'co.jp',
+                                  'co.id', 'com.br', 'com.vn', 'co.za'})
 
 def canonicalize(url: str, base: str | None = None, *, preserve_path: bool = False) -> str:
     """Normalize identity by default; opt in to retaining a fetch path verbatim."""

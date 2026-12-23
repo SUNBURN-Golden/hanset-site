@@ -302,3 +302,10 @@ def test_historical_fields_keep_separate_groups_in_audit_and_backfill(setup, mon
     for key in ('pairs_assessed', 'independent_pairs'):
         assert audit['other'][key] == counts[key] == 1
     assert audit['other']['fact_candidates'] == 1
+
+
+def test_official_review_shared_platforms():
+    from hanset_active.collect.official_review import excluded_host
+    for host in ('media.gwangjunewsgic.com', 'example-ota.com', 'www.airbnb.com.br', 'cdn.example.org'):
+        assert excluded_host(host)
+    assert not excluded_host('spa.example.co.kr')

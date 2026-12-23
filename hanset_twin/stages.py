@@ -64,17 +64,33 @@ def discover(ctx, cursor):
                  'public_page_factual', 7, ('facts and validation metadata' if getattr(ctx, 'structured_only', False)
                                           else 'facts: keep history; quotes: 365 days; raw HTML stays in active store'), supported,
                  None if supported else f"state={s['state']}", at))
-        for v in ctx.active.execute('SELECT venue_key, name, name_ko, website, city FROM venues'):
-            if _owner_excluded(v['name'], v['name_ko'], v['website']):
-                continue
-            db.execute('INSERT OR IGNORE INTO candidate_branches(subject_ref,name,name_ko,website,city,origin,updated_at) VALUES (?,?,?,?,?,?,?)',
-                       ('active:' + v['venue_key'], v['name'], v['name_ko'], v['website'], v['city'], 'active_store', at)); n += 1
+        n += _discover_active_branches(ctx, at)
     for domain, note in SUPPORTED_NOTE.items():
         if structured and domain == 'catchtable.co.kr':
             continue
         db.execute('INSERT OR REPLACE INTO source_rights VALUES (?,?,?,?,?,?,?,?,?)',
                    (domain, 'sns' if 'instagram' in domain else 'third_party', '[]', 'none', None, 'not stored', 0, note, at))
     return cursor, n + _discover_csv_branches(db, _csv_branches(_load_csv_rows(ctx)), at)
+
+def _discover_active_branches(ctx, at, *, existing_only=False):
+    """Recheck changed active metadata even when the subject already has a branch."""
+    n = 0
+    for row in ctx.active.execute('SELECT venue_key, name, name_ko, website, city FROM venues'):
+        if _owner_excluded(row['name'], row['name_ko'], row['website']):
+            continue
+        ref = 'active:' + row['venue_key']
+        if not existing_only:
+            ctx.db.execute('''INSERT OR IGNORE INTO candidate_branches
+                (subject_ref,name,name_ko,website,city,origin,updated_at) VALUES (?,?,?,?,?,'active_store',?)''',
+                (ref, row['name'], row['name_ko'], row['website'], row['city'], at))
+        if onto.subject_reason(row):
+            ctx.db.execute("""UPDATE candidate_branches SET name=?, name_ko=?, website=?, updated_at=?
+                WHERE subject_ref=? AND origin='active_store'
+                  AND coalesce(resolution,'') NOT IN ('not_a_venue','not_sauna')""",
+                (row['name'], row['name_ko'], row['website'], at, ref))
+        n += 1
+    return n
+
 
 def _csv_branches(rows):
     branches = {}
@@ -539,12 +555,50 @@ def extract(ctx, cursor):
     return str(cursor or 0), n
 
 # 5. entity resolution --------------------------------------------------------
+def _record_exclusions(db, at):
+    exclusions = {bid: reason for bid, _, reason in onto.excluded_branches(db)}
+    db.executemany("INSERT OR IGNORE INTO entity_exclusions VALUES (?,?,?,'v1')",
+                   ((bid, reason, at) for bid, reason in exclusions.items()))
+    # A metadata correction can retire the last branch of a formerly valid brand.
+    db.execute("""INSERT OR IGNORE INTO entity_exclusions
+        SELECT v.entity_id, 'obsolete_brand', ?, 'v1' FROM eligible_entities v
+        WHERE v.entity_type='venue' AND v.kind LIKE 'brand:%'
+          AND NOT EXISTS (SELECT 1 FROM eligible_entities b
+                          WHERE b.parent_id=v.entity_id AND b.entity_type='branch')""", (at,))
+    return exclusions
+
+
+def reject_ineligible_subjects(db, at):
+    """Record decisions even for previously resolved subjects and fresh observations."""
+    exclusions = _record_exclusions(db, at)
+    for row in db.execute("SELECT * FROM candidate_branches WHERE origin='active_store'").fetchall():
+        reason = row['resolution']
+        if reason not in ('not_sauna', 'not_a_venue'):
+            reason = exclusions.get(row['branch_id']) or onto.subject_reason(row)
+        if not reason:
+            continue
+        ref = row['subject_ref']
+        if row['resolution'] != reason:
+            db.execute('UPDATE candidate_branches SET resolution=?, updated_at=? WHERE subject_ref=?',
+                       (reason, at, ref))
+        db.execute('''INSERT OR IGNORE INTO subject_rejections
+                      SELECT DISTINCT item_id, subject_ref, ?, ? FROM candidates WHERE subject_ref=?''',
+                   (reason, at, ref))
+        db.execute("""UPDATE candidates SET verdict='rejected', verdict_reason=?
+                      WHERE subject_ref=? AND (verdict IS NOT 'rejected' OR verdict_reason IS NOT ?)""",
+                   (reason, ref, reason))
+    return exclusions
+
+
 def entity_resolution(ctx, cursor):
     """CSV rows are the curated branch list. An active-bot venue joins a CSV branch only on an exact
     branch-keeping name match or the exact same website URL. Same domain alone (e.g. two hotels of one
     chain) is never merged; it goes to review. Article/listicle 'venues' without a venues row stay unresolved."""
     db, at, n = ctx.db, onto.now_iso(ctx.clock), 0
-    rows = db.execute('SELECT * FROM candidate_branches WHERE branch_id IS NULL ORDER BY origin DESC, subject_ref').fetchall()
+    reject_ineligible_subjects(db, at)
+    rows = db.execute("""SELECT * FROM candidate_branches WHERE branch_id IS NULL
+        AND coalesce(resolution,'') NOT IN ('not_a_venue','not_sauna')
+        ORDER BY origin DESC, subject_ref""").fetchall()
     for c in rows:  # verified_csv first (DESC on origin)
         if _owner_excluded(c['name'], c['name_ko'], c['website']):
             continue
@@ -561,7 +615,9 @@ def entity_resolution(ctx, cursor):
         db.execute('INSERT OR IGNORE INTO review_queue VALUES (?,?,?,?,?,?)', (deterministic_id('rq', 'unresolved', subject), 'unresolved_subject', subject,
                    json.dumps({'reason': 'observation subject is not a venue record (likely an article/list page); not merged into any branch'}, ensure_ascii=False), 'open', at))
         db.execute("UPDATE candidates SET verdict='rejected', verdict_reason='unresolved_subject' WHERE subject_ref=? AND verdict IS NULL", (subject,))
-    db.execute('UPDATE candidates SET branch_id=(SELECT branch_id FROM candidate_branches b WHERE b.subject_ref=candidates.subject_ref) WHERE branch_id IS NULL')
+    db.execute("""UPDATE candidates SET branch_id=(SELECT branch_id FROM candidate_branches b
+        WHERE b.subject_ref=candidates.subject_ref) WHERE branch_id IS NULL
+        AND coalesce(verdict_reason,'') NOT IN ('not_a_venue','not_sauna')""")
     return cursor, n
 
 def _url_key(u):
@@ -571,26 +627,27 @@ def _url_key(u):
 def _match(db, c):
     keys = {onto.branch_key(c['name']), onto.branch_key(c['name_ko'])} - {''}
     for k in keys:
-        hit = db.execute("SELECT a.entity_id FROM aliases a JOIN entities e USING(entity_id) WHERE e.entity_type='branch' AND a.normalized=?", (k,)).fetchall()
+        hit = db.execute("SELECT a.entity_id FROM aliases a JOIN eligible_entities e USING(entity_id) WHERE e.entity_type='branch' AND a.normalized=?", (k,)).fetchall()
         if len(hit) == 1: return hit[0][0], 'name_exact'
-    if _own_site(c['website']):
+    dom = onto.brand_domain(c['website'])
+    if dom:
         u = _url_key(c['website'])
-        hit = db.execute("SELECT entity_id FROM external_ids WHERE system='website' AND external_id=?", (u,)).fetchall()
+        hit = db.execute("SELECT entity_id FROM external_ids JOIN eligible_entities USING(entity_id) WHERE system='website' AND external_id=?", (u,)).fetchall()
         if len(hit) == 1: return hit[0][0], 'website_exact'
-        dom = registrable_domain(c['website'])
-        same = db.execute("SELECT entity_id FROM external_ids WHERE system='domain' AND external_id=?", (dom,)).fetchall()
+        same = db.execute("SELECT entity_id FROM external_ids JOIN eligible_entities USING(entity_id) WHERE system='domain' AND external_id=?", (dom,)).fetchall()
         if same:
             db.execute('INSERT OR IGNORE INTO review_queue VALUES (?,?,?,?,?,?)', (deterministic_id('rq', 'possible_same', c['subject_ref']), 'possible_same_branch', c['subject_ref'],
                        json.dumps({'domain': dom, 'branches': [s[0] for s in same], 'reason': 'same domain only; branches are never auto-merged'}), 'open', onto.now_iso()))
     return None, 'new'
 
 def _make_branch(db, c, clock):
-    dom = registrable_domain(c['website']) if _own_site(c['website']) else None
+    dom = onto.brand_domain(c['website'])
     venue = onto.ensure_entity(db, 'venue', None, 'brand:' + (dom or onto.branch_key(c['name'])), name=dom or c['name'], origin=c['origin'], clock=clock)
     bid = onto.ensure_entity(db, 'branch', venue, 'branch', name=c['name'], qualifiers={'key': onto.branch_key(c['name']), 'city': c['city']}, origin=c['origin'], clock=clock)
     for alias, lang in ((c['name'], 'en'), (c['name_ko'], 'ko')): onto.add_alias(db, bid, alias, lang)
     if dom:  # portal URLs are not branch identifiers
-        db.execute('INSERT OR IGNORE INTO external_ids VALUES (?,?,?)', (bid, 'website', _url_key(c['website'])))
+        if key := _url_key(c['website']):
+            db.execute('INSERT OR IGNORE INTO external_ids VALUES (?,?,?)', (bid, 'website', key))
         db.execute('INSERT OR IGNORE INTO external_ids VALUES (?,?,?)', (bid, 'domain', dom))
     return bid
 
@@ -620,20 +677,19 @@ def state_update(ctx, cursor):
     db, n = ctx.db, 0
     at = onto.now_iso(ctx.clock)
     exclusions = _close_inapplicable_facts(db, at)
-    non_venue_ids = {bid for bid, reason in exclusions.items() if reason == 'not_a_venue'}
     items = db.execute('''SELECT DISTINCT w.item_id, w.seq, w.fetched_at, w.origin FROM work_items w JOIN candidates c USING(item_id)
         WHERE w.seq>? AND w.origin!='official_snippet' ORDER BY w.seq LIMIT ?''', (int(cursor or 0), ctx.batch)).fetchall()
     for w in items:
         if db.execute("SELECT 1 FROM candidates WHERE item_id=? AND (verdict IS NULL)", (w['item_id'],)).fetchone():
             break  # upstream not finished for this item; resume next cycle
-        _apply_work_item(db, w, ctx.clock, non_venue_ids=non_venue_ids)
+        _apply_work_item(db, w, ctx.clock, excluded_ids=exclusions)
         cursor = w['seq']; n += 1
-    n += _apply_snippet_facts(ctx, at, ctx.snippets, non_venue_ids)
+    n += _apply_snippet_facts(ctx, at, ctx.snippets, exclusions)
     reconcile_placeholders(db, ctx.clock, exclusions=exclusions)
     onto.refresh_conflicts(db, ctx.clock)
     return str(cursor or 0), n
 
-def _apply_snippet_facts(ctx, at, snippets, non_venue_ids):
+def _apply_snippet_facts(ctx, at, snippets, exclusions):
     """Reconcile current snippets and their withdrawn slots within one transaction."""
     db, n = ctx.db, 0
     items = db.execute("""SELECT w.*, EXISTS(SELECT 1 FROM candidates c WHERE c.item_id=w.item_id
@@ -660,7 +716,7 @@ def _apply_snippet_facts(ctx, at, snippets, non_venue_ids):
         if item_id in history and not open_slots[item_id]:
             # Returning evidence opens a fresh period after the previous withdrawal.
             item = {**dict(w), 'fetched_at': max(at, history[item_id], w['fetched_at'])}
-        applied = _apply_work_item(db, item, ctx.clock, non_venue_ids=non_venue_ids,
+        applied = _apply_work_item(db, item, ctx.clock, excluded_ids=exclusions,
                                    prior_starts=prior_starts[w['canonical_url']], removed_at=at)
         open_slots[item_id].difference_update(applied)
         for slot, created in applied.items():
@@ -679,14 +735,14 @@ def _apply_snippet_facts(ctx, at, snippets, non_venue_ids):
             onto.apply_snapshot(db, eid, attr, url, [], at=end, clock=ctx.clock, snippet_id=item_id)
     return n
 
-def _apply_work_item(db, w, clock, extra_slots=(), skip_slots=(), *, non_venue_ids=(),
+def _apply_work_item(db, w, clock, extra_slots=(), skip_slots=(), *, excluded_ids=(),
                      prior_starts=None, removed_at=None):
     """Apply every accepted candidate of one work item through the temporal state machine.
     extra_slots are (entity_id, attribute, source_url) slots the item used to feed: they get an
     empty snapshot when the new rules no longer produce a value, closing the old facts."""
     groups = {}
     for c in db.execute("SELECT * FROM candidates WHERE item_id=? AND verdict='accepted'", (w['item_id'],)):
-        if not c['branch_id'] or c['branch_id'] in non_venue_ids: continue
+        if not c['branch_id'] or c['branch_id'] in excluded_ids: continue
         for etype, kind, q, attr, value, unit in _map_candidate(c, w):
             if value is None: continue
             eid = onto.subject_entity(db, c['branch_id'], etype, kind, q, clock)
@@ -711,15 +767,17 @@ def _map_candidate(candidate, work_item):
         field = 'bath_layout'
     return onto.map_field(field, json.loads(candidate['value_json']) if candidate['value_json'] else None)
 
-def _item_slots(db, w, clock, *, accepted_only=True, non_venue_ids=()):
+def _item_slots(db, w, clock, *, accepted_only=True, excluded_ids=()):
     """Slots (entity, attribute, source_url) this item currently feeds with accepted values."""
     out = {(r['entity_id'], r['attribute'], r['source_url']) for r in db.execute(
         '''SELECT f.entity_id, f.attribute, f.source_url FROM facts f
            JOIN candidates c ON f.origin_ref=c.origin_ref WHERE c.item_id=?
+           AND coalesce(c.verdict_reason,'') NOT IN ('not_sauna','not_a_venue')
            AND f.effective_to IS NULL''', (w['item_id'],))}
-    verdict_filter = " AND verdict='accepted'" if accepted_only else ""
+    verdict_filter = (" AND verdict='accepted'" if accepted_only else
+                      " AND coalesce(verdict_reason,'') NOT IN ('not_sauna','not_a_venue')")
     for c in db.execute("SELECT * FROM candidates WHERE item_id=?" + verdict_filter, (w['item_id'],)).fetchall():
-        if not c['branch_id'] or c['branch_id'] in non_venue_ids: continue
+        if not c['branch_id'] or c['branch_id'] in excluded_ids: continue
         for etype, kind, q, attr, value, unit in _map_candidate(c, w):
             if value is None: continue
             out.add((onto.subject_entity(db, c['branch_id'], etype, kind, q, clock), attr, c['source_url']))
@@ -757,12 +815,14 @@ def _reextract(ctx):
              if w['origin'] == 'official_snippet' or w['item_id'] in csv_rows]
     if ctx.active is not None:
         ctx._active_docs = {}
+        _discover_active_branches(ctx, at, existing_only=True)
         items.extend(db.execute("SELECT * FROM work_items WHERE origin='active_store' ORDER BY seq").fetchall())
         items.sort(key=lambda w: w['seq'])
+    exclusions = reject_ineligible_subjects(db, at)
     slots = {}
     for w in items:
         if w['origin'] != 'official_snippet':
-            slots[w['item_id']] = _item_slots(db, w, ctx.clock)
+            slots[w['item_id']] = _item_slots(db, w, ctx.clock, excluded_ids=exclusions)
         db.execute('DELETE FROM candidates WHERE item_id=?', (w['item_id'],))
         if w['item_id'] in csv_rows:
             line, row = csv_rows[w['item_id']]
@@ -774,15 +834,14 @@ def _reextract(ctx):
     entity_resolution(ctx, None)
     while evidence_verify(ctx, None)[1]:
         pass  # verify in batches until every re-derived candidate has a verdict
-    exclusions = _close_inapplicable_facts(db, at)
-    non_venue_ids = {bid for bid, reason in exclusions.items() if reason == 'not_a_venue'}
+    _close_inapplicable_facts(db, at, exclusions=exclusions)
     # Re-derive every historical item, but apply only the latest snapshot feeding each
     # active source slot. Replaying old snapshots at today's time would resurrect history.
     latest = {}
     current_slots = {}
     for w in items:
         if w['origin'] == 'active_store':
-            keys = slots[w['item_id']] | _item_slots(db, w, ctx.clock, accepted_only=False, non_venue_ids=non_venue_ids)
+            keys = slots[w['item_id']] | _item_slots(db, w, ctx.clock, accepted_only=False, excluded_ids=exclusions)
             current_slots[w['item_id']] = keys
             for key in keys:
                 rank = (w['fetched_at'] or '', w['seq'])
@@ -794,8 +853,8 @@ def _reextract(ctx):
         skip = {key for key in current_slots.get(w['item_id'], ()) if latest[key][1] != w['item_id']}
         _apply_work_item(db, {**dict(w), 'fetched_at': at}, ctx.clock,
                          extra_slots=slots[w['item_id']] | current_slots.get(w['item_id'], set()),
-                         skip_slots=skip, non_venue_ids=non_venue_ids)
-    _apply_snippet_facts(ctx, at, snippets, non_venue_ids)
+                         skip_slots=skip, excluded_ids=exclusions)
+    _apply_snippet_facts(ctx, at, snippets, exclusions)
     reconcile_placeholders(db, ctx.clock, exclusions=exclusions)
     onto.refresh_conflicts(db, ctx.clock)
     recompute_views(ctx, None)
@@ -811,24 +870,20 @@ def _reextract(ctx):
     return result
 
 
-def _close_inapplicable_facts(db, at):
+def _close_inapplicable_facts(db, at, *, exclusions=None):
     """Close inapplicable periods before a snapshot can supersede them."""
-    exclusions = {bid: reason for bid, _, reason in onto.excluded_branches(db)}
-    for bid, classification in exclusions.items():
-        reason = 'not_applicable' if classification == 'not_sauna' else 'not_a_venue'
-        closed = db.execute('''
-            WITH RECURSIVE subtree(entity_id) AS (
-                SELECT ? UNION ALL
-                SELECT e.entity_id FROM entities e JOIN subtree s ON e.parent_id=s.entity_id
-            )
-            UPDATE facts SET effective_to=max(effective_from, ?), closed_reason=?
-            WHERE entity_id IN (SELECT entity_id FROM subtree) AND effective_to IS NULL
-              AND (status='unverified' OR (?='not_a_venue' AND status IN ('fact','source_claim')))
-            RETURNING fact_id, entity_id, attribute, status, effective_to
-        ''', (bid, at, reason, reason)).fetchall()
-        db.executemany('INSERT OR IGNORE INTO corrections VALUES (?,?,?,?,?,?,?)',
-                       ((deterministic_id('corr', fid, None), eid, attr, fid, None, 'evidence_removed', closed_at)
-                        for fid, eid, attr, status, closed_at in closed if status != 'unverified'))
+    if exclusions is None:
+        exclusions = _record_exclusions(db, at)
+    closed = db.execute("""
+        UPDATE facts SET effective_to=max(effective_from, ?),
+            closed_reason=CASE s.reason WHEN 'not_sauna' THEN 'not_applicable' ELSE 'not_a_venue' END
+        FROM excluded_subtrees s WHERE facts.entity_id=s.entity_id AND effective_to IS NULL
+          AND status IN ('unverified','fact','source_claim')
+        RETURNING fact_id, entity_id, attribute, status, effective_to
+    """, (at,)).fetchall()
+    db.executemany('INSERT OR IGNORE INTO corrections VALUES (?,?,?,?,?,?,?)',
+                   ((deterministic_id('corr', fid, None), eid, attr, fid, None, 'evidence_removed', closed_at)
+                    for fid, eid, attr, status, closed_at in closed if status != 'unverified'))
     return exclusions
 
 
@@ -836,7 +891,7 @@ def reconcile_placeholders(db, clock=None, *, exclusions=None):
     at = onto.now_iso(clock)
     if exclusions is None:
         exclusions = _close_inapplicable_facts(db, at)
-    for (bid,) in db.execute("SELECT entity_id FROM entities WHERE entity_type='branch'").fetchall():
+    for (bid,) in db.execute("SELECT entity_id FROM eligible_entities WHERE entity_type='branch'").fetchall():
         if bid in exclusions:
             continue
         for etype, kind, attr in onto.REQUIRED_SLOTS:
@@ -855,8 +910,12 @@ def reconcile_placeholders(db, clock=None, *, exclusions=None):
 def recompute_views(ctx, cursor):
     from .query import branch_view
     db, at, n = ctx.db, onto.now_iso(ctx.clock), 0
-    for (bid,) in db.execute("SELECT entity_id FROM entities WHERE entity_type='branch'").fetchall():
-        db.execute('INSERT OR REPLACE INTO service_views VALUES (?,?,?)', (bid, json.dumps(branch_view(db, bid), ensure_ascii=False), at)); n += 1
+    for (bid,) in db.execute("SELECT entity_id FROM eligible_entities WHERE entity_type='branch'").fetchall():
+        db.execute('''INSERT INTO service_view_cache VALUES (?,?,?) ON CONFLICT(branch_id)
+                      DO UPDATE SET view_json=excluded.view_json, computed_at=excluded.computed_at
+                      WHERE view_json != excluded.view_json''',
+                   (bid, json.dumps(branch_view(db, bid), ensure_ascii=False), at))
+        n += 1
     return cursor, n
 
 # 9. quality check -----------------------------------------------------------
@@ -865,7 +924,7 @@ def quality_check(ctx, cursor):
     seen = set()
     checks = ('ai_value_present', 'missing_evidence', 'portal_title_as_name',
               'maintenance_window_as_hours', 'temperature_out_of_range', 'stale_90d',
-              'non_sauna_branch_suspect')
+              'non_sauna_branch_suspect', 'excluded_domain_brand')
     def issue(check, ref, details):
         nonlocal n
         iid = deterministic_id('qi', check, ref)
@@ -887,9 +946,13 @@ def quality_check(ctx, cursor):
         if any(x < 0 or x > 130 for x in vals): issue('temperature_out_of_range', r[0], str(v))
     for r in db.execute("SELECT fact_id FROM facts WHERE status!='unverified' AND effective_to IS NULL AND last_confirmed_at < datetime('now','-90 days')"):
         issue('stale_90d', r[0], 'not re-confirmed in 90 days')
-    for bid, name in db.execute("SELECT entity_id, name FROM entities WHERE entity_type='branch'"):
+    for bid, name in db.execute("SELECT entity_id, name FROM eligible_entities WHERE entity_type='branch'"):
         if onto.classify_branch(name) == 'not_sauna':
             issue('non_sauna_branch_suspect', bid, f"{name}: typed sauna by active bot; needs sauna evidence")
+    for eid, kind in db.execute("""SELECT entity_id, kind FROM eligible_entities
+                                  WHERE entity_type='venue' AND kind LIKE 'brand:%'"""):
+        if onto.invalid_brand(kind):
+            issue('excluded_domain_brand', eid, 'Excluded domain used as an operator brand')
     for row in db.execute("SELECT issue_id, check_id FROM quality_issues WHERE state='open'").fetchall():
         if row['check_id'] in checks and row['issue_id'] not in seen:
             db.execute("UPDATE quality_issues SET state='resolved' WHERE issue_id=?", (row['issue_id'],))

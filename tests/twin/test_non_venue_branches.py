@@ -80,10 +80,8 @@ def test_daemon_seeds_required_slots_only_for_saunas(env):
         JOIN entities b ON b.entity_id=s.parent_id WHERE f.status='unverified' GROUP BY b.name""").fetchall()
     assert [tuple(r) for r in rows] == [('Spa Lei', len(onto.REQUIRED_SLOTS))]
     report = summary(twin, date(2026, 11, 30))
-    assert report['non_venue_branches'] == {
-        'count': 1, 'names': ['서울 찜질방 추천 BEST 3, 추위를 녹이는 겨울 이색 데이트 장소'],
-    }
-    assert report['q1_excluded_branches'] == ['CrossFit Hannam']
+    assert report['rejected_subjects'] == {'not_a_venue': 1, 'not_sauna': 1}
+    assert report['q1_excluded_branches'] == []
     assert report['q1']['branches'] == 1
 
 
@@ -148,7 +146,7 @@ def test_legacy_periods_close_without_replaying_article_evidence(env, monkeypatc
     assert periods[deep_fact]['closed_reason'] == 'not_a_venue'
     for fid, status, name in existing:
         expected = ('not_a_venue' if name == ARTICLE else
-                    'not_applicable' if name == 'CrossFit Hannam' and status == 'unverified' else None)
+                    'not_applicable' if name == 'CrossFit Hannam' else None)
         row = periods[fid]
         assert row['closed_reason'] == expected
         if expected:
@@ -158,11 +156,11 @@ def test_legacy_periods_close_without_replaying_article_evidence(env, monkeypatc
 
     corrections = {tuple(r) for r in twin.execute('SELECT old_fact_id, new_fact_id, kind FROM corrections')}
     assert corrections == {(fid, None, 'evidence_removed') for fid, status, name in existing
-                           if name == ARTICLE and status in ('fact', 'source_claim')}
+                           if name in (ARTICLE, 'CrossFit Hannam') and status in ('fact', 'source_claim')}
     report = summary(twin, date(2026, 11, 30))
     assert report['closed_periods'] == {
         'not_a_venue': sum(r['branch_name'] == ARTICLE for r in existing),
-        'not_applicable': sum(r['branch_name'] == 'CrossFit Hannam' and r['status'] == 'unverified' for r in existing),
+        'not_applicable': sum(r['branch_name'] == 'CrossFit Hannam' for r in existing),
     }
     assert report['non_venue_branches'] == {'count': 1, 'names': [ARTICLE]}
 

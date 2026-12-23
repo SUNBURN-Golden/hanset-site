@@ -10,7 +10,8 @@ WEEKDAYS = {'mon': 0, 'tue': 1, 'wed': 2, 'thu': 3, 'fri': 4, 'sat': 5, 'sun': 6
             '월': 0, '화': 1, '수': 2, '목': 3, '금': 4, '토': 5, '일': 6}
 
 def _facts(db, branch_id, etype=None, kind=None, attribute=None, at=None):
-    sql = '''SELECT f.*, e.entity_type, e.kind, e.qualifiers FROM facts f JOIN entities e USING(entity_id)
+    entities = 'entities' if at else 'eligible_entities'
+    sql = f'''SELECT f.*, e.entity_type, e.kind, e.qualifiers FROM facts f JOIN {entities} e USING(entity_id)
              WHERE (e.entity_id=? OR e.parent_id=?)'''
     args = [branch_id, branch_id]
     if at:
@@ -35,7 +36,9 @@ def slot(db, branch_id, etype, kind, attribute, at=None):
     return {'state': 'conflict' if len(values) > 1 else 'known', 'evidence': [evidence(r) for r in known]}
 
 def branch_view(db, branch_id):
-    b = db.execute('SELECT * FROM entities WHERE entity_id=?', (branch_id,)).fetchone()
+    b = db.execute("SELECT name FROM eligible_entities WHERE entity_id=? AND entity_type='branch'", (branch_id,)).fetchone()
+    if b is None:
+        return None
     view = {'branch_id': branch_id, 'name': b['name'], 'slots': {}}
     for r in _facts(db, branch_id):
         key = f"{r['entity_type']}.{r['kind'] or ''}.{r['attribute']}"
@@ -71,10 +74,10 @@ def _open_issue_refs(db, check_id):
 def q1_excluded_branch_ids(db):
     """Branches with an open non_sauna_branch_suspect issue (e.g. CrossFit boxes typed sauna
     by the active bot): excluded from Q1's candidate list and reported separately."""
-    return _open_issue_refs(db, 'non_sauna_branch_suspect')
+    return {row['branch_id'] for row in q1_excluded(db)}
 
 def q1_excluded(db):
-    rows = db.execute('''SELECT q.ref, e.name FROM quality_issues q LEFT JOIN entities e ON e.entity_id=q.ref
+    rows = db.execute('''SELECT q.ref, e.name FROM quality_issues q JOIN eligible_entities e ON e.entity_id=q.ref
         WHERE q.check_id='non_sauna_branch_suspect' AND q.state='open' ORDER BY e.name''').fetchall()
     return [{'branch_id': r[0], 'name': r[1], 'reason': 'non_sauna_branch_suspect'} for r in rows]
 
@@ -90,9 +93,9 @@ def q_rapid_cold_foreigner_day_pass(db, today: date):
     flagged maintenance_window_as_hours never count towards open_today."""
     out = []
     excluded = q1_excluded_branch_ids(db)
-    excluded.update(bid for bid, _, reason in excluded_branches(db) if reason == 'not_a_venue')
+    excluded.update(bid for bid, _, _ in excluded_branches(db))
     flagged_hours = _open_issue_refs(db, 'maintenance_window_as_hours')
-    for (bid,) in db.execute("SELECT entity_id FROM entities WHERE entity_type='branch' ORDER BY name").fetchall():
+    for bid, name in db.execute("SELECT entity_id, name FROM eligible_entities WHERE entity_type='branch' ORDER BY name").fetchall():
         if bid in excluded:
             continue
         rapid = slot(db, bid, 'facility', 'rapid_cold_plunge', 'exists')
@@ -121,7 +124,7 @@ def q_rapid_cold_foreigner_day_pass(db, today: date):
         }
         answered = sum(v not in ('unverified', 'undecidable', 'conflict') for v in criteria.values())
         verdict = 'no' if 'no' in criteria.values() or criteria['open_today'] == 'closed' else ('yes' if all(v in ('yes', 'open') for v in criteria.values()) else 'unknown')
-        out.append({'branch_id': bid, 'name': db.execute('SELECT name FROM entities WHERE entity_id=?', (bid,)).fetchone()[0], 'verdict': verdict,
+        out.append({'branch_id': bid, 'name': name, 'verdict': verdict,
                     'criteria': criteria, 'answered_criteria': answered,
                     'evidence': {'rapid_cold_plunge': rapid['evidence'], 'foreigner': foreign['evidence'], 'access': access['evidence'], 'day_pass': passes, 'closures': closures}})
     return out
