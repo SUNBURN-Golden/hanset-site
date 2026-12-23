@@ -17,6 +17,8 @@ from typing import NamedTuple
 from urllib.parse import quote, unquote, urljoin, urlparse
 from zoneinfo import ZoneInfo
 import verified as VF
+import i18n as LC
+import ko_copy as KO
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT.parent
@@ -66,19 +68,22 @@ def source_caption(label, url):
 def source_host_label(url):
     return "Official page" if runport_citation(url) else host(url)
 def ymd(s): return dt.date.fromisoformat(s)
-def dot(d): return d.strftime("%Y.%m.%d") if d else "date not confirmed"
+def dot(d): return d.strftime("%Y.%m.%d") if d else ("날짜 확인 중" if LC.is_ko() else "date not confirmed")
 def is_outdated(checked_on, today):
     return checked_on is not None and (today - checked_on).days > STALE_DAYS
 
 def freshness(checked_on, today):
-    return badge(OUTDATED, "badge-old") if checked_on and is_outdated(checked_on, today) else ""
+    label = KO.OUTDATED if LC.is_ko() else OUTDATED
+    return badge(label, "badge-old") if checked_on and is_outdated(checked_on, today) else ""
 
 def closure_provenance(c, today):
     raw = c.get("checked") or ""
     checked = parse_evidence_date(raw)
     checked_text = dot(checked) if checked else f'{raw} (date not confirmed)'.strip()
-    return (f'Checked {E(checked_text)} · <a href="{E(c["url"])}" rel="noopener noreferrer">'
-            f'{E(source_caption(c["source"], c["url"]))}</a> {freshness(checked, today)}')
+    checked_word = "확인" if LC.is_ko() else "Checked"
+    source = KO.label(c["source"]) if LC.is_ko() else c["source"]
+    return (f'{checked_word} {E(checked_text)} · <a href="{E(c["url"])}" rel="noopener noreferrer">'
+            f'{E(source_caption(source, c["url"]))}</a> {freshness(checked, today)}')
 def wd(d): return WD[d.weekday()]
 def span(a, b, ref_year):
     def f(d):
@@ -115,8 +120,11 @@ def venue_closure_applies(v, c):
 def closed_row(v, today):
     c = active_closed(today).get(v["slug"])
     if not c or not venue_closure_applies(v, c):
-        return f'<tr><th>Closed on</th><td class="unk">{CLOSED_CHECK}</td></tr>'
-    return (f'<tr><th>Closed on</th><td>{E(c["closed"])}<br>'
+        heading = shown("Closed on")
+        check = KO.CLOSED_CHECK if LC.is_ko() else CLOSED_CHECK
+        return f'<tr><th>{heading}</th><td class="unk">{check}</td></tr>'
+    closed = KO.closed(c["closed"]) if LC.is_ko() else c["closed"]
+    return (f'<tr><th>{shown("Closed on")}</th><td>{E(closed)}<br>'
             f'<small class="fact-source">{closure_provenance(c, today)}</small></td></tr>')
 
 try: CLOSED_MONTH = json.loads((ROOT / "content/closed_month.json").read_text(encoding="utf-8"))
@@ -136,13 +144,20 @@ def closed_month_block(today, by_slug):
             v, c = by_slug.get(slug), CLOSED_ALL.get(slug)
             if not v or not closure_is_active(c, today, occurrence=d) or not venue_closure_applies(v, c):
                 continue
-            note = (" (may change around holidays)" if "may change" in c["closed"] else "") + (" (maintenance)" if it.get("note") == "maintenance" else "")
+            if LC.is_ko():
+                note = (" (공휴일 전후에는 바뀔 수 있어요)" if "may change" in c["closed"] else "") + (" (보수)" if it.get("note") == "maintenance" else "")
+            else:
+                note = (" (may change around holidays)" if "may change" in c["closed"] else "") + (" (maintenance)" if it.get("note") == "maintenance" else "")
             links.append(f'<span class="closure-entry"><a href="{E(c["url"])}" rel="noopener noreferrer">{E(v["title"])}</a>{note}'
                          f'<small class="fact-source">{closure_provenance(c, today)}</small></span>')
-        if links: rows.append(f'<li>{MON[d.month]} {d.day} ({wd(d)}): {" · ".join(links)}</li>')
+        if links:
+            stamp = f'{d.month}월 {d.day}일' if LC.is_ko() else f'{MON[d.month]} {d.day} ({wd(d)})'
+            rows.append(f'<li>{stamp}: {" · ".join(links)}</li>')
     if not rows: return ""
-    return (f'<section class="closed-month"><h2>{E(CLOSED_MONTH["title"])}</h2><ul class="clean">{"".join(rows)}</ul>'
-            '<p class="muted">Hours can change, so check before you go.</p></section>')
+    title = "이번 달 휴무일" if LC.is_ko() else CLOSED_MONTH["title"]
+    note = "운영은 바뀔 수 있어요. 가기 전에 확인해 주세요." if LC.is_ko() else "Hours can change, so check before you go."
+    return (f'<section class="closed-month"><h2>{E(title)}</h2><ul class="clean">{"".join(rows)}</ul>'
+            f'<p class="muted">{note}</p></section>')
 FCHK_KEYS = [("tattoo", "Tattoos"), ("card", "Foreign card payment"), ("english", "English booking / staff"), ("dropin", "Drop-in for visitors")]
 SAUNA_PKG_KEYS = [
     ("public_access", "General public access"),
@@ -169,15 +184,16 @@ def fchk(v, today, *, pending=None):
     for key, label in keys:
         value = d.get(key, "")
         parts = venue_field_parts(v, key, value, today, visitor=True) if _is_confirmed(value) else []
-        cell = f'<td>{field_parts_html(parts)}</td>' if parts else '<td class="unk">Not confirmed</td>'
-        row = f'<tr><th>{E(label)}</th>{cell}</tr>'
+        cell = f'<td>{field_parts_html(parts)}</td>' if parts else f'<td class="unk">{shown("Not confirmed")}</td>'
+        row = f'<tr><th>{E(shown(label))}</th>{cell}</tr>'
         if pending is not None and (not parts or all(text.startswith("Not confirmed") for text, _ in parts)):
             pending.append((label, row))
         else:
             rows.append(row)
     if not rows:
         return ""
-    return f'<h2>Foreigner &amp; visitor access checklist</h2><table class="facts"><tbody>{"".join(rows)}</tbody></table>'
+    heading = "외국인 · 방문객 이용 체크리스트" if LC.is_ko() else "Foreigner &amp; visitor access checklist"
+    return f'<h2>{heading}</h2><table class="facts"><tbody>{"".join(rows)}</tbody></table>'
 
 GUIDES = [  # (slug, title, description); page bodies are built in guides()
     ("tattoo-friendly-saunas-korea", "Tattoos and saunas in Korea", "What official pages of Korean hotel saunas and spas say about tattoos. Verified, dated, sourced."),
@@ -196,29 +212,55 @@ def guides(site, venues, today):
             parts = venue_field_parts(v, key, value, today, visitor=True, guide=True)
             if not parts:
                 continue
-            rows.append(f'<tr><th><a href="/finder/{v["slug"]}/">{E(v["title"])}</a><br>'
+            shown_parts = [(KO.foreigner(text) if LC.is_ko() else text, note) for text, note in parts]
+            rows.append(f'<tr><th><a href="{U("/finder/" + v["slug"] + "/")}">{E(v["title"])}</a><br>'
                         f'<span class="muted">{E(v["city_ko"])}</span></th>'
-                        f'<td>{E(" · ".join(text for text, _ in parts))}</td>'
-                        f'<td>{" · ".join(note for _, note in parts if note)}</td></tr>')
+                        f'<td>{E(" · ".join(text for text, _ in shown_parts))}</td>'
+                        f'<td>{" · ".join(note for _, note in shown_parts if note)}</td></tr>')
         pending = len(vs) - len(rows)
         pending_note = ""
         if pending:
-            noun = "venue" if pending == 1 else "venues"
-            pending_note = (f'<p class="muted">{pending} {noun} pending official confirmation (확인 중). '
-                            'See the <a href="/finder/">Finder</a> for full details.</p>')
-        return (f'<table class="facts"><thead><tr><th>Venue</th><th>{head}</th><th>Checked · Source</th></tr></thead>'
+            if LC.is_ko():
+                pending_note = (f'<p class="muted">{pending}곳은 공식 확인 중이에요. '
+                                f'자세한 내용은 <a href="{U("/finder/")}">찾기</a>에서 볼 수 있어요.</p>')
+            else:
+                noun = "venue" if pending == 1 else "venues"
+                pending_note = (f'<p class="muted">{pending} {noun} pending official confirmation (확인 중). '
+                                'See the <a href="/finder/">Finder</a> for full details.</p>')
+        heads = (("업장", head, "확인 · 출처") if LC.is_ko() else ("Venue", head, "Checked · Source"))
+        return (f'<table class="facts"><thead><tr><th>{heads[0]}</th><th>{heads[1]}</th><th>{heads[2]}</th></tr></thead>'
                 f'<tbody>{"".join(rows)}</tbody></table>{pending_note}')
-    note = '<p class="muted">Official pages only. Each row includes the check date and a link to the source.</p>'
-    safety = f'<p class="safety">{SAFETY}</p>'
-    bodies = {"tattoo-friendly-saunas-korea": "<h1>Tattoos? Read this first.</h1><p class=\"lead\">Some Korean saunas limit entry with tattoos. Here’s exactly what each official page says. Nothing more.</p>" + note + tbl(sau, "tattoo", "Tattoo rule") + safety,
-              "hotel-saunas-korea-non-guests": "<h1>No room? Some doors still open.</h1><p class=\"lead\">Hotel saunas in Seoul, Busan and Jeju. Who gets in, straight from the official pages.</p>" + note + tbl(sau, "dropin", "Open to visitors?") + safety,
-              "crossfit-hyrox-drop-in-korea": "<h1>Traveling? Keep training.</h1><p class=\"lead\">CrossFit and HYROX boxes in Korea. Drop-in and English support, from official pages only.</p>" + note + tbl(box, "dropin", "Drop-in") + "<h2>English support</h2>" + tbl(box, "english", "English")}
+    note = ('<p class="muted">공식 페이지만 사용해요. 각 줄에 확인일과 출처 링크가 있어요.</p>' if LC.is_ko()
+            else '<p class="muted">Official pages only. Each row includes the check date and a link to the source.</p>')
+    safety = f'<p class="safety">{safety_text()}</p>'
+    if LC.is_ko():
+        bodies = {"tattoo-friendly-saunas-korea": "<h1>문신이 있다면 먼저 읽어 주세요.</h1><p class=\"lead\">일부 한국 사우나는 문신이 있으면 입장을 제한해요. 공식 페이지에 적힌 내용만 그대로 모았어요.</p>" + note + tbl(sau, "tattoo", "문신 규정") + safety,
+                  "hotel-saunas-korea-non-guests": "<h1>객실이 없어도 열리는 문이 있어요.</h1><p class=\"lead\">서울, 부산, 제주의 호텔 사우나예요. 누가 들어갈 수 있는지 공식 페이지만 보고 적었어요.</p>" + note + tbl(sau, "dropin", "방문객 이용") + safety,
+                  "crossfit-hyrox-drop-in-korea": "<h1>여행 중에도 운동을 이어 가요.</h1><p class=\"lead\">한국의 크로스핏·HYROX 박스예요. 드롭인과 영어 안내는 공식 페이지만 기준으로 해요.</p>" + note + tbl(box, "dropin", "드롭인") + "<h2>영어 안내</h2>" + tbl(box, "english", "영어")}
+    else:
+        bodies = {"tattoo-friendly-saunas-korea": "<h1>Tattoos? Read this first.</h1><p class=\"lead\">Some Korean saunas limit entry with tattoos. Here’s exactly what each official page says. Nothing more.</p>" + note + tbl(sau, "tattoo", "Tattoo rule") + safety,
+                  "hotel-saunas-korea-non-guests": "<h1>No room? Some doors still open.</h1><p class=\"lead\">Hotel saunas in Seoul, Busan and Jeju. Who gets in, straight from the official pages.</p>" + note + tbl(sau, "dropin", "Open to visitors?") + safety,
+                  "crossfit-hyrox-drop-in-korea": "<h1>Traveling? Keep training.</h1><p class=\"lead\">CrossFit and HYROX boxes in Korea. Drop-in and English support, from official pages only.</p>" + note + tbl(box, "dropin", "Drop-in") + "<h2>English support</h2>" + tbl(box, "english", "English")}
     by_slug = {v["slug"]: v for v in venues}
-    crow = "".join(f'<tr><th><a href="/finder/{k}/">{E(by_slug[k]["title"])}</a><br><span class="muted">{E(by_slug[k]["city_ko"])}</span></th><td>{E(c["closed"])}</td>'
+    crow = "".join(f'<tr><th><a href="{U("/finder/" + k + "/")}">{E(by_slug[k]["title"])}</a><br><span class="muted">{E(by_slug[k]["city_ko"])}</span></th><td>{E(KO.closed(c["closed"]) if LC.is_ko() else c["closed"])}</td>'
                    f'<td>{closure_provenance(c, today)}</td></tr>'
                    for k, c in sorted(((k, c) for k, c in active_closed(today).items()
                                        if k in by_slug and venue_closure_applies(by_slug[k], c)),
                                       key=lambda kc: (by_slug[kc[0]]["city_key"] != "seoul", by_slug[kc[0]]["city_key"], by_slug[kc[0]]["title"])))
+    if LC.is_ko():
+        bodies["closed-days-korea"] = ('<h1>오늘 쉬나요? 먼저 확인해 주세요.</h1><p class="lead">어떤 사우나와 짐은 한 달에 하루 쉬고, 어떤 곳은 매주 쉬어요. 확인된 곳만 모았어요.</p>'
+            + closed_month_block(today, by_slug)
+            + '<p class="muted">확인된 곳만 출처와 확인일과 함께 실어요. 목록에 없다면 가기 전에 확인해 주세요. 공휴일에는 운영이 바뀔 수 있어요.</p>'
+            f'<table class="facts"><thead><tr><th>업장</th><th>휴무일</th><th>확인 · 출처</th></tr></thead><tbody>{crow}</tbody></table>'
+            f'<p class="muted">찾기 목록의 다른 업장은 휴무일이 확인되기 전까지 “{KO.CLOSED_CHECK}”로 보여요.</p>')
+        G = [(s, t, d, bodies[s]) for s, t, d in KO.GUIDES]
+        links = "".join(f'<li><a href="{U("/guides/" + s + "/")}">{E(t)}</a></li>' for s, t, _, _ in G)
+        for s, t, d, b in G:
+            site.add(f"/guides/{s}/", t, d, f'<div class="page">{b}<p><a href="{U("/guides/")}">방문 가이드 전체</a></p>'
+                     f'<h2>다른 가이드</h2><ul class="clean">{links}</ul></div>', "visitors")
+        site.add("/guides/", "한국 방문 가이드", "공식 출처로 확인한 사우나, 문신, 호텔 사우나, 크로스핏·HYROX 드롭인 가이드예요.",
+                 f'<div class="page"><h1>한국에 오셨다면 여기부터 보세요.</h1><p class="lead">짧은 가이드예요. 공식 사실만 담았어요.</p><ul class="clean">{links}</ul></div>', "visitors")
+        return
     bodies["closed-days-korea"] = ('<h1>Closed today? Check first.</h1><p class="lead">Some Korean saunas and gyms close one day a month. Others close every week. Here are the ones we’ve confirmed.</p>'
         + closed_month_block(today, by_slug)
         + '<p class="muted">Only places we’ve confirmed are listed, each with its source and check date. Not on the list? Check before you go. Holidays can change hours.</p>'
@@ -278,6 +320,9 @@ def unpublished_redirects(articles=None):
             if slug and target:
                 rules.append(f"/magazine/{slug} {target} 301")
                 rules.append(f"/magazine/{slug}/ {target} 301")
+                ko_target = target if target.startswith("/ko/") else ("/ko/" if target == "/" else "/ko" + target)
+                rules.append(f"/ko/magazine/{slug} {ko_target} 301")
+                rules.append(f"/ko/magazine/{slug}/ {ko_target} 301")
     return rules
 
 # ------------------------------------------------------------------ data
@@ -347,6 +392,8 @@ def load(today):
                  tags=x.get("tags", []), price=price, price_key=price_key,
                  price_term=price_term if price_claim else None, price_checked=price_claim.checked_on if price_claim else None,
                  price_label=x.get("price_label", "Price"),
+                 summary_ko=c.get("summary", ""), tips_ko=c.get("tips", []), unverified_ko=c.get("unverified", []),
+                 price_label_ko=c.get("price_label", "요금"), kind_ko=c["kind"], price_caveat_ko=c.get("price_caveat", ""),
                  stale=is_outdated(lv, today), extra_sources=extra,
                  booking=book, address=addr, hyrox=c.get("hyrox") is True, pick=bool(c.get("pick")),
                  price_caveat=x.get("price_caveat", ""), sub=("box" if kind_key == "box" else (c.get("sub") or ("hotel" if "호텔" in c["kind"] else "boutique"))),
@@ -370,7 +417,9 @@ def load(today):
         if x is None or len(x["facts"]) != len(c["facts"]): sys.exit(f"ERROR: English copy missing/mismatched for event {c['slug']}")
         events.append(dict(c=c, name=name, slug=c["slug"], title=x["title"], kind=x["kind"], start=s, end=e, city=x["city"], venue=x["venue"],
                            facts=x["facts"], note=x.get("note", ""), url=c["official_url"], source_label=x["source_label"],
-                           last_verified=ymd(r["last_verified"]), feature=bool(c.get("feature"))))
+                           last_verified=ymd(r["last_verified"]), feature=bool(c.get("feature")),
+                           title_ko=c["title"], kind_ko=c["kind"], city_ko=c["city"], venue_ko=c["venue"],
+                           facts_ko=c["facts"], note_ko=c.get("note", ""), source_label_ko=c["source_label"]))
     events.sort(key=lambda x: x["start"])
     ev_skipped = [r["name"] for r in read_csv("events.csv") if r["name"] not in ev_content]
     return venues, events, skipped, ev_skipped
@@ -390,8 +439,8 @@ def vevent_card(e, today):
     price = f'<p class="vnote">{E(e["price_note"])}</p>' if e["price_note"] else ""
     return (f'<article class="vcard" id="v-{e["id"]}"><time class="vdate" datetime="{s.isoformat()}"><span class="vmon">{MON[s.month]}{yr}</span><span class="vday">{day}</span>{till}</time>'
             f'<div class="vbody"><span class="vcat vcat-{e["category"]}">{cat_icon(e["category"])}{CAT_LABEL[e["category"]]}</span><h3>{E(e["title"])}</h3>'
-            f'<p class="vloc">{E(e["city"])} · {E(e["venue"])}</p>{price}<p class="vmeta">Checked {dot(e["verified_on"])} · <a href="{E(e["source_url"])}" rel="noopener noreferrer">Source</a> {freshness(e["verified_on"], today)}</p></div>'
-            f'<a class="vcta" href="{E(e["official_url"])}" target="_blank" rel="noopener noreferrer">Official page<span class="vh"> for {E(e["title"])}</span>{NEW_TAB} <span aria-hidden="true">↗</span></a></article>')
+            f'<p class="vloc">{E(e["city"])} · {E(e["venue"])}</p>{price}<p class="vmeta">{("확인" if LC.is_ko() else "Checked")} {dot(e["verified_on"])} · <a href="{E(e["source_url"])}" rel="noopener noreferrer">{shown("Source")}</a> {freshness(e["verified_on"], today)}</p></div>'
+            f'<a class="vcta" href="{E(e["official_url"])}" target="_blank" rel="noopener noreferrer">{("공식 페이지" if LC.is_ko() else "Official page")}<span class="vh"> for {E(e["title"])}</span>{NEW_TAB} <span aria-hidden="true">↗</span></a></article>')
 PLAT = {"instagram": "Instagram", "youtube": "YouTube", "other": "Profile"}
 def initials(name):
     w = [x for x in re.split(r"[\s._-]+", name) if x]
@@ -402,13 +451,15 @@ def creator_card(c, today):
     city = f' · {E(c["city"])}' if c["city"] else ""
     return (f'<article class="vcard vcreator" id="c-{c["id"]}"><span class="vinit" aria-hidden="true">{E(initials(c["display_name"]))}</span>'
             f'<div class="vbody"><h3>{E(c["display_name"])}</h3><p class="vloc">{E(c["handle"])} · {PLAT[c["platform"]]}</p>'
-            f'<p class="vfocus">{E(focus)}{city}</p><p class="vmeta">Checked {dot(c["verified_on"])} {freshness(c["verified_on"], today)}</p></div>'
-            f'<a class="vcta" href="{E(c["profile_url"])}" target="_blank" rel="noopener noreferrer">View<span class="vh"> {E(c["display_name"])} on {PLAT[c["platform"]]}</span>{NEW_TAB} <span aria-hidden="true">↗</span></a></article>')
+            f'<p class="vfocus">{E(focus)}{city}</p><p class="vmeta">{("확인" if LC.is_ko() else "Checked")} {dot(c["verified_on"])} {freshness(c["verified_on"], today)}</p></div>'
+            f'<a class="vcta" href="{E(c["profile_url"])}" target="_blank" rel="noopener noreferrer">{("보기" if LC.is_ko() else "View")}<span class="vh"> {E(c["display_name"])} on {PLAT[c["platform"]]}</span>{NEW_TAB} <span aria-hidden="true">↗</span></a></article>')
 def vevents_section(vevents, today):
     if not vevents: return ""
-    return (f'<section class="sec vsec" aria-labelledby="vev-h"><div class="sec-h"><h2 id="vev-h">Coming up</h2></div>'
+    heading = "다가오는 일정" if LC.is_ko() else "Coming up"
+    note = "공식 페이지만" if LC.is_ko() else "Official pages only"
+    return (f'<section class="sec vsec" aria-labelledby="vev-h"><div class="sec-h"><h2 id="vev-h">{heading}</h2></div>'
             f'<div class="vlist">{"".join(vevent_card(e, today) for e in vevents)}</div>'
-            f'<p class="muted">Official pages only</p></section>')
+            f'<p class="muted">{note}</p></section>')
 
 # ------------------------------------------------------------------ html pieces
 CREATORS_LINK = '<a href="/creators/">Creators</a>'
@@ -451,15 +502,18 @@ def search_text(v):
 
 def category_body(key, label, venues, today):
     header = f'<div class="category-head"><h1>{label}</h1></div>'
-    safety = f'<p class="safety">{SAFETY}</p>' if key == "sauna" else ""
+    safety = f'<p class="safety">{safety_text()}</p>' if key == "sauna" else ""
     if not venues:
-        return header + '<p class="count">0 places</p><div class="empty"><p>Coming soon</p></div>' + safety
-    return (header + '<form class="filters category-search" role="search"><label class="vh" for="f-q">Search name or area</label>'
-            '<input id="f-q" name="q" type="search" placeholder="Search name or area" autocomplete="off"></form>'
-            f'<p class="count" id="f-count" role="status" aria-live="polite">{len(venues)} {"place" if len(venues) == 1 else "places"}</p>'
-            f'<h2 class="vh">Places</h2><div class="grid" id="finder-list">{"".join(venue_card(v, today) for v in venues)}</div>'
-            '<div class="empty" id="f-empty" hidden><p>No matching places.</p>'
-            '<button type="button" class="btn btn-d" data-reset>Clear search</button></div>' + safety)
+        empty = "0곳" if LC.is_ko() else "0 places"
+        return header + f'<p class="count">{empty}</p><div class="empty"><p>{shown("Coming soon")}</p></div>' + safety
+    count = f"{len(venues)}곳" if LC.is_ko() else f'{len(venues)} {"place" if len(venues) == 1 else "places"}'
+    search = shown("Search name or area")
+    return (header + f'<form class="filters category-search" role="search"><label class="vh" for="f-q">{search}</label>'
+            f'<input id="f-q" name="q" type="search" placeholder="{search}" autocomplete="off"></form>'
+            f'<p class="count" id="f-count" role="status" aria-live="polite">{count}</p>'
+            f'<h2 class="vh">{shown("Places")}</h2><div class="grid" id="finder-list">{"".join(venue_card(v, today) for v in venues)}</div>'
+            f'<div class="empty" id="f-empty" hidden><p>{shown("No matching places.")}</p>'
+            f'<button type="button" class="btn btn-d" data-reset>{shown("Clear search")}</button></div>' + safety)
 
 
 def evidence_status(v, value):
@@ -513,21 +567,22 @@ def amenity_labels(v):
             matches = re.findall(r"cold (?:bath|plunge|pool)(?: temperature)?[\s:=(]*(\d+(?:\.\d+)?)(?:\s*[~–-]\s*(\d+(?:\.\d+)?))?\s*(?:°\s*c|℃)", text)
             return bool(matches) and all(float(t) <= 15 for pair in matches for t in pair if t)
         cold = any(cold_plunge(k, val) for k, val in rows)
-        if cold: labels.append("Great cold plunge")
-        if has(r"dry (?:and wet )?sauna|wet and dry sauna|건식"): labels.append("Dry sauna")
-        if has(r"wet (?:and dry )?sauna|dry and wet (?:\(steam\) )?sauna|steam sauna|습식"): labels.append("Wet/Steam")
-        if has(r"private sauna|one.person sauna|sauna for one"): labels.append("Private")
+        if cold: labels.append(shown("Great cold plunge"))
+        if has(r"dry (?:and wet )?sauna|wet and dry sauna|건식"): labels.append(shown("Dry sauna"))
+        if has(r"wet (?:and dry )?sauna|dry and wet (?:\(steam\) )?sauna|steam sauna|습식"): labels.append(shown("Wet/Steam"))
+        if has(r"private sauna|one.person sauna|sauna for one"): labels.append(shown("Private"))
     else:
-        if has(r"\bshowers?\b"): labels.append("Showers")
-        if has(r"\bparking\b"): labels.append("Parking")
-        if has(r"drop.in.*(?:welcome|available|book|₩)|(?:welcome|book).*drop.in"): labels.append("Drop-in OK")
-        if has(r"english.speaking coach|coach.*speaks english|english coach"): labels.append("English coach")
+        if has(r"\bshowers?\b"): labels.append(shown("Showers"))
+        if has(r"\bparking\b"): labels.append(shown("Parking"))
+        if has(r"drop.in.*(?:welcome|available|book|₩)|(?:welcome|book).*drop.in"): labels.append(shown("Drop-in OK"))
+        if has(r"english.speaking coach|coach.*speaks english|english coach"): labels.append(shown("English coach"))
     return labels
 
 
 def amenity_badges(v, limit=None):
     labels = amenity_labels(v)
-    return ('<div class="amenity-badges" aria-label="Verified amenities">' +
+    aria = "확인된 편의" if LC.is_ko() else "Verified amenities"
+    return ('<div class="amenity-badges" aria-label="' + aria + '">' +
             "".join(badge(label) for label in labels[:limit]) + '</div>') if labels else ""
 
 
@@ -545,30 +600,34 @@ def confirmed_visitor(v):
 
 
 def confirmed_cold(v):
-    return "Great cold plunge" in amenity_labels(v)
+    labels = amenity_labels(v)
+    return "Great cold plunge" in labels or "냉탕이 좋아요" in labels
 
 
 def save_button(v):
     return (f'<button type="button" class="save-btn" data-save="{E(v["slug"])}" '
-            f'data-title="{E(v["title"])}" aria-pressed="false">Save</button>')
+            f'data-title="{E(v["title"])}" aria-pressed="false">{shown("Save")}</button>')
 
 
 def fact_strip(v, today):
-    price = price_short(v) if headline_publication(v, today) else E("Pending")
+    price = price_short(v) if headline_publication(v, today) else E(shown("Pending"))
     dropin = ((FOREIGNER.get(v["slug"]) or {}).get("dropin") or "").strip()
     if confirmed_dropin(v):
-        visitor = "Open to visitors"
+        visitor = shown("Open to visitors")
     elif dropin and _is_confirmed(dropin):
-        visitor = "See venue rules"
+        visitor = shown("See venue rules")
     else:
-        visitor = "Pending"
-    cold = "Yes" if confirmed_cold(v) else "Pending"
-    checked = dot(v["last_verified"]) if v["last_verified"] else "date not confirmed"
-    source = source_host_label(v["source"]) if v.get("source") else "Pending"
-    cells = (("Checked", E(checked)), ("Price", price), ("Visitors", E(visitor)),
-             ("Cold plunge", E(cold)), ("Source", E(source)))
+        visitor = shown("Pending")
+    cold = shown("Yes") if confirmed_cold(v) else shown("Pending")
+    checked = dot(v["last_verified"]) if v["last_verified"] else shown("date not confirmed")
+    source = source_host_label(v["source"]) if v.get("source") else shown("Pending")
+    if LC.is_ko() and source == "Official page":
+        source = "공식 페이지"
+    cells = ((shown("Checked"), E(checked)), (shown("Price"), price), (shown("Visitors"), E(visitor)),
+             (shown("Cold plunge"), E(cold)), (shown("Source"), E(source)))
     items = "".join(f'<li><span>{label}</span><b>{value}</b></li>' for label, value in cells)
-    return f'<ul class="fact-strip spec-grid" aria-label="Checked facts">{items}</ul>'
+    aria = "확인된 사실" if LC.is_ko() else "Checked facts"
+    return f'<ul class="fact-strip spec-grid" aria-label="{aria}">{items}</ul>'
 
 
 def venue_image_path(v):
@@ -582,8 +641,9 @@ def venue_image_path(v):
 def venue_media(v):
     path = venue_image_path(v)
     if path:
+        alt = ("손그림: " + v["title"]) if LC.is_ko() else v["title"]
         return (f'<img class="card-image venue-image" src="/assets/venue-sketch/{E(path.name)}" '
-                f'width="800" height="600" loading="lazy" decoding="async" alt="{E(v["title"])}">')
+                f'width="800" height="600" loading="lazy" decoding="async" alt="{E(alt)}">')
     return '<div class="card-image card-placeholder" aria-hidden="true"></div>'
 
 
@@ -594,24 +654,28 @@ DEFAULT_IMAGE = "/assets/img/og-image.png"
 def social_metadata(path, title, *, venue=None, article=None, listing=None):
     """Only include public fields. Contact information is confined to the homepage publisher."""
     url = SITE_URL + path
-    publisher = {"@type": "Organization", "name": BRAND_EN, "url": SITE_URL + "/"}
-    image, alt = DEFAULT_IMAGE, "HANSET - hand-drawn floor plan of a CrossFit box"
+    brand = LC.brand()
+    home = U("/")
+    publisher = {"@type": "Organization", "name": brand, "url": SITE_URL + "/"}
+    image, alt = DEFAULT_IMAGE, ("한셋 - 크로스핏 박스 손그림 평면도" if LC.is_ko() else "HANSET - hand-drawn floor plan of a CrossFit box")
     parent = None
-    if path == "/":
-        item = {"@type": "WebSite", "name": BRAND_EN, "url": url,
+    finder_label = KO.FINDER_LABEL if LC.is_ko() else FINDER_LABEL
+    if path in ("/", "/ko/"):
+        item = {"@type": "WebSite", "name": brand, "url": url,
                 "publisher": {**publisher, "email": "hanset@soulbound.co.kr"}}
     elif listing is not None:
         item = {"@type": "ItemList", "url": url, "itemListElement": [
-            {"@type": "ListItem", "position": i, "url": f'{SITE_URL}/finder/{v["slug"]}/'}
+            {"@type": "ListItem", "position": i, "url": f'{SITE_URL}{U("/finder/" + v["slug"] + "/")}'}
             for i, v in enumerate(listing, 1)]}
     elif venue is not None:
         item = {"@type": "Place", "name": title, "url": url}
-        parent = (FINDER_LABEL, "/finder/")
+        parent = (finder_label, U("/finder/"))
         sketch = venue_image_path(venue)
         if sketch:
             image, alt = "/assets/venue-sketch/" + sketch.name, title
     elif article is not None:
-        for block in re.split(r"\n\s*\n", article["본문"]):
+        body = KO.ARTICLE["body"] if LC.is_ko() and article.get("slug") == KO.ARTICLE["slug"] else article["본문"]
+        for block in re.split(r"\n\s*\n", body):
             match = ARTICLE_IMAGE.fullmatch(block.strip())
             if match and (ROOT / "static" / match[1].removeprefix("/assets/")).is_file():
                 image, alt = match.groups()
@@ -619,14 +683,14 @@ def social_metadata(path, title, *, venue=None, article=None, listing=None):
         item = {"@type": "Article", "headline": title, "url": url, "image": SITE_URL + image,
                 "datePublished": article["date"], "dateModified": article.get("modified", article["date"]),
                 "publisher": publisher}
-        parent = ("Magazine", "/magazine/")
+        parent = (shown("Magazine"), U("/magazine/"))
     else:
         item = {"@type": "WebPage", "name": title, "url": url}
     nodes = [item]
     if parent:
         nodes.append({"@type": "BreadcrumbList", "itemListElement": [
             {"@type": "ListItem", "position": i, "name": name, "item": SITE_URL + route}
-            for i, (name, route) in enumerate(((BRAND_EN, "/"), parent, (title, path)), 1)]})
+            for i, (name, route) in enumerate(((brand, home), parent, (title, path)), 1)]})
     tags = [f'<meta property="og:image" content="{E(SITE_URL + image)}">',
             f'<meta property="og:image:alt" content="{E(alt)}">']
     if image == DEFAULT_IMAGE:
@@ -642,8 +706,9 @@ def social_metadata(path, title, *, venue=None, article=None, listing=None):
 
 
 class Site:
-    def __init__(self, today, release, *, pretendard=False):
+    def __init__(self, today, release, *, pretendard=False, lang="en"):
         self.today, self.release = today, release
+        self.lang = lang
         self.pages = {}  # path -> html
         self.modified = {}  # known content dates only, never the build timestamp
         self.noindex = set()  # pages kept out of canonical/sitemap even in release (e.g. /join/welcome/)
@@ -661,48 +726,58 @@ class Site:
         self.css_version = content_ver(self.css)
 
     def head(self, title, desc, path, noindex=False, *, venue=None, article=None, listing=None):
-        full = title if title.startswith(BRAND_EN) else f"{title} · {BRAND_EN}"
+        brand = LC.brand()
+        full = title if title.startswith((BRAND_EN, "한셋", brand)) else f"{title} · {brand}"
         indexable = self.release and not noindex
         robots = "" if indexable else '<meta name="robots" content="noindex,nofollow">\n'
         canon = f'<link rel="canonical" href="{SITE_URL}{path}">\n' if indexable else ""
+        alts = hreflang_links(path) + "\n" if indexable and path != "/404.html" else ""
         pretendard_preload = (
             f'<link rel="preload" href="/assets/fonts/{pretendard_filename(400)}" as="font" type="font/woff2" crossorigin>'
             if self.pretendard else ""
         )
         og_type = "article" if article is not None else "website"
-        og = (f'<meta property="og:type" content="{og_type}"><meta property="og:site_name" content="{BRAND_EN}">'
+        og = (f'<meta property="og:type" content="{og_type}"><meta property="og:site_name" content="{brand}">'
               f'<meta property="og:title" content="{E(full)}"><meta property="og:description" content="{E(desc)}">'
-              + (f'<meta property="og:url" content="{SITE_URL}{path}"><meta property="og:locale" content="en_US">'
+              + (f'<meta property="og:url" content="{SITE_URL}{path}"><meta property="og:locale" content="{LC.og_locale()}">'
                  f'<meta name="twitter:card" content="summary_large_image">' if indexable else ""))
         if indexable and path != "/404.html":
             og += social_metadata(path, title, venue=venue, article=article, listing=listing)
-        return (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-                f'<title>{E(full)}</title><meta name="description" content="{E(desc)}">\n{robots}{canon}{og}'
+        return (f'<!doctype html><html lang="{LC.html_lang()}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+                f'<title>{E(full)}</title><meta name="description" content="{E(desc)}">\n{robots}{canon}{alts}{og}'
                 f'<meta name="msvalidate.01" content="5986AEB0A3C1E9F1E558DA5CA02E1CE0" /><meta name="theme-color" content="#FAF9F5" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#17140F" media="(prefers-color-scheme: dark)"><link rel="icon" href="/favicon.svg" type="image/svg+xml">'
                 f'{pretendard_preload}'
                 f'<link rel="preload" href="/assets/fonts/Anton/Anton-Regular.woff2" as="font" type="font/woff2" crossorigin>'
                 f'<link rel="preload" href="/assets/fonts/Excalifont/Excalifont-Regular.woff2" as="font" type="font/woff2" crossorigin>'
                 f'<link rel="stylesheet" href="/assets/css/site.css?v={self.css_version}"></head>')
 
-    def nav(self, active):
-        tabs = "".join(f'<a href="/{key}/"' + (' aria-current="page"' if active == key else '')
-                       + f'>{tab_icon(key)}<span>{label}</span></a>' for key, label in TABS)
-        return ('<a class="skip" href="#main">Skip to content</a><header class="site-header"><div class="wrap">'
-                f'<a class="brand" href="/">{BRAND_EN}</a><nav class="section-tabs" aria-label="Explore">{tabs}</nav>'
-                '<div class="header-tools"><a href="/finder/">Finder</a><a href="/saved/">Saved</a></div>'
+    def nav(self, active, path="/"):
+        tabs_src = KO.TABS if LC.is_ko() else TABS
+        tabs = "".join(f'<a href="{U("/" + key + "/")}"' + (' aria-current="page"' if active == key else '')
+                       + f'>{tab_icon(key)}<span>{label}</span></a>' for key, label in tabs_src)
+        skip = shown("Skip to content")
+        explore = shown("Explore")
+        return (f'<a class="skip" href="#main">{skip}</a><header class="site-header"><div class="wrap">'
+                f'<a class="brand" href="{U("/")}">{LC.brand()}</a><nav class="section-tabs" aria-label="{explore}">{tabs}</nav>'
+                f'<div class="header-tools">{lang_switch(path)}<a href="{U("/finder/")}">{shown("Finder")}</a><a href="{U("/saved/")}">{shown("Saved")}</a></div>'
                 '</div></header>')
 
     def foot(self, active):
-        feature_link = '<a href="/hyrox-seoul/">Event guide</a>' if self.feature else ""
-        return (f'<footer class="site-footer"><div class="wrap"><strong class="site-title">{BRAND_EN}</strong> · Train. Sweat. One set.'
-                f'<div class="flinks"><a href="/finder/">Finder</a><a href="/saved/">Saved</a><a href="/join/">Join</a><a href="/about/">About</a><a href="/guide/">Guide</a><a href="/archive/">Venue Sketches</a><a href="/events/">Events</a>{CREATORS_LINK if self.creators else ""}{feature_link}<a href="/faq/">FAQ</a><a href="/corrections/">Corrections</a>'
-                f'<a href="/privacy/">Privacy</a></div>'
+        feature_link = f'<a href="{U("/hyrox-seoul/")}">{shown("Event guide")}</a>' if self.feature else ""
+        creators = f'<a href="{U("/creators/")}">{shown("Creators")}</a>' if self.creators else ""
+        tagline = "운동하고, 땀 흘리고, 한 세트." if LC.is_ko() else "Train. Sweat. One set."
+        note = ("가격과 휴무일은 바뀌어요. 모든 항목에 확인일과 출처가 있어요. 가기 전에 업장에 확인해 주세요."
+                if LC.is_ko() else "Prices and closing days change. Every entry shows its check date and source. Confirm with the venue before you go.")
+        return (f'<footer class="site-footer"><div class="wrap"><strong class="site-title">{LC.brand()}</strong> · {tagline}'
+                f'<div class="flinks"><a href="{U("/finder/")}">{shown("Finder")}</a><a href="{U("/saved/")}">{shown("Saved")}</a><a href="{U("/join/")}">{shown("Join")}</a><a href="{U("/about/")}">{shown("About")}</a><a href="{U("/guide/")}">{shown("Guide")}</a><a href="{U("/archive/")}">{shown("Venue Sketches")}</a><a href="{U("/events/")}">{shown("Events")}</a>{creators}{feature_link}<a href="{U("/faq/")}">{shown("FAQ")}</a><a href="{U("/corrections/")}">{shown("Corrections")}</a>'
+                f'<a href="{U("/privacy/")}">{shown("Privacy")}</a></div>'
                 f'<p class="fsocial"><a class="ig ig-f" {IG_ATTRS}>{IG_SVG}<span>@hanset.mag</span></a></p>'
-                f'<p>Prices and closing days change. Every entry shows its check date and source. Confirm with the venue before you go.</p>'
-                f'<p>© 2026 {BRAND_EN}</p></div></footer>')
+                f'<p>{note}</p>'
+                f'<p>© 2026 {LC.brand()}</p></div></footer>')
 
     def add(self, path, title, desc, body, active="", scripts=(), noindex=False, *,
             venue=None, article=None, listing=None):
+        path = U(path) if path != "/404.html" else path
         if noindex: self.noindex.add(path)
         dates = []
         if article is not None:
@@ -717,10 +792,11 @@ class Site:
         self.modified[path] = max((d for d in dates if d and d <= self.today), default=None)
         scripts = tuple(scripts) + (("saved.js",) if "saved.js" not in scripts else ())
         sc = "".join(f'<script src="/assets/js/{s}?v={asset_ver("js/"+s)}" defer></script>' for s in scripts)
+        skip = shown("Skip to content")
         self.pages[path] = (self.head(title, desc, path, noindex, venue=venue, article=article, listing=listing)
-            + (f'<body class="home"><a class="skip" href="#main">Skip to content</a><main id="main" class="wrap">{body}</main>'
+            + (f'<body class="home"><a class="skip" href="#main">{skip}</a><main id="main" class="wrap">{body}</main>'
                '<footer class="home-footer"><a href="mailto:hanset@soulbound.co.kr">hanset@soulbound.co.kr</a></footer>'
-               if active == "home" else f'<body class="{E(active) or "page"}">{self.nav(active)}<main id="main" class="wrap">{body}</main>{self.foot(active)}')
+               if active == "home" else f'<body class="{E(active) or "page"}">{self.nav(active, path)}<main id="main" class="wrap">{body}</main>{self.foot(active)}')
             + f'{sc}</body></html>')
 
 def clip(t, n=160):
@@ -732,9 +808,9 @@ def clip(t, n=160):
 def badge(txt, cls=""): return f'<span class="badge {cls}">{E(txt)}</span>'
 def v_badges(v, today, full=False):
     b = []
-    b.append(badge("Box" if v["kind_key"] == "box" else "Sauna", "badge-box" if v["kind_key"] == "box" else "badge-sauna"))
+    b.append(badge(shown("Box" if v["kind_key"] == "box" else "Sauna"), "badge-box" if v["kind_key"] == "box" else "badge-sauna"))
     b.append(badge(v["kind"]))
-    if v["c"].get("opening_soon"): b.append(badge("Opening soon", "badge-part"))
+    if v["c"].get("opening_soon"): b.append(badge(shown("Opening soon"), "badge-part"))
     b.append(freshness(v["last_verified"], today))
     return '<div class="chips">' + "".join(b) + "</div>"
 def off_html(v, today):
@@ -742,8 +818,12 @@ def off_html(v, today):
     raw = o.get("date") or ""
     checked = parse_evidence_date(raw)
     checked_text = raw if checked else f'{raw} (date not confirmed)'.strip()
-    return "".join(f'<div class="off">✓ {E(label)} · Checked {E(checked_text)} · '
-                   f'<a href="{E(o[key])}" rel="noopener noreferrer">Official list</a> {freshness(checked, today)}</div>'
+    checked_word = "확인" if LC.is_ko() else "Checked"
+    official = shown("Official list")
+    if LC.is_ko() and not checked:
+        checked_text = f'{raw} (날짜 확인 중)'.strip()
+    return "".join(f'<div class="off">✓ {E(shown(label))} · {checked_word} {E(checked_text)} · '
+                   f'<a href="{E(o[key])}" rel="noopener noreferrer">{official}</a> {freshness(checked, today)}</div>'
                    for key, label in (("cf", "CrossFit affiliate verified"), ("hyrox", "HYROX official gym list verified")) if o[key])
 SUN_TXT = {"yes": "Open Sunday (verified)", "no": "Closed Sunday (verified)", "unk": "Sunday: not confirmed"}
 SUNDAY_CLOSURE = "Sundays and public holidays"
@@ -777,6 +857,106 @@ def map_url(v):
     return "https://map.naver.com/p/search/" + quote(v["title_ko"] + (" " + v["address"] if v["address"] else ""))
 
 UNKNOWN = PENDING
+
+
+def U(path):
+    return LC.href(path)
+
+
+def shown(text):
+    return KO.label(text) if LC.is_ko() else text
+
+
+def pending_text():
+    return KO.PENDING if LC.is_ko() else PENDING
+
+
+def safety_text():
+    return KO.SAFETY if LC.is_ko() else SAFETY
+
+
+def fill_ko_price(v, value):
+    if "{price}" not in (value or ""):
+        return value
+    return value.replace("{price}", v["price"] if v.get("price") else KO.PENDING)
+
+
+def korean_display_value(v, key, value):
+    """Show Korean source copy when the English publication path already accepted the claim."""
+    if not LC.is_ko():
+        return value
+    if not value or value == UNKNOWN or str(value).startswith(("Not confirmed", "Pending", "확인 중")):
+        return KO.PENDING if (not value or value == UNKNOWN or str(value).startswith(("Not confirmed", "Pending"))) else value
+    for (ek, ev), (_kk, kv) in zip(v.get("facts") or [], v.get("facts_ko") or []):
+        if ek == key and (ev == value or fill_ko_price(v, kv) == value or kv == value):
+            return fill_ko_price(v, kv)
+        if ek == key:
+            return fill_ko_price(v, kv)
+    translated = KO.foreigner(value)
+    if translated != value:
+        return translated
+    if value in KO.CLOSED:
+        return KO.closed(value)
+    return KO.label(value) if value in KO.LABELS else value
+
+
+def localize_venues(venues):
+    if not LC.is_ko():
+        return venues
+    out = []
+    for v in venues:
+        x = dict(v)
+        x["title"] = v["title_ko"]
+        x["location_en"] = v["location"]
+        x["location"] = v["location_ko"]
+        x["city_ko"] = CITY_KO.get(v["city"], v["city"])
+        x["kind"] = v.get("kind_ko") or v["c"]["kind"]
+        x["summary"] = v.get("summary_ko") or v["summary"]
+        x["tips_en"] = list(v.get("tips") or [])
+        x["tips"] = v.get("tips_ko") or v["tips"]
+        x["unverified"] = v.get("unverified_ko") or v["unverified"]
+        x["price_label"] = v.get("price_label_ko") or "요금"
+        x["price_caveat"] = v.get("price_caveat_ko") or v.get("price_caveat", "")
+        x["facts_ko"] = [[k, fill_ko_price(v, val)] for k, val in v["facts_ko"]]
+        x["extra_sources"] = [(shown(label), url) for label, url in v.get("extra_sources") or []]
+        out.append(x)
+    return out
+
+
+def localize_events(events):
+    if not LC.is_ko():
+        return events
+    out = []
+    for e in events:
+        x = dict(e)
+        x["title"] = e.get("title_ko") or e["title"]
+        x["kind"] = e.get("kind_ko") or e["kind"]
+        x["city"] = e.get("city_ko") or e["city"]
+        x["venue"] = e.get("venue_ko") or e["venue"]
+        x["facts"] = e.get("facts_ko") or e["facts"]
+        x["note"] = e.get("note_ko") or e["note"]
+        x["source_label"] = e.get("source_label_ko") or e["source_label"]
+        out.append(x)
+    return out
+
+
+def lang_switch(path):
+    current = "ko" if LC.is_ko() else "en"
+    other = "en" if current == "ko" else "ko"
+    here = LC.counterpart(path, current)
+    there = LC.counterpart(path, other)
+    kr = f'<a href="{LC.counterpart(path, "ko")}" hreflang="ko" lang="ko"' + (' aria-current="true"' if current == "ko" else "") + ">KR</a>"
+    en = f'<a href="{LC.counterpart(path, "en")}" hreflang="en" lang="en"' + (' aria-current="true"' if current == "en" else "") + ">EN</a>"
+    label = "언어" if LC.is_ko() else "Language"
+    return f'<div class="lang-switch" role="group" aria-label="{label}">{kr}<span aria-hidden="true">/</span>{en}</div>'
+
+
+def hreflang_links(path):
+    en = SITE_URL + LC.counterpart(path, "en")
+    ko = SITE_URL + LC.counterpart(path, "ko")
+    return (f'<link rel="alternate" hreflang="en" href="{en}">'
+            f'<link rel="alternate" hreflang="ko" href="{ko}">'
+            f'<link rel="alternate" hreflang="x-default" href="{en}">')
 
 
 def access_conflict(v):
@@ -815,10 +995,13 @@ def fact_groups(v):
             rules.append((k, val))
     hours.append(sunday_status_row(v))
     # Restrictions can be in tips rather than the facts table. Keep the whole tip.
-    for tip in v.get("tips", []):
-        if re.search(r"tattoo|children|guardian|age[s]?\b|under \d|no pairs|can't share|one person", tip, re.I):
-            if not any(tip == value for _, value in rules + access):
-                rules.append(("Entry restriction", tip))
+    tips_en = v.get("tips_en") or v.get("tips") or []
+    tips_show = v.get("tips") or []
+    for i, tip in enumerate(tips_en):
+        if re.search(r"tattoo|children|guardian|age[s]?\b|under \d|no pairs|can't share|one person|문신|어린이|보호자|나이|세 미만|1인|커플", tip, re.I):
+            shown_tip = tips_show[i] if i < len(tips_show) else tip
+            if not any(shown_tip == value or tip == value for _, value in rules + access):
+                rules.append(("Entry restriction", shown_tip))
     tattoo = [(k, val) for k, val in facts + rules if "tattoo" in val.lower() or "tattoo" in k.lower()]
     tattoo_row = VisitorFact("Tattoos", visitor.get("tattoo") or UNKNOWN)
     if tattoo:
@@ -967,13 +1150,16 @@ def resolve_sunday(v, today):
 
 def sunday_status_row(v):
     label = "Sunday status" if any(key.lower() == "sunday" for key, _ in v["facts"]) else "Sunday"
-    return SundayStatus(label, SUN_TXT[v["sunday"]] if v["sunday"] != "unk" else UNKNOWN)
+    text = (KO.SUN_TXT[v["sunday"]] if v["sunday"] != "unk" else KO.PENDING) if LC.is_ko() else (SUN_TXT[v["sunday"]] if v["sunday"] != "unk" else UNKNOWN)
+    return SundayStatus(label, text)
 
 
 def sunday_provenance(evidence, today):
-    return (f'<small class="fact-source">Checked {dot(evidence.checked_on)} · '
+    checked_word = "확인" if LC.is_ko() else "Checked"
+    page = shown("Official page")
+    return (f'<small class="fact-source">{checked_word} {dot(evidence.checked_on)} · '
             f'<a href="{E(evidence.source_url)}" rel="noopener noreferrer">'
-            f'{E(source_caption("Official page", evidence.source_url))}</a> {freshness(evidence.checked_on, today)}</small>')
+            f'{E(source_caption(page, evidence.source_url))}</a> {freshness(evidence.checked_on, today)}</small>')
 
 
 def parse_evidence_date(value):
@@ -1290,13 +1476,15 @@ def venue_field_parts(v, key, value, today, *, visitor=False, sunday_scope=False
 
 
 def field_parts_html(parts):
+    if LC.is_ko():
+        parts = [((KO.PENDING if text == UNKNOWN else KO.foreigner(text)), note) for text, note in parts]
     return " · ".join(E(text) + note for text, note in parts)
 
 
 def venue_notes_html(v, key, heading, values, today, *, unconfirmed=False):
     items = [venue_field_parts(v, key, value, today, visitor=True, unconfirmed=unconfirmed) for value in values]
-    shown = "".join(f"<li>{field_parts_html(parts)}</li>" for parts in items if parts)
-    return f"<h2>{heading}</h2><ul class='clean'>{shown}</ul>" if shown else ""
+    markup = "".join(f"<li>{field_parts_html(parts)}</li>" for parts in items if parts)
+    return f"<h2>{heading}</h2><ul class='clean'>{markup}</ul>" if markup else ""
 
 
 def fact_provenance(v, value, today, *, link_claims=False, publication=None):
@@ -1308,8 +1496,10 @@ def fact_provenance(v, value, today, *, link_claims=False, publication=None):
             if inline_date == publication.checked_on:
                 checked_text = inline_text
         url = publication.source_url
-        return (f'<small class="fact-source">Checked {E(checked_text)} · '
-                f'<a href="{E(url)}" rel="noopener noreferrer">{E(source_caption(publication.source_label, url))}</a> '
+        checked_word = "확인" if LC.is_ko() else "Checked"
+        source_label = shown(publication.source_label) if LC.is_ko() else publication.source_label
+        return (f'<small class="fact-source">{checked_word} {E(checked_text)} · '
+                f'<a href="{E(url)}" rel="noopener noreferrer">{E(source_caption(source_label, url))}</a> '
                 f'{freshness(publication.checked_on, today)}</small>')
     if not value or value.startswith(UNKNOWN) or value.lower() in ("pending", "not confirmed", "not yet announced"):
         return ""
@@ -1318,16 +1508,19 @@ def fact_provenance(v, value, today, *, link_claims=False, publication=None):
         # Dates outside an explicit reply citation may be closures or inquiry dates.
         checked_text, checked = citation_date(citations, r"(?:venue|hotel) reply\b")
         if checked_text != "date not confirmed" or not any(c.lower().startswith("(official page and ") for c in citations):
-            status = "Unconfirmed" if evidence_status(v, value) == "unverified" else "Source claim"
-            return (f'<small class="fact-source">Venue reply · {E(checked_text)} · {status} · '
-                    f'Public source pending {freshness(checked, today)}</small>')
+            status = shown("Unconfirmed") if evidence_status(v, value) == "unverified" else shown("Source claim")
+            reply = "업장 회신" if LC.is_ko() else "Venue reply"
+            pending = "공개 출처 확인 중" if LC.is_ko() else "Public source pending"
+            return (f'<small class="fact-source">{reply} · {E(checked_text)} · {status} · '
+                    f'{pending} {freshness(checked, today)}</small>')
     status = evidence_status(v, value)
     label = {"fact": "Official source", "source_claim": "Source claim", "unverified": "Unconfirmed"}[status]
     checked_text, checked = fact_check_date(v, value)
-    source = (f'<a href="{E(v["source"])}" rel="noopener noreferrer">{E(source_caption(label, v["source"]))}</a>'
+    source = (f'<a href="{E(v["source"])}" rel="noopener noreferrer">{E(source_caption(shown(label), v["source"]))}</a>'
               if status == "fact" or (link_claims and status == "source_claim" and v["source"])
-              else f'{E(source_caption(label, v["source"]))}')
-    return (f'<small class="fact-source">Checked {E(checked_text)} · '
+              else f'{E(source_caption(shown(label), v["source"]))}')
+    checked_word = "확인" if LC.is_ko() else "Checked"
+    return (f'<small class="fact-source">{checked_word} {E(checked_text)} · '
             f'{source} {freshness(checked, today)}</small>')
 
 
@@ -1340,8 +1533,9 @@ def fact_value_html(row, v, today, *, compact=False):
         if v["sunday"] != "unk":
             provenance = sunday_provenance(evidence, today)
         elif evidence:
-            provenance = '<small class="fact-source">Sunday sources disagree · Not confirmed</small>'
-        return (f'<span class="sunday-status">{E(value)}</span>{provenance}'
+            provenance = '<small class="fact-source">' + ("일요일 출처가 달라요 · 확인 중" if LC.is_ko() else "Sunday sources disagree · Not confirmed") + '</small>'
+        shown_value = KO.SUN_TXT[v["sunday"]] if LC.is_ko() else value
+        return (f'<span class="sunday-status">{E(shown_value)}</span>{provenance}'
                 + (fact_lines(claims, v, today) if claims else ""))
     if not v:
         return E(value)
@@ -1350,13 +1544,16 @@ def fact_value_html(row, v, today, *, compact=False):
     parts = venue_field_parts(v, claim_id, value, today, visitor=visitor or key == "Entry restriction",
                               sunday_scope=isinstance(row, SundayClaim))
     if compact and len(parts) > 1:
-        parts = [("Pending official confirmation" if text == UNKNOWN else text, note) for text, note in parts]
-    return field_parts_html(parts) if parts else UNKNOWN
+        pending_note = "공식 확인 중" if LC.is_ko() else "Pending official confirmation"
+        parts = [(pending_note if text == UNKNOWN else text, note) for text, note in parts]
+    if LC.is_ko() and parts:
+        parts = [(korean_display_value(v, key, text) if text != UNKNOWN else KO.PENDING, note) for text, note in parts]
+    return field_parts_html(parts) if parts else (KO.PENDING if LC.is_ko() else UNKNOWN)
 
 
 def fact_lines(rows, v, today):
-    return "".join(f'<span class="fact-line"><strong>{E(row[0])}:</strong> {fact_value_html(row, v, today)}</span>'
-                   for row in rows) or '<span class="unk">Unconfirmed</span>'
+    return "".join(f'<span class="fact-line"><strong>{E(shown(row[0]))}:</strong> {fact_value_html(row, v, today)}</span>'
+                   for row in rows) or f'<span class="unk">{shown("Unconfirmed")}</span>'
 
 
 def is_price_context(key):
@@ -1397,8 +1594,9 @@ def price_html(v, today):
                    f'<strong>{E(v["price"])}</strong></div>'
                    f'{fact_provenance(v, claim.value, today, publication=claim)}{caveat_html}')
     terms = fact_lines(context, v, today) if context else ""
-    if not numeric and (not terms or all(fact_value_html(row, v, today) == UNKNOWN for row in context)):
-        terms = f'<span class="unk">Price: {UNKNOWN}</span>'
+    pending_values = {UNKNOWN, KO.PENDING, pending_text()}
+    if not numeric and (not terms or all(fact_value_html(row, v, today) in pending_values for row in context)):
+        terms = f'<span class="unk">{shown("Price")}: {pending_text()}</span>'
     return numeric + '<div class="price price-context">' + terms + '</div>'
 
 
@@ -1428,10 +1626,11 @@ def venue_facts(v, today):
             if key != "Tattoos" and any(value == val for k, val in essential if k == "Tattoos"):
                 continue
             target.append(row)
-        shown = fact_lines(essential, v, today) if essential else ""
+        markup = fact_lines(essential, v, today) if essential else ""
         if extra:
-            shown += f'<details class="fact-extra"><summary>Full {E(label.lower())} · source notes</summary>{fact_lines(extra, v, today)}</details>'
-        groups.append(f'<div><dt>{E(label)}</dt><dd>{shown or fact_lines([], v, today)}</dd></div>')
+            extra_label = "전체 출처 메모" if LC.is_ko() else f"Full {E(label.lower())} · source notes"
+            markup += f'<details class="fact-extra"><summary>{extra_label}</summary>{fact_lines(extra, v, today)}</details>'
+        groups.append(f'<div><dt>{E(shown(label))}</dt><dd>{markup or fact_lines([], v, today)}</dd></div>')
     return '<dl class="card-facts">' + "".join(groups) + '</dl>'
 
 
@@ -1452,53 +1651,64 @@ def detail_facts(v, today):
         ("Programs", groups["Programs"]),
     ]
     visible, pending, labels = [], [], set()
+    pending_prefixes = ("Not confirmed", "확인 중")
     for heading, rows in sections:
-        shown, missing = [], []
+        block, missing = [], []
         hours_shown = False
         if heading == "Price":
-            shown.append(price_html(v, today))
+            block.append(price_html(v, today))
         for row in rows:
             value = fact_value_html(row, v, today, compact=True)
-            line = f'<span class="fact-line"><strong>{E(row[0])}:</strong> {value}</span>'
-            if ((value.startswith("Not confirmed") and not value.startswith(UNKNOWN + " · Official page"))
+            line = f'<span class="fact-line"><strong>{E(shown(row[0]))}:</strong> {value}</span>'
+            if ((value.startswith(pending_prefixes) and not value.startswith(UNKNOWN + " · Official page"))
                     or (isinstance(row, SundayStatus) and v["sunday"] == "unk")):
                 missing.append(line)
                 labels.add(row[0])
                 if row[0] == "Visitor access":
-                    shown.append('<span class="unk">Visitor access pending official confirmation.</span>')
+                    block.append('<span class="unk">' + ("방문객 이용은 공식 확인 중이에요." if LC.is_ko() else "Visitor access pending official confirmation.") + '</span>')
                 elif isinstance(row, SundayStatus):
-                    shown.append('<span class="unk">Sunday opening pending official confirmation.</span>')
+                    block.append('<span class="unk">' + ("일요일 운영은 공식 확인 중이에요." if LC.is_ko() else "Sunday opening pending official confirmation.") + '</span>')
             else:
-                shown.append(line)
+                block.append(line)
                 if row[0].lower().startswith(("hours", "class times", "timetable")):
                     hours_shown = True
         if heading == "Hours & Closed" and not hours_shown:
-            shown.insert(0, '<span class="unk">Hours pending official confirmation.</span>')
-        if shown:
-            visible.append(f'<div><h3>{E(heading)}</h3>{"".join(shown)}</div>')
+            block.insert(0, '<span class="unk">' + ("운영시간은 공식 확인 중이에요." if LC.is_ko() else "Hours pending official confirmation.") + '</span>')
+        if block:
+            visible.append(f'<div><h3>{E(shown(heading))}</h3>{"".join(block)}</div>')
         if missing:
-            pending.append(f'<div><h3>{E(heading)}</h3>{"".join(missing)}</div>')
+            pending.append(f'<div><h3>{E(shown(heading))}</h3>{"".join(missing)}</div>')
 
     source, missing_rows = [], []
     for row in route_sunday_facts(v["facts"], v["facts_ko"])[0]:
         if row[0] == "Operator":
             continue
         value = fact_value_html(row, v, today)
-        markup = f'<tr><th>{E(row[0])}</th><td>{value}</td></tr>'
-        if value.startswith("Not confirmed"):
+        key_label = row[0]
+        if LC.is_ko():
+            for ek, kk in zip((k for k, _ in v["facts"]), (k for k, _ in v["facts_ko"])):
+                if ek == row[0]:
+                    key_label = kk
+                    break
+            else:
+                key_label = shown(row[0])
+        markup = f'<tr><th>{E(key_label)}</th><td>{value}</td></tr>'
+        if value.startswith(pending_prefixes):
             missing_rows.append((row[0], markup))
         else:
             source.append(markup)
     checklist = fchk(v, today, pending=missing_rows)
     if missing_rows:
         labels.update(label for label, _ in missing_rows)
-        pending.append('<table class="facts"><caption>Source notes and visitor checklist</caption><tbody>'
+        caption = "출처 메모와 방문객 체크리스트" if LC.is_ko() else "Source notes and visitor checklist"
+        pending.append(f'<table class="facts"><caption>{caption}</caption><tbody>'
                        + "".join(row for _, row in missing_rows) + '</tbody></table>')
-    notes = venue_notes_html(v, "Unconfirmed", "Unconfirmed", v["unverified"], today, unconfirmed=True)
+    notes = venue_notes_html(v, "Unconfirmed", shown("Unconfirmed"), v["unverified"], today, unconfirmed=True)
     extra = ""
     if pending or notes:
         count = len(labels) + notes.count("<li>")
-        extra = (f'<details class="pending-facts"><summary>Not yet confirmed ({count})</summary>'
+        summary = f"아직 확인하지 못했어요 ({count})" if LC.is_ko() else f"Not yet confirmed ({count})"
+        extra = (f'<details class="pending-facts"><summary>{summary}</summary>'
                  + "".join(pending) + notes + '</details>')
     return '<div class="glance-grid">' + "".join(visible) + '</div>' + extra, "".join(source), checklist
 
@@ -1532,34 +1742,40 @@ def venue_sketch(v, cls="venue-sketch", lazy=True):
         if (SKETCH_DIR / f'{v["slug"]}.{ext}').exists():
             loading_attr = ' loading="lazy"' if lazy else ''
             return (f'<img class="{cls}" src="/assets/venue-sketch/{v["slug"]}.{ext}" width="1200" height="900"'
-                    f'{loading_attr} decoding="async" alt="Hand-drawn illustration of {E(v["title"])}">')
+                    f'{loading_attr} decoding="async" alt="{("손그림: " + E(v["title"])) if LC.is_ko() else ("Hand-drawn illustration of " + E(v["title"]))}">')
     return ""
 
 def venue_contents(v, today, *, show_sunday=False):
     sunday = ""
     if show_sunday:
         checked = v["sunday_evidence"].checked_on if v["sunday"] != "unk" else None
-        sunday = f'<div class="chips card-sunday">{badge(SUN_TXT[v["sunday"]])}{freshness(checked, today)}</div>'
-    return (f'<a class="card-media" href="/finder/{v["slug"]}/" tabindex="-1" aria-hidden="true">{venue_media(v)}</a>'
-            f'<div class="card-body"><h3><a href="/finder/{v["slug"]}/">{E(v["title"])}</a></h3>'
-            f'<p class="card-type">{E(v["kind"])}</p><p class="card-meta">{E(v["area"] or v["location"])}'
+        sun = KO.SUN_TXT[v["sunday"]] if LC.is_ko() else SUN_TXT[v["sunday"]]
+        sunday = f'<div class="chips card-sunday">{badge(sun)}{freshness(checked, today)}</div>'
+    place = v["location"] if LC.is_ko() else (v["area"] or v["location"])
+    visitors = shown("Open") if confirmed_dropin(v) else (shown("See rules") if _is_confirmed(((FOREIGNER.get(v["slug"]) or {}).get("dropin") or "")) else shown("Pending"))
+    cold = shown("Yes") if confirmed_cold(v) else shown("Pending")
+    checked_txt = dot(v["last_verified"]) if v["last_verified"] else shown("date not confirmed")
+    href = U(f'/finder/{v["slug"]}/')
+    return (f'<a class="card-media" href="{href}" tabindex="-1" aria-hidden="true">{venue_media(v)}</a>'
+            f'<div class="card-body"><h3><a href="{href}">{E(v["title"])}</a></h3>'
+            f'<p class="card-type">{E(v["kind"])}</p><p class="card-meta">{E(place)}'
             f'{(" · " + price_short(v)) if headline_publication(v, today) else ""}</p>'
-            f'<p class="card-status"><span><b>Checked</b> {dot(v["last_verified"]) if v["last_verified"] else "date not confirmed"}</span>'
-            f'<span><b>Visitors</b> {"Open" if confirmed_dropin(v) else ("See rules" if _is_confirmed(((FOREIGNER.get(v["slug"]) or {}).get("dropin") or "")) else "Pending")}</span>'
-            f'<span><b>Cold plunge</b> {"Yes" if confirmed_cold(v) else "Pending"}</span></p>'
+            f'<p class="card-status"><span><b>{shown("Checked")}</b> {checked_txt}</span>'
+            f'<span><b>{shown("Visitors")}</b> {visitors}</span>'
+            f'<span><b>{shown("Cold plunge")}</b> {cold}</span></p>'
             f'{sunday}{amenity_badges(v, limit=3)}'
             f'<div class="card-tools">{save_button(v)}</div>'
             f'<p class="card-evidence">{fact_provenance(v, "Venue information", today, link_claims=True)}</p></div>')
 
 def venue_place(v):
-    return (v.get("area") or v.get("location") or v.get("city") or "").strip()
+    return (v.get("area") or v.get("location_en") or v.get("location") or v.get("city") or "").strip()
 
 def venue_card(v, today, *, preview=False):
     checked = v["last_verified"].isoformat() if v["last_verified"] else ""
     attrs = (f'data-slug="{v["slug"]}" data-city="{v["city_key"]}" data-type="{v["kind_key"]}" data-sunday="{v["sunday"]}" data-price="{int(headline_publication(v, today) is not None)}" data-cf="{1 if v["off"]["cf"] else 0}" data-hyrox="{1 if v["off"]["hyrox"] else 0}" data-sub="{v["sub"]}" data-order="{v["order"]}" data-date="{checked}" data-title="{E(v["title"])}" '
              f'data-dropin="{1 if confirmed_dropin(v) else 0}" data-cold="{1 if confirmed_cold(v) else 0}" data-visitor="{1 if confirmed_visitor(v) else 0}" '
              f'data-place="{E(venue_place(v))}" data-name="{E(search_text(v))}"')
-    extra = (f'<button type="button" class="preview-btn" data-preview="{E(v["slug"])}">Preview</button>' if preview else "")
+    extra = (f'<button type="button" class="preview-btn" data-preview="{E(v["slug"])}">{shown("Preview")}</button>' if preview else "")
     body = venue_contents(v, today, show_sunday=True)
     if extra:
         body = body.replace('<div class="card-tools">', f'<div class="card-tools">{extra}', 1)
@@ -1570,9 +1786,10 @@ def mini_card(v, today):
 
 def event_lifecycle(e, today):
     """Calendar dates supplied by the builder are in Asia/Seoul; end is inclusive."""
-    if today > e["end"]: return "ended", "Ended"
+    if today > e["end"]: return "ended", ("종료" if LC.is_ko() else "Ended")
     if today < e["start"]: return "upcoming", f'D-{(e["start"] - today).days}'
-    return "ongoing", "D-DAY" if today == e["start"] else "Live now"
+    if today == e["start"]: return "ongoing", "D-DAY"
+    return "ongoing", ("진행 중" if LC.is_ko() else "Live now")
 
 def event_attrs(e, today):
     state, _ = event_lifecycle(e, today)
@@ -1581,11 +1798,13 @@ def event_attrs(e, today):
 def event_card(e, today, detail_link=True):
     _, status = event_lifecycle(e, today)
     rows = "".join(f'<tr><th>{E(k)}</th><td>{E(val)}</td></tr>' for k, val in e["facts"])
-    link = '<a href="/hyrox-seoul/">Event guide →</a> · ' if e.get("feature") and detail_link else ""
+    guide = "대회 가이드 →" if LC.is_ko() else "Event guide →"
+    checked = "확인" if LC.is_ko() else "Checked"
+    link = f'<a href="{U("/hyrox-seoul/")}">{guide}</a> · ' if e.get("feature") and detail_link else ""
     return (f'<article class="card" id="{e["slug"]}" data-event-card {event_attrs(e, today)}><div class="chips">{badge(e["kind"])}</div>'
             f'<h3>{E(e["title"])}</h3><div class="when">{span(e["start"], e["end"], today.year)} · <b data-event-status>{status}</b></div>'
             f'<table class="facts"><tbody>{rows}</tbody></table>' + (f'<p class="muted">{E(e["note"])}</p>' if e["note"] else "") +
-            f'<div class="meta">{link}<a href="{E(e["url"])}" rel="noopener noreferrer">{E(e["source_label"])}</a> · Checked {dot(e["last_verified"])} {freshness(e["last_verified"], today)}</div></article>')
+            f'<div class="meta">{link}<a href="{E(e["url"])}" rel="noopener noreferrer">{E(e["source_label"])}</a> · {checked} {dot(e["last_verified"])} {freshness(e["last_verified"], today)}</div></article>')
 
 # ------------------------------------------------------------------ pages
 HYROX_STATIONS = [("SkiErg", "1,000m"), ("Sled Push", "50m"), ("Sled Pull", "50m"),
@@ -1594,6 +1813,11 @@ HYROX_STATIONS = [("SkiErg", "1,000m"), ("Sled Push", "50m"), ("Sled Pull", "50m
 
 def feature_metadata(e, ended):
     dates = span(e["start"], e["end"], None)  # Always include years, including on cached pages.
+    if LC.is_ko():
+        kind = "지난 대회" if ended else "대회 가이드"
+        title = f'{e["title"]} · {kind} ({dates}, {e["venue"]})'
+        desc = f'{kind}: {e["title"]}, {dates}, {e["venue"]}. 공식 일정과 확인된 내용이에요.'
+        return title, desc
     title = f'{e["title"]} · {"Past event" if ended else "Event guide"} ({dates}, {e["venue"]})'
     desc = f'{"Historical reference" if ended else "Event guide"}: {e["title"]}, {dates}, {e["venue"]}. Official dates, facts and sources.'
     return title, desc
@@ -1607,8 +1831,33 @@ def feature_body(feat, venues, today):
     metadata = " ".join(f'data-{state}-{key}="{E(value)}"'
                         for state, past in (("active", False), ("ended", True))
                         for key, value in zip(("title", "description"), feature_metadata(feat, past)))
-    trs = "".join(f"<tr><td>{i}</td><td>1km</td><td>{E(en)}</td><td>{E(d)}</td></tr>" for i, (en, d) in enumerate(HYROX_STATIONS, 1))
+    stations = HYROX_STATIONS
+    if LC.is_ko():
+        stations = [("스키에르그", "1,000m"), ("슬레드 푸시", "50m"), ("슬레드 풀", "50m"),
+                    ("버피 브로드 점프", "80m"), ("로잉", "1,000m"), ("파머스 캐리", "200m"),
+                    ("샌드백 런지", "100m"), ("월볼", "100회")]
+    trs = "".join(f"<tr><td>{i}</td><td>1km</td><td>{E(en)}</td><td>{E(d)}</td></tr>" for i, (en, d) in enumerate(stations, 1))
     hv = "".join(mini_card(v, today) for v in venues)
+    if LC.is_ko():
+        return f'''<section class="hero" data-event-page {event_attrs(feat, today)} {metadata}>
+{copy("span", "대회 가이드", "지난 대회", 'class="eyebrow"')}
+{copy("h1", feat["title"], "지난 대회: " + feat["title"])}
+<div class="dday"><b data-event-status>{status}</b>{span(feat["start"], feat["end"], None)} · {E(feat["venue"])}</div>
+<p data-event-ended-only{'' if ended else ' hidden'}><strong>지난 대회</strong> · 예정된 날짜가 지났어요. 이 페이지는 기록용이고, 대회 결과를 확인하지는 않아요.</p>
+<p>일정과 대회 정보는 공식 페이지에서 가져왔어요.</p>
+<div class="btnrow"><a class="btn btn-a" href="{E(feat["url"])}" rel="noopener noreferrer">공식 대회 페이지</a></div></section>
+<div class="page"><h2>한눈에 보기</h2>
+<table class="facts"><tbody>{"".join(f"<tr><th>{E(k)}</th><td>{E(val)}</td></tr>" for k, val in feat["facts"])}</tbody></table>
+<h2>경기 형식</h2>
+<p>1km 달리기와 기능 스테이션 하나예요. 한 세트씩, 여덟 번 반복해요.</p>
+<table class="t"><thead><tr><th>#</th><th>달리기</th><th>스테이션</th><th>거리 · 횟수</th></tr></thead><tbody>{trs}</tbody></table>
+<h2>종목</h2>
+<ul><li>Open / Pro (개인)</li><li>Doubles / Doubles Pro (2인)</li><li>Relay: 4인 팀, 각자 2×1km와 스테이션 하나</li></ul>
+<div class="note">종목·성별 무게는 공식 페이지에 있어요. 시즌마다 기준이 바뀔 수 있으니 <a href="https://hyrox.com/the-fitness-race/" rel="noopener noreferrer">HYROX 공식 가이드</a>를 봐 주세요. 접수 상태와 참가비는 공식 페이지 본문에서 확인하지 못해 싣지 않았어요.</div>
+<h2>HYROX 훈련 참고</h2><p>공식 페이지에서 HYROX 수업이나 드롭인이 확인된 곳이에요. 가격은 확인된 곳만 보여 드려요.</p></div>
+<div class="grid g3">{hv}</div>
+<div class="page"><p class="muted">확인된 사우나와 박스는 <a href="{U("/finder/")}">찾기</a>에서 볼 수 있어요.</p>
+<p class="muted">{safety_text()}</p><p class="muted">확인 {dot(feat["last_verified"])} {freshness(feat["last_verified"], today)} · 출처 <a href="{E(feat["url"])}" rel="noopener noreferrer">{E(feat["source_label"])}</a> · <a href="https://hyrox.com/the-fitness-race/" rel="noopener noreferrer">HYROX 공식</a></p></div>'''
     return f'''<section class="hero" data-event-page {event_attrs(feat, today)} {metadata}>
 {copy("span", "EVENT GUIDE", "PAST EVENT", 'class="eyebrow"')}
 {copy("h1", feat["title"], "Past event: " + feat["title"])}
@@ -1662,20 +1911,31 @@ BYLINE = 'Editor Cheon Han-saem'
 
 def article_html(a):
     d = dt.date.fromisoformat(a["date"])
+    ko_article = LC.is_ko() and a.get("slug") == KO.ARTICLE["slug"]
+    body = KO.ARTICLE["body"] if ko_article else a["본문"]
+    summary_src = "\n".join(KO.ARTICLE["summary"]) if ko_article else a["3줄 요약"]
+    refs_src = KO.ARTICLE["refs"] if ko_article else a["출처"]
+    note = KO.ARTICLE["note"] if ko_article else a["안내 문구"]
+    title = KO.ARTICLE["title"] if ko_article else a["title_en"]
+    deck = KO.ARTICLE["deck"] if ko_article else a["deck_en"]
+    category = KO.ARTICLE["category"] if ko_article else a["category"]
+    byline = "에디터 천한샘" if LC.is_ko() else BYLINE
     parts = []
-    for blk in re.split(r"\n\s*\n", a["본문"]):
+    for blk in re.split(r"\n\s*\n", body):
         blk = blk.strip()
         if not blk: continue
         m = re.match(r"^Original post: (https://x\.com/\S+)$", blk)
-        if m: parts.append(f'<p>Original post: <a href="{E(m.group(1))}" rel="noopener noreferrer">{E(m.group(1).split("//")[1])}</a></p>'); continue
+        if m:
+            label = "원문" if LC.is_ko() else "Original post"
+            parts.append(f'<p>{label}: <a href="{E(m.group(1))}" rel="noopener noreferrer">{E(m.group(1).split("//")[1])}</a></p>'); continue
         m = ARTICLE_IMAGE.fullmatch(blk)
         if m: parts.append(f'<figure class="a-fig"><img src="{E(m.group(1))}" width="960" height="720" loading="lazy" decoding="async" alt="{E(m.group(2))}"></figure>'); continue
-        if blk.startswith("Finder: "): parts.append(f'<p><a href="/finder/">{E(blk[8:].strip())}</a></p>'); continue
+        if blk.startswith("Finder: "): parts.append(f'<p><a href="{U("/finder/")}">{E(blk[8:].strip())}</a></p>'); continue
         parts.append(f'<h2>{E(blk[4:].strip())}</h2>' if blk.startswith("### ") else f"<p>{cite(blk)}</p>")
     number_prefix = re.compile(r'^\d+\.\s*')
-    summ = "".join(f"<li>{cite(number_prefix.sub('', l.strip()))}</li>" for l in a["3줄 요약"].splitlines() if l.strip())
+    summ = "".join(f"<li>{cite(number_prefix.sub('', l.strip()))}</li>" for l in summary_src.splitlines() if l.strip())
     refs = []
-    for l in a["출처"].splitlines():
+    for l in refs_src.splitlines():
         m = re.match(r"^(\d+)\.\s*(.+)$", l.strip())
         if not m: continue
         n, t = m.group(1), m.group(2)
@@ -1684,42 +1944,54 @@ def article_html(a):
         txt = re.sub(r"\s*DOI\s+10\.\S+", "", t)
         txt = re.sub(r"\s*\((?:PMID[^)]*|PMCID[^)]*)\)", "", txt).strip()
         refs.append(f'<li id="ref-{n}" value="{n}">{E(txt)}{link}</li>')
-    return (f'<article class="article"><header class="a-head"><span class="eyebrow">{E(a["category"])}</span><h1>{E(a["title_en"])}</h1>'
-            f'<p class="deck">{E(a["deck_en"])}</p><div class="byline">{BYLINE} · {dot(d)}</div>'
-            + ('</header><div lang="en">' if a.get("lang") == "en" else
-               f'<p class="muted lang-note"><strong>Article in Korean.</strong> The full text below is in Korean.</p></header>'
-               f'<div lang="ko"><p class="ko-title"><strong>{E(a["title"])}</strong></p>')
-            + (f'<aside class="summary" aria-label="In brief"><h2 lang="en">In brief</h2><ol>{summ}</ol></aside>' if summ else "")
+    brief = "짧게 보기" if LC.is_ko() else "In brief"
+    sources = "참고 자료" if LC.is_ko() else "Sources"
+    back = "← 글 전체" if LC.is_ko() else "← All articles"
+    lang_attr = "ko" if ko_article or a.get("lang") != "en" else "en"
+    head_close = '</header><div lang="en">' if (a.get("lang") == "en" and not ko_article) else (
+        f'</header><div lang="{lang_attr}">' if ko_article else
+        f'<p class="muted lang-note"><strong>Article in Korean.</strong> The full text below is in Korean.</p></header>'
+        f'<div lang="ko"><p class="ko-title"><strong>{E(a["title"])}</strong></p>')
+    return (f'<article class="article"><header class="a-head"><span class="eyebrow">{E(category)}</span><h1>{E(title)}</h1>'
+            f'<p class="deck">{E(deck)}</p><div class="byline">{byline} · {dot(d)}</div>'
+            + head_close
+            + (f'<aside class="summary" aria-label="{brief}"><h2>{brief}</h2><ol>{summ}</ol></aside>' if summ else "")
             + f'<div class="a-body">{"".join(parts)}</div>'
-            + (f'<section class="refs"><h2 lang="en">Sources</h2><ol>{"".join(refs)}</ol></section>' if refs else "")
-            + f'<div class="note">{E(a["안내 문구"])}</div></div>'
-            + f'<p><a href="/magazine/">← All articles</a></p></article>')
+            + (f'<section class="refs"><h2>{sources}</h2><ol>{"".join(refs)}</ol></section>' if refs else "")
+            + f'<div class="note">{E(note)}</div></div>'
+            + f'<p><a href="{U("/magazine/")}">{back}</a></p></article>')
 
-KOREA_MAP = '''<svg class="korea-land" viewBox="0 0 400 520" role="img" aria-label="Outline of Korea. Pins follow each place’s published city and district.">
-<path d="M168 52c22-12 62-10 80 10 14 16 10 36 20 52 14 18 36 24 40 46 4 20-12 34-8 54 4 22 20 34 16 56-4 20-20 32-26 52-6 18 2 34-12 50-16 18-42 26-64 20-20-6-34 6-54-2-20-8-32-26-38-48-6-22-20-36-16-58 4-18 18-30 14-52-4-22-18-36-12-58 6-22 22-34 20-56-2-22 12-42 30-56 8-6 8-8 10-10z"/>
-<path d="M148 438c20-12 58-10 72 6 8 12-4 26-24 30-24 4-50-6-56-20-4-8 0-12 8-16z"/>
-</svg>'''
+def korea_map():
+    label = ("한국 윤곽이에요. 핀은 공개된 도시와 구를 따라요." if LC.is_ko()
+             else "Outline of Korea. Pins follow each place’s published city and district.")
+    return (f'<svg class="korea-land" viewBox="0 0 400 520" role="img" aria-label="{label}">'
+            '<path d="M168 52c22-12 62-10 80 10 14 16 10 36 20 52 14 18 36 24 40 46 4 20-12 34-8 54 4 22 20 34 16 56-4 20-20 32-26 52-6 18 2 34-12 50-16 18-42 26-64 20-20-6-34 6-54-2-20-8-32-26-38-48-6-22-20-36-16-58 4-18 18-30 14-52-4-22-18-36-12-58 6-22 22-34 20-56-2-22 12-42 30-56 8-6 8-8 10-10z"/>'
+            '<path d="M148 438c20-12 58-10 72 6 8 12-4 26-24 30-24 4-50-6-56-20-4-8 0-12 8-16z"/>'
+            '</svg>')
 
 def place_sheet(venues, today):
     panels = []
     for v in venues:
-        price = price_short(v) if headline_publication(v, today) else "Pending"
-        visitor = "Open to visitors" if confirmed_dropin(v) else "Pending"
-        cold = "Yes" if confirmed_cold(v) else "Pending"
-        checked = dot(v["last_verified"]) if v["last_verified"] else "date not confirmed"
-        source = source_host_label(v["source"]) if v.get("source") else "Pending"
+        price = price_short(v) if headline_publication(v, today) else shown("Pending")
+        visitor = shown("Open to visitors") if confirmed_dropin(v) else shown("Pending")
+        cold = shown("Yes") if confirmed_cold(v) else shown("Pending")
+        checked = dot(v["last_verified"]) if v["last_verified"] else shown("date not confirmed")
+        source = source_host_label(v["source"]) if v.get("source") else shown("Pending")
+        if LC.is_ko() and source == "Official page":
+            source = "공식 페이지"
+        place = v["location"] if LC.is_ko() else venue_place(v)
         panels.append(
             f'<article class="sheet-panel" data-sheet="{E(v["slug"])}" hidden>'
             f'<p class="sheet-kicker">{E(v["kind"])}</p><h2>{E(v["title"])}</h2>'
-            f'<p class="sheet-place">{E(venue_place(v))}</p>'
-            f'<ul class="sheet-facts"><li><span>Checked</span><b>{E(checked)}</b></li>'
-            f'<li><span>Price</span><b>{price}</b></li><li><span>Visitors</span><b>{E(visitor)}</b></li>'
-            f'<li><span>Cold plunge</span><b>{E(cold)}</b></li><li><span>Source</span><b>{E(source)}</b></li></ul>'
-            f'<div class="sheet-actions"><a class="btn btn-d" href="/finder/{E(v["slug"])}/">See details</a>'
-            f'<a class="btn btn-o" href="{E(map_url(v))}" rel="noopener noreferrer">Directions</a>'
+            f'<p class="sheet-place">{E(place)}</p>'
+            f'<ul class="sheet-facts"><li><span>{shown("Checked")}</span><b>{E(checked)}</b></li>'
+            f'<li><span>{shown("Price")}</span><b>{price}</b></li><li><span>{shown("Visitors")}</span><b>{E(visitor)}</b></li>'
+            f'<li><span>{shown("Cold plunge")}</span><b>{E(cold)}</b></li><li><span>{shown("Source")}</span><b>{E(source)}</b></li></ul>'
+            f'<div class="sheet-actions"><a class="btn btn-d" href="{U("/finder/" + v["slug"] + "/")}">{shown("See details")}</a>'
+            f'<a class="btn btn-o" href="{E(map_url(v))}" rel="noopener noreferrer">{shown("Directions")}</a>'
             f'{save_button(v)}</div></article>')
     return ('<aside class="place-sheet" id="place-sheet" hidden>'
-            '<button type="button" class="sheet-close" id="sheet-close">Close</button>'
+            f'<button type="button" class="sheet-close" id="sheet-close">{shown("Close")}</button>'
             + "".join(panels) + '</aside>')
 
 def place_pins(venues):
@@ -1728,19 +2000,59 @@ def place_pins(venues):
         f'data-place="{E(venue_place(v))}" aria-label="{E(v["title"])}"></button>'
         for v in venues)
 
-def build(site, venues, events, today, vevents=(), creators=()):
-    venues = [v for v in venues if is_korea_venue(v)]
-    events = [e for e in events if not e.get("overseas") and e.get("published", True) is not False]
-    by_slug = {v["slug"]: v for v in venues}
-    feat = next((e for e in events if e.get("feature")), None)
-    site.feature = feat  # Set before any page/footer is rendered.
-    upcoming = [e for e in events if e["end"] >= today]
-    ordered = sorted(venues, key=lambda v: (not v["price"], v["status"] != "verified", -len(v["facts"]), v["order"]))
-    cnt_box = sum(v["kind_key"] == "box" for v in venues); cnt_sauna = len(venues) - cnt_box
-    seg = lambda g, items: '<div class="seg" data-seg="%s" role="group" aria-label="%s">' % (g, g.title()) + "".join(f'<button type="button" data-v="{k}" aria-pressed="false">{E(t)}</button>' for k, t in items) + "</div>"
+def explorer_html(venues, ordered, today):
+    cnt = len(venues)
     city_count = lambda key: sum(v["city_key"] == key for v in venues)
+    if LC.is_ko():
+        cities = [("", "전체"), ("seoul", "서울"), ("busan", "부산"), ("jeju", "제주"), ("gyeonggi", "경기")]
+        types = [("", "전체"), ("box", "크로스핏 · HYROX 박스"), ("sauna", "사우나")]
+        return f'''
+<form class="filters" aria-label="필터">
+ <div class="fgroup"><span>도시</span><div class="seg" data-seg="city" role="group" aria-label="도시">{"".join(f'<button type="button" data-v="{k}" aria-pressed="false">{E(t)}</button>' for k, t in cities)}</div></div>
+ <div class="fgroup"><span>유형</span><div class="seg" data-seg="type" role="group" aria-label="유형">{"".join(f'<button type="button" data-v="{k}" aria-pressed="false">{E(t)}</button>' for k, t in types)}</div></div>
+ <div class="fgroup"><label for="f-q">이름이나 지역 검색</label><input id="f-q" type="search" placeholder="예: 한남, 부산, 호텔" autocomplete="off"></div>
+ <div class="fgroup"><span>이용</span><div class="seg" role="group" aria-label="이용">
+ <label class="chip-check"><input id="f-dropin" type="checkbox"> 드롭인</label>
+ <label class="chip-check"><input id="f-cold" type="checkbox"> 냉탕</label>
+ <label class="chip-check"><input id="f-visitor" type="checkbox"> 방문객 이용</label>
+ </div></div>
+ <details class="more-filters"><summary>필터 더보기 <span id="f-more-count"></span></summary><div class="more-filter-fields">
+ <div class="fgroup"><label for="f-sub">사우나 유형</label><select id="f-sub"><option value="">전체</option><option value="hotel">호텔 사우나</option><option value="boutique">부티크 사우나</option><option value="spa">대형 스파 · 온천</option></select></div>
+ <div class="fgroup"><label for="f-sort">정렬</label><select id="f-sort"><option value="">기본</option><option value="date">최근 확인순</option><option value="name">가나다순</option></select></div>
+ <div class="fgroup"><label for="f-sunday">일요일</label><select id="f-sunday"><option value="">전체</option><option value="yes">운영 (확인됨)</option><option value="no">휴무 (확인됨)</option><option value="unk">확인 중</option></select></div>
+ <div class="fgroup"><span>가격</span><label class="chk"><input id="f-price" type="checkbox"> 가격이 확인된 곳만</label></div>
+ <div class="fgroup"><span>공식 목록</span><label class="chk"><input id="f-hyrox" type="checkbox"> HYROX 짐 (공식 목록)</label> <label class="chk"><input id="f-cf" type="checkbox"> 크로스핏 가맹 (확인됨)</label></div>
+ <div class="fgroup"><span>&nbsp;</span><button id="f-reset" data-reset type="button" class="btn btn-d">처음부터</button></div>
+ </div></details>
+</form>
+<div class="finder-toolbar"><p class="count" id="f-count" aria-live="polite">{cnt}곳</p>
+<div class="view-switch" role="group" aria-label="보기"><button type="button" id="view-list" aria-pressed="true">목록</button><button type="button" id="view-map" aria-pressed="false">지도</button></div></div>
+<div class="finder-stage">
+<section class="place-map" id="place-map" hidden>
+<p class="map-note">핀은 공개된 도시와 구를 따라요. 길찾기는 각 장소에서 열려요.</p>
+<div class="map-frame">
+<div class="map-world" id="map-world">{korea_map()}<div class="map-pins" id="map-pins">{place_pins(ordered)}</div></div>
+<div class="map-tools"><button type="button" id="map-zoom-in" aria-label="확대">+</button><button type="button" id="map-zoom-out" aria-label="축소">−</button></div>
+<p class="map-legend"><span class="legend-sauna">사우나</span><span class="legend-box">박스</span></p>
+</div>
+<div class="area-cities">
+<button type="button" id="jump-all" data-city="" aria-pressed="true"><b>전체 도시</b><span>{cnt}곳</span></button>
+<button type="button" id="jump-seoul" data-city="seoul" aria-pressed="false"><b>서울</b><span>{city_count("seoul")}곳</span></button>
+<button type="button" id="jump-gyeonggi" data-city="gyeonggi" aria-pressed="false"><b>경기</b><span>{city_count("gyeonggi")}곳</span></button>
+<button type="button" id="jump-busan" data-city="busan" aria-pressed="false"><b>부산</b><span>{city_count("busan")}곳</span></button>
+<button type="button" id="jump-jeju" data-city="jeju" aria-pressed="false"><b>제주</b><span>{city_count("jeju")}곳</span></button>
+</div></section>
+<div class="grid" id="finder-list">{"".join(venue_card(v, today, preview=True) for v in ordered)}</div>
+</div>
+{place_sheet(ordered, today)}
+<div class="empty" id="f-empty" hidden><p id="f-no-match">맞는 장소가 없어요. 필터를 줄여 보세요.</p>
+<p id="f-no-sunday" hidden>이 장소들의 일요일 운영은 아직 확인 중이에요. 가기 전에 공식 페이지를 확인해 주세요.</p>
+<button type="button" class="btn btn-d" data-reset>처음부터</button></div>
+<div class="note">“확인됨”은 업장 공식 페이지에서 직접 읽었다는 뜻이에요. “일부 확인”은 주소처럼 일부만 확인했다는 뜻이에요. 일요일 운영은 상세 페이지의 공식 출처와 확인일을 따라요. 공식 목록 표시는 확인일에 직접 본 곳에만 붙어요.</div>
+<noscript><p class="muted">필터는 자바스크립트가 필요해요. 전체 목록은 없이도 볼 수 있어요.</p></noscript>'''
+    seg = lambda g, items: '<div class="seg" data-seg="%s" role="group" aria-label="%s">' % (g, g.title()) + "".join(f'<button type="button" data-v="{k}" aria-pressed="false">{E(t)}</button>' for k, t in items) + "</div>"
     place_word = lambda n: "place" if n == 1 else "places"
-    explorer = f'''
+    return f'''
 <form class="filters" aria-label="Filters">
  <div class="fgroup"><span>City</span>{seg("city", [("", "All"), ("seoul", "Seoul"), ("busan", "Busan"), ("jeju", "Jeju"), ("gyeonggi", "Gyeonggi")])}</div>
  <div class="fgroup"><span>Type</span>{seg("type", [("", "All"), ("box", "CrossFit · HYROX boxes"), ("sauna", "Saunas")])}</div>
@@ -1759,18 +2071,18 @@ def build(site, venues, events, today, vevents=(), creators=()):
  <div class="fgroup"><span>&nbsp;</span><button id="f-reset" data-reset type="button" class="btn btn-d">Start over</button></div>
  </div></details>
 </form>
-<div class="finder-toolbar"><p class="count" id="f-count" aria-live="polite">{len(venues)} places</p>
+<div class="finder-toolbar"><p class="count" id="f-count" aria-live="polite">{cnt} places</p>
 <div class="view-switch" role="group" aria-label="View"><button type="button" id="view-list" aria-pressed="true">List</button><button type="button" id="view-map" aria-pressed="false">Map</button></div></div>
 <div class="finder-stage">
 <section class="place-map" id="place-map" hidden>
 <p class="map-note">Pins follow the published city and district. Street directions open from each place.</p>
 <div class="map-frame">
-<div class="map-world" id="map-world">{KOREA_MAP}<div class="map-pins" id="map-pins">{place_pins(ordered)}</div></div>
+<div class="map-world" id="map-world">{korea_map()}<div class="map-pins" id="map-pins">{place_pins(ordered)}</div></div>
 <div class="map-tools"><button type="button" id="map-zoom-in" aria-label="Zoom in">+</button><button type="button" id="map-zoom-out" aria-label="Zoom out">−</button></div>
 <p class="map-legend"><span class="legend-sauna">Sauna</span><span class="legend-box">Box</span></p>
 </div>
 <div class="area-cities">
-<button type="button" id="jump-all" data-city="" aria-pressed="true"><b>All cities</b><span>{len(venues)} {place_word(len(venues))}</span></button>
+<button type="button" id="jump-all" data-city="" aria-pressed="true"><b>All cities</b><span>{cnt} {place_word(cnt)}</span></button>
 <button type="button" id="jump-seoul" data-city="seoul" aria-pressed="false"><b>Seoul</b><span>{city_count("seoul")} {place_word(city_count("seoul"))}</span></button>
 <button type="button" id="jump-gyeonggi" data-city="gyeonggi" aria-pressed="false"><b>Gyeonggi</b><span>{city_count("gyeonggi")} {place_word(city_count("gyeonggi"))}</span></button>
 <button type="button" id="jump-busan" data-city="busan" aria-pressed="false"><b>Busan</b><span>{city_count("busan")} {place_word(city_count("busan"))}</span></button>
@@ -1784,13 +2096,42 @@ def build(site, venues, events, today, vevents=(), creators=()):
 <button type="button" class="btn btn-d" data-reset>Start over</button></div>
 <div class="note">"Verified" means we read the info directly on the venue’s official page. "Partly verified" means only some items, like the address. Sunday status uses its own official source and check date on the venue page. "CrossFit affiliate verified" and "HYROX official gym list verified" appear only where we saw the place ourselves in that official page or list on the check date. No mark means still checking.</div>
 <noscript><p class="muted">Filters need JavaScript. The full list still works without it.</p></noscript>'''
+
+def build(site, venues, events, today, vevents=(), creators=()):
+    venues = [v for v in venues if is_korea_venue(v)]
+    events = [e for e in events if not e.get("overseas") and e.get("published", True) is not False]
+    by_slug = {v["slug"]: v for v in venues}
+    feat = next((e for e in events if e.get("feature")), None)
+    site.feature = feat  # Set before any page/footer is rendered.
+    upcoming = [e for e in events if e["end"] >= today]
+    ordered = sorted(venues, key=lambda v: (not v["price"], v["status"] != "verified", -len(v["facts"]), v["order"]))
+    cnt_box = sum(v["kind_key"] == "box" for v in venues); cnt_sauna = len(venues) - cnt_box
+    explorer = explorer_html(venues, ordered, today)
+    finder_label = KO.FINDER_LABEL if LC.is_ko() else FINDER_LABEL
+    tabs = KO.TABS if LC.is_ko() else TABS
+    illustrations_src = KO.ILLUSTRATIONS if LC.is_ko() else ILLUSTRATIONS
     # ---- home: search records stay hidden until a nonblank query.
-    records = "".join(f'<li data-search="{E(search_text(v))}" hidden><a href="/finder/{v["slug"]}/">{E(v["title"])}</a>'
-                      f'<span>{E(v["city"])} · {E(v["kind"])}</span></li>' for v in venues)
-    illustrations = "".join(f'<li><a class="home-ill-link" href="/guide/#{k}">'
+    records = "".join(f'<li data-search="{E(search_text(v))}" hidden><a href="{U("/finder/" + v["slug"] + "/")}">{E(v["title"])}</a>'
+                      f'<span>{E(v["city_ko"] if LC.is_ko() else v["city"])} · {E(v["kind"])}</span></li>' for v in venues)
+    open_guide = "가이드 열기 ›" if LC.is_ko() else "Open guide ›"
+    illustrations = "".join(f'<li><a class="home-ill-link" href="{U("/guide/")}#{k}">'
                             f'<img src="/assets/img/guide/{f}-thumb.png" width="252" height="315" loading="lazy" decoding="async" alt="{E(d)}">'
-                            f'<span><b>{E(t)}</b><em>Open guide ›</em></span></a></li>' for k, f, t, d in ILLUSTRATIONS)
-    body = f'''<div class="home-search"><p class="home-kicker">HANSET</p><h1>SWEAT ON KOREA</h1>
+                            f'<span><b>{E(t)}</b><em>{open_guide}</em></span></a></li>' for k, f, t, d in illustrations_src)
+    if LC.is_ko():
+        body = f'''<div class="home-search">{lang_switch("/")}<p class="home-kicker">한셋</p><h1>한국에서 땀 흘리기</h1>
+<p class="home-script">내 페이스로</p>
+<p class="home-lead">사우나와 트레이닝 박스, 확인일과 함께 모았어요.</p>
+<p class="home-script home-script-sub">확인하고, 올려요</p>
+<form class="search-form" action="{U("/finder/")}" role="search"><label class="vh" for="home-q">한국에서 어디에서 땀 흘리고 싶나요?</label>
+<input id="home-q" name="q" type="search" placeholder="한국에서 어디에서 땀 흘리고 싶나요?" autocomplete="off" aria-controls="search-results"></form>
+<div class="home-switch" role="group" aria-label="둘러보기"><a class="selected" href="{U("/sauna/")}">땀</a><a id="open-finder" href="finder/">찾기</a><a href="{U("/magazine/")}">매거진</a></div>
+<div id="search-results" hidden><p id="search-count" role="status" aria-live="polite"></p><ul class="search-records">{records}</ul></div></div>
+<section class="home-illustrations" aria-labelledby="home-pictures"><h2 id="home-pictures">그림으로 보기</h2>
+<p>처음이라면 손그림 가이드부터 열어 보세요.</p><ul class="home-ill-list">{illustrations}</ul>
+<p class="safety">{safety_text()}</p></section>'''
+        site.add("/", "한셋, 한국에서 땀 흘리기", "한국의 부티크 사우나, 호텔 사우나, HYROX 짐, 크로스핏 박스를 확인일과 공식 출처와 함께 안내해요.", body, "home", ("search.js",))
+    else:
+        body = f'''<div class="home-search">{lang_switch("/")}<p class="home-kicker">HANSET</p><h1>SWEAT ON KOREA</h1>
 <p class="home-script">find your pace</p>
 <p class="home-lead">Saunas and training boxes, each with a check date.</p>
 <p class="home-script home-script-sub">checked, then listed</p>
@@ -1801,27 +2142,43 @@ def build(site, venues, events, today, vevents=(), creators=()):
 <section class="home-illustrations" aria-labelledby="home-pictures"><h2 id="home-pictures">In pictures</h2>
 <p>Hand-drawn guides for first-timers. Tap to open.</p><ul class="home-ill-list">{illustrations}</ul>
 <p class="safety">{SAFETY}</p></section>'''
-    site.add("/", "HANSET, Sweat on Korea", "English guide to Korean boutique & hotel saunas, HYROX gyms, and CrossFit boxes for visitors to Korea. Verified prices and check dates.", body, "home", ("search.js",))
+        site.add("/", "HANSET, Sweat on Korea", "English guide to Korean boutique & hotel saunas, HYROX gyms, and CrossFit boxes for visitors to Korea. Verified prices and check dates.", body, "home", ("search.js",))
 
     # ---- category lists: shared classification, scoped URL-searchable cards.
-    for key, label in TABS[:-1]:
+    for key, label in tabs[:-1]:
         selected = [v for v in ordered if key in venue_categories(v)]
-        site.add(f"/{key}/", label, f"Explore {label} in Korea.", category_body(key, label, selected, today), key, ("finder.js",))
+        desc = f"{label} 장소를 한국에서 찾아보세요." if LC.is_ko() else f"Explore {label} in Korea."
+        site.add(f"/{key}/", label, desc, category_body(key, label, selected, today), key, ("finder.js",))
 
     # ---- finder
-    fbody = f'''
+    if LC.is_ko():
+        fbody = f'''
+<div class="finder-head"><p class="home-script">확인하고, 올려요</p><h1>드롭인 · 사우나 찾기</h1>
+<p class="lead"><b>{cnt_box}</b> 박스 · <b>{cnt_sauna}</b> 사우나</p></div>
+<h2 class="sr-only">전체 업장</h2>
+{explorer}'''
+        site.add("/finder/", f"{finder_label} — 한국", "한국의 크로스핏·HYROX 박스와 호텔·부티크 사우나예요. 도시, 유형, 일요일, 확인된 가격으로 걸러 볼 수 있어요.", fbody, "finder", ("finder.js", "finder-map.js"), listing=ordered)
+        saved_items = "".join(
+            f'<li data-saved-item="{E(v["slug"])}" hidden><a href="{U("/finder/" + v["slug"] + "/")}">{E(v["title"])}</a></li>'
+            for v in ordered)
+        site.add("/saved/", "저장한 장소", "이 기기에만 저장돼요. 한셋으로 보내지 않아요.",
+                 '<div class="page"><h1>저장한 장소</h1><p class="lead">이 기기에만 저장돼요.</p>'
+                 f'<ul id="saved-list">{saved_items}</ul><p id="saved-empty">아직 저장한 장소가 없어요.</p>'
+                 f'<p><a class="btn btn-d" href="{U("/finder/")}">찾기 열기</a></p></div>', "finder", ("saved.js",))
+    else:
+        fbody = f'''
 <div class="finder-head"><p class="home-script">checked, then listed</p><h1>DROP-IN &amp; SAUNA FINDER</h1>
 <p class="lead"><b>{cnt_box}</b> boxes · <b>{cnt_sauna}</b> saunas</p></div>
 <h2 class="sr-only">All venues</h2>
 {explorer}'''
-    site.add("/finder/", f"{FINDER_LABEL} — Korea", "CrossFit and HYROX boxes, hotel and boutique saunas in Korea. Filter by city, type, Sunday hours and confirmed prices. Every entry with a check date and source.", fbody, "finder", ("finder.js", "finder-map.js"), listing=ordered)
-    saved_items = "".join(
-        f'<li data-saved-item="{E(v["slug"])}" hidden><a href="/finder/{E(v["slug"])}/">{E(v["title"])}</a></li>'
-        for v in ordered)
-    site.add("/saved/", "Saved places", "Places saved on this device. Nothing is sent to HANSET.",
-             '<div class="page"><h1>Saved places</h1><p class="lead">Saved on this device only.</p>'
-             f'<ul id="saved-list">{saved_items}</ul><p id="saved-empty">No saved places yet.</p>'
-             '<p><a class="btn btn-d" href="/finder/">Open Finder</a></p></div>', "finder", ("saved.js",))
+        site.add("/finder/", f"{FINDER_LABEL} — Korea", "CrossFit and HYROX boxes, hotel and boutique saunas in Korea. Filter by city, type, Sunday hours and confirmed prices. Every entry with a check date and source.", fbody, "finder", ("finder.js", "finder-map.js"), listing=ordered)
+        saved_items = "".join(
+            f'<li data-saved-item="{E(v["slug"])}" hidden><a href="/finder/{E(v["slug"])}/">{E(v["title"])}</a></li>'
+            for v in ordered)
+        site.add("/saved/", "Saved places", "Places saved on this device. Nothing is sent to HANSET.",
+                 '<div class="page"><h1>Saved places</h1><p class="lead">Saved on this device only.</p>'
+                 f'<ul id="saved-list">{saved_items}</ul><p id="saved-empty">No saved places yet.</p>'
+                 '<p><a class="btn btn-d" href="/finder/">Open Finder</a></p></div>', "finder", ("saved.js",))
 
     # ---- venue pages
     hyrox_v = [v for v in venues if v["hyrox"]]
@@ -1835,24 +2192,40 @@ def build(site, venues, events, today, vevents=(), creators=()):
         glance, source_rows, checklist = detail_facts(v, today)
         links = []
         if v["website"] and "map.naver.com" not in v["website"]:
-            links.append(f'<a class="btn btn-d" href="{E(v["website"])}" rel="noopener noreferrer">Official site</a>')
+            links.append(f'<a class="btn btn-d" href="{E(v["website"])}" rel="noopener noreferrer">{shown("Official site")}</a>')
         if v["booking"] and v["booking"] != v["website"]:
-            links.append(f'<a class="btn btn-d" href="{E(v["booking"])}" rel="noopener noreferrer">Book</a>')
-        links.append(f'<a class="btn btn-d" href="{E(map_url(v))}" rel="noopener noreferrer">Open in map</a>')
+            links.append(f'<a class="btn btn-d" href="{E(v["booking"])}" rel="noopener noreferrer">{shown("Book")}</a>')
+        links.append(f'<a class="btn btn-d" href="{E(map_url(v))}" rel="noopener noreferrer">{shown("Open in map")}</a>')
         srcs = [f'<a href="{E(v["source"])}" rel="noopener noreferrer">{E(source_host_label(v["source"]))}</a>'] + [f'<a href="{E(u)}" rel="noopener noreferrer">{E(l)}</a>' for l, u in v["extra_sources"]]
-        tips = venue_notes_html(v, "Tip", "Tips · Heads-up", v["tips"], today)
-        stale = (f'<div class="note">{OUTDATED} · Last checked over {STALE_DAYS} days ago. Confirm with the venue before you go.</div>' if is_outdated(v["last_verified"], today) else "")
-        safety = f'<p class="safety">{SAFETY}</p>' if v["kind_key"] == "sauna" else ""
-        offrows = f'<tr><th>Official list</th><td>{off_html(v, today)}</td></tr>' if v["off"]["cf"] or v["off"]["hyrox"] else ""
-        extra_addr = f'<tr><th>Address</th><td>{E(en_only(v["address"]))}</td></tr>' if en_only(v["address"] or "") and not any(k == "주소" for k, _ in v["facts_ko"]) else ""
+        tips = venue_notes_html(v, "Tip", shown("Tips · Heads-up"), v["tips"], today)
+        if is_outdated(v["last_verified"], today):
+            stale = (f'<div class="note">{KO.OUTDATED} · 마지막 확인이 {STALE_DAYS}일이 넘었어요. 가기 전에 업장에 확인해 주세요.</div>' if LC.is_ko()
+                     else f'<div class="note">{OUTDATED} · Last checked over {STALE_DAYS} days ago. Confirm with the venue before you go.</div>')
+        else:
+            stale = ""
+        safety = f'<p class="safety">{safety_text()}</p>' if v["kind_key"] == "sauna" else ""
+        offrows = f'<tr><th>{shown("Official list")}</th><td>{off_html(v, today)}</td></tr>' if v["off"]["cf"] or v["off"]["hyrox"] else ""
+        if LC.is_ko():
+            ko_addr = next((val for k, val in v["facts_ko"] if k in ("주소", "주소(공식)", "도로명 주소", "정식 상호·주소")), "")
+            extra_addr = f'<tr><th>주소</th><td>{E(ko_addr or v.get("address") or "")}</td></tr>' if (ko_addr or v.get("address")) and not any(k in ("주소", "주소(공식)", "도로명 주소") for k, _ in v["facts_ko"]) else ""
+        else:
+            extra_addr = f'<tr><th>Address</th><td>{E(en_only(v["address"]))}</td></tr>' if en_only(v["address"] or "") and not any(k == "주소" for k, _ in v["facts_ko"]) else ""
         sunday_row = sunday_status_row(v)
-        sunrow = f'<tr><th>{E(sunday_row.key)}</th><td>{fact_value_html(sunday_row, v, today)}</td></tr>'
+        sunrow = f'<tr><th>{E(shown(sunday_row.key))}</th><td>{fact_value_html(sunday_row, v, today)}</td></tr>'
         _ar = ARCHIVE_BY_VENUE.get(v["slug"])
         _ae = AERIAL_BY_VENUE.get(v["slug"])
-        aer_blk = (f'<!--aerial--><section class="archbox aerbox" id="aerial"><h2>Bird’s-eye drawing</h2><a class="illc" href="/archive/#aerial-{v["slug"]}"><picture><img src="/assets/img/aerial/{_ae[0]}-thumb.webp" width="252" height="315" loading="lazy" decoding="async" alt="{E(_ae[2])}"></picture>'
-                   f'<span><b>{E(v["title"])}</b><em>From above · Tap to view ›</em></span></a></section><!--/aerial-->') if _ae else ""
-        arch_blk = (f'<section class="archbox"><h2>Hand-drawn sketch</h2><a class="illc" href="/archive/#{v["slug"]}"><picture><img src="/assets/img/archive/{_ar[0]}-thumb.png" width="252" height="315" loading="lazy" decoding="async" alt="{E(_ar[4])}"></picture>'
-                    f'<span><b>{E(_ar[2])}</b><em>Tap to view ›</em></span></a></section>') if _ar else ""
+        if LC.is_ko():
+            aer_alt = KO.AERIAL.get(v["slug"], "")
+            aer_blk = (f'<!--aerial--><section class="archbox aerbox" id="aerial"><h2>위에서 그린 그림</h2><a class="illc" href="{U("/archive/")}#aerial-{v["slug"]}"><picture><img src="/assets/img/aerial/{_ae[0]}-thumb.webp" width="252" height="315" loading="lazy" decoding="async" alt="{E(aer_alt)}"></picture>'
+                       f'<span><b>{E(v["title"])}</b><em>위에서 보기 · 눌러서 보기 ›</em></span></a></section><!--/aerial-->') if _ae else ""
+            ar = KO.ARCHIVE.get(v["slug"])
+            arch_blk = (f'<section class="archbox"><h2>손그림 스케치</h2><a class="illc" href="{U("/archive/")}#{v["slug"]}"><picture><img src="/assets/img/archive/{_ar[0]}-thumb.png" width="252" height="315" loading="lazy" decoding="async" alt="{E(ar[2])}"></picture>'
+                        f'<span><b>{E(ar[1])}</b><em>눌러서 보기 ›</em></span></a></section>') if _ar and ar else ""
+        else:
+            aer_blk = (f'<!--aerial--><section class="archbox aerbox" id="aerial"><h2>Bird’s-eye drawing</h2><a class="illc" href="/archive/#aerial-{v["slug"]}"><picture><img src="/assets/img/aerial/{_ae[0]}-thumb.webp" width="252" height="315" loading="lazy" decoding="async" alt="{E(_ae[2])}"></picture>'
+                       f'<span><b>{E(v["title"])}</b><em>From above · Tap to view ›</em></span></a></section><!--/aerial-->') if _ae else ""
+            arch_blk = (f'<section class="archbox"><h2>Hand-drawn sketch</h2><a class="illc" href="/archive/#{v["slug"]}"><picture><img src="/assets/img/archive/{_ar[0]}-thumb.png" width="252" height="315" loading="lazy" decoding="async" alt="{E(_ar[4])}"></picture>'
+                        f'<span><b>{E(_ar[2])}</b><em>Tap to view ›</em></span></a></section>') if _ar else ""
         city_group = by_city.get(v["city_key"], [])
         same_city = len(city_group) > 1
         if same_city:
@@ -1861,40 +2234,68 @@ def build(site, venues, events, today, vevents=(), creators=()):
         else:
             idx = next((i for i, x in enumerate(all_ordered) if x["slug"] == v["slug"]), 0)
             nxt = all_ordered[(idx + 1) % len(all_ordered)]
-        next_label = f'Next in this city: {E(nxt["title"])} ›' if same_city else f'Next: {E(nxt["title"])} ›'
-        next_html = f'<p class="next-venue"><a href="/finder/{nxt["slug"]}/">{next_label}</a></p>'
-        body = f'''<div class="detail"><p class="crumb"><a href="/finder/">{FINDER_LABEL}</a> › {E(v["city_ko"])}</p>
-{v_badges(v, today)}{amenity_badges(v)}{('<p class="home-script">warm stone, cold water</p>' if v["kind_key"] == "sauna" else '<p class="home-script">find your pace</p>')}<h1>{E(v["title"])}</h1><p class="muted">{E(v["location"])}</p>
+        if LC.is_ko():
+            next_label = f'이 도시의 다음 장소: {E(nxt["title"])} ›' if same_city else f'다음: {E(nxt["title"])} ›'
+        else:
+            next_label = f'Next in this city: {E(nxt["title"])} ›' if same_city else f'Next: {E(nxt["title"])} ›'
+        next_html = f'<p class="next-venue"><a href="{U("/finder/" + nxt["slug"] + "/")}">{next_label}</a></p>'
+        script = ("따뜻한 돌, 차가운 물" if v["kind_key"] == "sauna" else "내 페이스로") if LC.is_ko() else ("warm stone, cold water" if v["kind_key"] == "sauna" else "find your pace")
+        glance_h = shown("At a glance")
+        notes_h = shown("Source notes")
+        checked_word = "확인" if LC.is_ko() else "Checked"
+        ref_word = "참고" if LC.is_ko() else "Reference"
+        last_word = "마지막 확인" if LC.is_ko() else "Last checked"
+        source_word = "출처" if LC.is_ko() else "Source"
+        corr = "정정 요청" if LC.is_ko() else "Report a correction"
+        body = f'''<div class="detail"><p class="crumb"><a href="{U("/finder/")}">{finder_label}</a> › {E(v["city_ko"])}</p>
+{v_badges(v, today)}{amenity_badges(v)}<p class="home-script">{script}</p><h1>{E(v["title"])}</h1><p class="muted">{E(v["location"])}</p>
 <div class="detail-hero">{fact_strip(v, today)}<div class="detail-media">{venue_media(v)}</div></div>{stale}
 <div class="btnrow detail-actions">{"".join(links)}{save_button(v)}</div>
-<section class="detail-glance" aria-labelledby="glance-heading"><h2 id="glance-heading">At a glance</h2>
+<section class="detail-glance" aria-labelledby="glance-heading"><h2 id="glance-heading">{glance_h}</h2>
 {glance}
-<p class="meta">Checked {dot(v["last_verified"])} {freshness(v["last_verified"], today)} · Reference <a href="{E(v["source"])}" rel="noopener noreferrer">{E(source_host_label(v["source"]))}</a></p></section>
-<h2>Source notes</h2><table class="facts"><tbody>{source_rows}{extra_addr}{sunrow}{closed_row(v, today)}{offrows}</tbody></table>
+<p class="meta">{checked_word} {dot(v["last_verified"])} {freshness(v["last_verified"], today)} · {ref_word} <a href="{E(v["source"])}" rel="noopener noreferrer">{E(source_host_label(v["source"]))}</a></p></section>
+<h2>{notes_h}</h2><table class="facts"><tbody>{source_rows}{extra_addr}{sunrow}{closed_row(v, today)}{offrows}</tbody></table>
 {tips}{checklist}{aer_blk}{arch_blk}
-<div class="verify"><p><strong>Last checked {dot(v["last_verified"])}</strong> {freshness(v["last_verified"], today)}</p><p>Source: {" · ".join(srcs)}</p>
-<p><a href="/corrections/">Report a correction</a></p></div>
+<div class="verify"><p><strong>{last_word} {dot(v["last_verified"])}</strong> {freshness(v["last_verified"], today)}</p><p>{source_word}: {" · ".join(srcs)}</p>
+<p><a href="{U("/corrections/")}">{corr}</a></p></div>
 {next_html}
 <div class="btnrow">{"".join(links)}</div>{safety}</div>'''
-        site.add(f"/finder/{v['slug']}/", f"{v['title']}", clip(f"{v['title']} — {v['kind']} in {v['city']}. Sources, verification status and visitor information."), body,
+        desc = (clip(f"{v['title']} — {v['kind']}, {v['city_ko']}. 출처, 확인 상태, 방문 정보를 모았어요.") if LC.is_ko()
+                else clip(f"{v['title']} — {v['kind']} in {v['city']}. Sources, verification status and visitor information."))
+        site.add(f"/finder/{v['slug']}/", f"{v['title']}", desc, body,
                  next((key for key in ("sauna", "crossfit", "gym", "hyrox") if key in venue_categories(v)), ""), venue=v)
 
     # ---- events
     cards = "".join(event_card(e, today, detail_link=e is feat) for e in upcoming)
-    cards += ('<div class="empty" data-events-empty' + (' hidden' if upcoming else '')
-              + '><p>No officially confirmed races right now.</p><p class="muted">We add them as they’re confirmed.</p></div>')
-    ebody = f'''<div class="page"><h1>Event Calendar</h1></div>
+    if LC.is_ko():
+        cards += ('<div class="empty" data-events-empty' + (' hidden' if upcoming else '')
+                  + '><p>지금 공식 확인된 대회가 없어요.</p><p class="muted">확인되는 대로 올려 드려요.</p></div>')
+        ebody = f'''<div class="page"><h1>이벤트 캘린더</h1></div>
+<div class="ev">{cards}</div>
+{vevents_section(vevents, today)}
+<div class="note">모음 사이트에만 있는 대회는 주최 측이 확인할 때까지 기다려요. 참가비는 공식 페이지에서 읽은 경우만 실어요. <a href="/events.ics">전체 일정 받기 (.ics)</a></div>'''
+        site.add("/events/", "이벤트 캘린더", "공식 페이지에서 날짜가 확인된 대회예요.", ebody, "events", ("dday.js",))
+    else:
+        cards += ('<div class="empty" data-events-empty' + (' hidden' if upcoming else '')
+                  + '><p>No officially confirmed races right now.</p><p class="muted">We add them as they’re confirmed.</p></div>')
+        ebody = f'''<div class="page"><h1>Event Calendar</h1></div>
 <div class="ev">{cards}</div>
 {vevents_section(vevents, today)}
 <div class="note">Races listed only on aggregator sites wait until the organizer confirms. Fees appear only when read on the official page. <a href="/events.ics">Download all dates (.ics)</a></div>'''
-    site.add("/events/", "Event Calendar", "Race dates confirmed on official pages.", ebody, "events", ("dday.js",))
+        site.add("/events/", "Event Calendar", "Race dates confirmed on official pages.", ebody, "events", ("dday.js",))
 
     # ---- creators (verified feed; page only when there is data)
     if creators:
-        cbody = (f'<div class="page"><h1>Creators</h1></div>'
-                 f'<section class="sec vsec" aria-label="Creators"><div class="vlist">{"".join(creator_card(c, today) for c in creators)}</div>'
-                 f'<p class="muted">Public profiles · dated</p></section>')
-        site.add("/creators/", "Creators", "CrossFit, HYROX, running and sauna creators in Korea. Public profiles, checked by date.", cbody, "creators")
+        if LC.is_ko():
+            cbody = (f'<div class="page"><h1>크리에이터</h1></div>'
+                     f'<section class="sec vsec" aria-label="크리에이터"><div class="vlist">{"".join(creator_card(c, today) for c in creators)}</div>'
+                     f'<p class="muted">공개 프로필 · 확인일 있음</p></section>')
+            site.add("/creators/", "크리에이터", "한국의 크로스핏, HYROX, 러닝, 사우나 크리에이터예요. 공개 프로필을 날짜와 함께 확인해요.", cbody, "creators")
+        else:
+            cbody = (f'<div class="page"><h1>Creators</h1></div>'
+                     f'<section class="sec vsec" aria-label="Creators"><div class="vlist">{"".join(creator_card(c, today) for c in creators)}</div>'
+                     f'<p class="muted">Public profiles · dated</p></section>')
+            site.add("/creators/", "Creators", "CrossFit, HYROX, running and sauna creators in Korea. Public profiles, checked by date.", cbody, "creators")
 
     # ---- optional feature (the historical route remains available after its end)
     if feat:
@@ -1904,51 +2305,117 @@ def build(site, venues, events, today, vevents=(), creators=()):
     # ---- magazine
     arts = [parse_article(m) for m in published_articles()]
     for a in arts:  # magazine pages only when there are articles
-        site.add(f"/magazine/{a['slug']}/", a["title_en"], clip(a["deck_en"]), article_html(a), "magazine", article=a)
-    mcards = "".join(f'<article class="card mag-card"><div class="chips">{badge(a["category"])}</div><h3><a href="/magazine/{a["slug"]}/">{E(a["title_en"])}</a></h3>'
-                     f'<div class="loc">{E(a["deck_en"])}</div><div class="meta">{BYLINE} · {dot(dt.date.fromisoformat(a["date"]))}{"" if a.get("lang") == "en" else " · Article in Korean"}</div></article>' for a in arts)
-    site.add("/magazine/", "Magazine", "Wellness reports from HANSET editors. Research and official sources, made easy to read.",
-             f'<div class="page"><h1>Magazine</h1></div><h2 class="vh">Articles</h2><div class="grid">{mcards or "<p class=muted>Coming soon</p>"}</div>', "magazine")
+        if LC.is_ko() and a["slug"] == KO.ARTICLE["slug"]:
+            site.add(f"/magazine/{a['slug']}/", KO.ARTICLE["title"], clip(KO.ARTICLE["deck"]), article_html(a), "magazine", article=a)
+        else:
+            site.add(f"/magazine/{a['slug']}/", a["title_en"], clip(a["deck_en"]), article_html(a), "magazine", article=a)
+    if LC.is_ko():
+        mcards = "".join(
+            f'<article class="card mag-card"><div class="chips">{badge(KO.ARTICLE["category"] if a["slug"]==KO.ARTICLE["slug"] else a["category"])}</div>'
+            f'<h3><a href="{U("/magazine/" + a["slug"] + "/")}">{E(KO.ARTICLE["title"] if a["slug"]==KO.ARTICLE["slug"] else a["title_en"])}</a></h3>'
+            f'<div class="loc">{E(KO.ARTICLE["deck"] if a["slug"]==KO.ARTICLE["slug"] else a["deck_en"])}</div>'
+            f'<div class="meta">에디터 천한샘 · {dot(dt.date.fromisoformat(a["date"]))}</div></article>' for a in arts)
+        site.add("/magazine/", "매거진", "한셋 에디터가 공식 출처와 연구를 바탕으로 읽기 쉽게 정리한 웰니스 글이에요.",
+                 f'<div class="page"><h1>매거진</h1></div><h2 class="vh">글</h2><div class="grid">{mcards or "<p class=muted>곧 올려 드려요</p>"}</div>', "magazine")
+    else:
+        mcards = "".join(f'<article class="card mag-card"><div class="chips">{badge(a["category"])}</div><h3><a href="/magazine/{a["slug"]}/">{E(a["title_en"])}</a></h3>'
+                         f'<div class="loc">{E(a["deck_en"])}</div><div class="meta">{BYLINE} · {dot(dt.date.fromisoformat(a["date"]))}{"" if a.get("lang") == "en" else " · Article in Korean"}</div></article>' for a in arts)
+        site.add("/magazine/", "Magazine", "Wellness reports from HANSET editors. Research and official sources, made easy to read.",
+                 f'<div class="page"><h1>Magazine</h1></div><h2 class="vh">Articles</h2><div class="grid">{mcards or "<p class=muted>Coming soon</p>"}</div>', "magazine")
 
     # ---- archive (손그림 아카이브)
-    items = "".join(
-        f'<article class="arc" id="{vs}"><a class="arcimg" href="/assets/img/archive/{f}.svg" target="_blank" rel="noopener" aria-label="{E(t)}: view larger (new tab)">'
-        f'<picture><source media="(min-width:720px)" srcset="/assets/img/archive/{f}-mid.png"><img src="/assets/img/archive/{f}-thumb.png" width="252" height="315" loading="lazy" decoding="async" alt="{E(d)}"></picture></a>'
-        f'<div class="arcbody"><h2>{E(t)}</h2>'
-        f'<div class="btnrow"><a class="btn btn-d" href="/assets/img/archive/{f}.svg" target="_blank" rel="noopener">View larger ↗</a><a class="btn btn-d" href="/finder/{vs}/">Venue details</a></div></div></article>'
-        for f, vs, t, st, d, sl, su in ARCHIVE)
-    _vt = {a[1]: a[3] for a in ARCHIVE}
-    aitems = "".join(
-        f'<article class="arc" id="aerial-{vs}"><a class="arcimg" href="/assets/img/aerial/{f}.svg" target="_blank" rel="noopener" aria-label="{E(_vt.get(vs, vs))} bird’s-eye drawing: view larger (new tab)">'
-        f'<picture><source media="(min-width:720px)" srcset="/assets/img/aerial/{f}-mid.webp"><img src="/assets/img/aerial/{f}-thumb.webp" width="252" height="315" loading="lazy" decoding="async" alt="{E(d)}"></picture></a>'
-        f'<div class="arcbody"><h2>{E(_vt.get(vs, vs))}, from above</h2>'
-        f'<div class="btnrow"><a class="btn btn-d" href="/assets/img/aerial/{f}.svg" target="_blank" rel="noopener">View larger ↗</a><a class="btn btn-d" href="/finder/{vs}/">Venue details</a></div></div></article>'
-        for f, vs, d in AERIAL)
-    abody = f'''<div class="page"><h1>Venue Sketches</h1>
+    if LC.is_ko():
+        items = "".join(
+            f'<article class="arc" id="{vs}"><a class="arcimg" href="/assets/img/archive/{f}.svg" target="_blank" rel="noopener" aria-label="{E(KO.ARCHIVE[vs][0])}: 크게 보기 (새 탭)">'
+            f'<picture><source media="(min-width:720px)" srcset="/assets/img/archive/{f}-mid.png"><img src="/assets/img/archive/{f}-thumb.png" width="252" height="315" loading="lazy" decoding="async" alt="{E(KO.ARCHIVE[vs][2])}"></picture></a>'
+            f'<div class="arcbody"><h2>{E(KO.ARCHIVE[vs][0])}</h2>'
+            f'<div class="btnrow"><a class="btn btn-d" href="/assets/img/archive/{f}.svg" target="_blank" rel="noopener">크게 보기 ↗</a><a class="btn btn-d" href="{U("/finder/" + vs + "/")}">업장 상세</a></div></div></article>'
+            for f, vs, t, st, d, sl, su in ARCHIVE if vs in KO.ARCHIVE)
+        aitems = "".join(
+            f'<article class="arc" id="aerial-{vs}"><a class="arcimg" href="/assets/img/aerial/{f}.svg" target="_blank" rel="noopener" aria-label="{E(KO.ARCHIVE.get(vs, ("", vs, ""))[1])} 위에서 그린 그림: 크게 보기 (새 탭)">'
+            f'<picture><source media="(min-width:720px)" srcset="/assets/img/aerial/{f}-mid.webp"><img src="/assets/img/aerial/{f}-thumb.webp" width="252" height="315" loading="lazy" decoding="async" alt="{E(KO.AERIAL.get(vs, d))}"></picture></a>'
+            f'<div class="arcbody"><h2>{E(KO.ARCHIVE.get(vs, ("", vs, ""))[1])}, 위에서 그린 그림</h2>'
+            f'<div class="btnrow"><a class="btn btn-d" href="/assets/img/aerial/{f}.svg" target="_blank" rel="noopener">크게 보기 ↗</a><a class="btn btn-d" href="{U("/finder/" + vs + "/")}">업장 상세</a></div></div></article>'
+            for f, vs, d in AERIAL)
+        abody = f'''<div class="page"><h1>업장 스케치</h1>
+<p class="muted">눌러서 크게 보기</p></div>
+<!--aerial--><div id="aerial" class="aerwrap"><div class="page"><h2>위에서 그린 그림</h2><p class="lead">각 업장을 위에서 손으로 그렸어요.</p></div>
+<div class="arcgrid aergrid">{aitems}</div></div><!--/aerial-->
+<div class="page"><h2 id="sketches">층별 스케치</h2></div>
+<div class="arcgrid">{items}</div>
+<div class="page"><p class="muted">{safety_text()}</p></div>'''
+        site.add("/archive/", "업장 스케치", "층과 구역을 손으로 그린 스케치예요.", abody, "guide")
+    else:
+        items = "".join(
+            f'<article class="arc" id="{vs}"><a class="arcimg" href="/assets/img/archive/{f}.svg" target="_blank" rel="noopener" aria-label="{E(t)}: view larger (new tab)">'
+            f'<picture><source media="(min-width:720px)" srcset="/assets/img/archive/{f}-mid.png"><img src="/assets/img/archive/{f}-thumb.png" width="252" height="315" loading="lazy" decoding="async" alt="{E(d)}"></picture></a>'
+            f'<div class="arcbody"><h2>{E(t)}</h2>'
+            f'<div class="btnrow"><a class="btn btn-d" href="/assets/img/archive/{f}.svg" target="_blank" rel="noopener">View larger ↗</a><a class="btn btn-d" href="/finder/{vs}/">Venue details</a></div></div></article>'
+            for f, vs, t, st, d, sl, su in ARCHIVE)
+        _vt = {a[1]: a[3] for a in ARCHIVE}
+        aitems = "".join(
+            f'<article class="arc" id="aerial-{vs}"><a class="arcimg" href="/assets/img/aerial/{f}.svg" target="_blank" rel="noopener" aria-label="{E(_vt.get(vs, vs))} bird’s-eye drawing: view larger (new tab)">'
+            f'<picture><source media="(min-width:720px)" srcset="/assets/img/aerial/{f}-mid.webp"><img src="/assets/img/aerial/{f}-thumb.webp" width="252" height="315" loading="lazy" decoding="async" alt="{E(d)}"></picture></a>'
+            f'<div class="arcbody"><h2>{E(_vt.get(vs, vs))}, from above</h2>'
+            f'<div class="btnrow"><a class="btn btn-d" href="/assets/img/aerial/{f}.svg" target="_blank" rel="noopener">View larger ↗</a><a class="btn btn-d" href="/finder/{vs}/">Venue details</a></div></div></article>'
+            for f, vs, d in AERIAL)
+        abody = f'''<div class="page"><h1>Venue Sketches</h1>
 <p class="muted">Tap to enlarge</p></div>
 <!--aerial--><div id="aerial" class="aerwrap"><div class="page"><h2>Bird’s-eye drawings</h2><p class="lead">Each venue seen from above, drawn by hand.</p></div>
 <div class="arcgrid aergrid">{aitems}</div></div><!--/aerial-->
 <div class="page"><h2 id="sketches">Floor-by-floor sketches</h2></div>
 <div class="arcgrid">{items}</div>
 <div class="page"><p class="muted">{SAFETY}</p></div>'''
-    site.add("/archive/", "Venue Sketches", "Hand-drawn sketches of floors and zones.", abody, "guide")
+        site.add("/archive/", "Venue Sketches", "Hand-drawn sketches of floors and zones.", abody, "guide")
 
     # ---- static pages
-    for slug, title, desc, active in [("guide", "Guide", "How to read HANSET's finder, badges and check dates, and what to know before you go.", "guide"),
-                                      ("faq", "FAQ", "How HANSET verifies, what 'Pending' means, how to request a correction, and more.", "guide"),
-                                      ("about", "About", "HANSET is a wellness magazine that lists CrossFit, HYROX, hotel and boutique saunas in Korea with official sources and check dates.", "about"),
-                                       ("privacy", "Privacy", "HANSET runs without trackers.", "about"),
-                                       ("corrections", "Corrections", "See something wrong? Tell us.", "about")]:
-        frag = (ROOT / f"content/pages/{slug}.html").read_text(encoding="utf-8")
+    if LC.is_ko():
+        pages = [("guide", "가이드", "찾기, 표시, 확인일을 읽는 법과 가기 전에 알아 둘 점을 안내해요.", "guide"),
+                 ("faq", "자주 묻는 질문", "한셋이 확인하는 방법, 확인 중의 뜻, 정정 요청 방법을 안내해요.", "guide"),
+                 ("about", "소개", "한셋은 한국의 크로스핏, HYROX, 호텔·부티크 사우나를 공식 출처와 확인일로 소개하는 웰니스 매거진이에요.", "about"),
+                 ("privacy", "개인정보", "한셋은 추적 도구 없이 운영해요.", "about"),
+                 ("corrections", "정정 요청", "잘못된 내용이 있으면 알려 주세요.", "about")]
+        ill = KO.ILLUSTRATIONS
+    else:
+        pages = [("guide", "Guide", "How to read HANSET's finder, badges and check dates, and what to know before you go.", "guide"),
+                 ("faq", "FAQ", "How HANSET verifies, what 'Pending' means, how to request a correction, and more.", "guide"),
+                 ("about", "About", "HANSET is a wellness magazine that lists CrossFit, HYROX, hotel and boutique saunas in Korea with official sources and check dates.", "about"),
+                 ("privacy", "Privacy", "HANSET runs without trackers.", "about"),
+                 ("corrections", "Corrections", "See something wrong? Tell us.", "about")]
+        ill = ILLUSTRATIONS
+    for slug, title, desc, active in pages:
+        frag = KO.PAGES[slug] if LC.is_ko() else (ROOT / f"content/pages/{slug}.html").read_text(encoding="utf-8")
         if slug == "guide":
-            feature_link = (f'<li><a href="/hyrox-seoul/">Event guide: {E(feat["title"])}</a>: dates and official event reference.</li>' if feat else "")
+            if LC.is_ko():
+                feature_link = (f'<li><a href="{U("/hyrox-seoul/")}">대회 가이드: {E(feat["title"])}</a>: 일정과 공식 대회 안내예요.</li>' if feat else "")
+                pics = '<h2 id="pictures">그림으로 보기</h2><p>처음이라면 손그림 가이드를 크게 열어 보세요.</p>'
+                larger = "크게 보기 ↗"
+                larger_aria = "크게 보기 (새 탭)"
+            else:
+                feature_link = (f'<li><a href="/hyrox-seoul/">Event guide: {E(feat["title"])}</a>: dates and official event reference.</li>' if feat else "")
+                pics = '<h2 id="pictures">In pictures</h2><p>Hand-drawn guides for first-timers. Tap to enlarge.</p>'
+                larger = "View larger ↗"
+                larger_aria = "view larger (new tab)"
             frag = frag.replace("<!--FEATURE_LINK-->", feature_link)
-            figs = "".join(f'<figure class="fig" id="{k}"><a class="figlink" href="/assets/img/guide/{f}.svg" target="_blank" rel="noopener" aria-label="{E(t)}: view larger (new tab)"><img src="/assets/img/guide/{f}.svg" width="1080" height="1350" loading="lazy" decoding="async" alt="{E(d)}"></a><figcaption><strong>{E(t)}</strong><br><a href="/assets/img/guide/{f}.svg" target="_blank" rel="noopener">View larger ↗</a></figcaption></figure>' for k, f, t, d in ILLUSTRATIONS)
-            frag = frag.replace("<!--ILLUSTRATIONS-->", f'<h2 id="pictures">In pictures</h2><p>Hand-drawn guides for first-timers. Tap to enlarge.</p><div class="figs">{figs}</div>')
+            figs = "".join(f'<figure class="fig" id="{k}"><a class="figlink" href="/assets/img/guide/{f}.svg" target="_blank" rel="noopener" aria-label="{E(t)}: {larger_aria}"><img src="/assets/img/guide/{f}.svg" width="1080" height="1350" loading="lazy" decoding="async" alt="{E(d)}"></a><figcaption><strong>{E(t)}</strong><br><a href="/assets/img/guide/{f}.svg" target="_blank" rel="noopener">{larger}</a></figcaption></figure>' for k, f, t, d in ill)
+            frag = frag.replace("<!--ILLUSTRATIONS-->", pics + f'<div class="figs">{figs}</div>')
         site.add(f"/{slug}/", title, desc, f'<div class="page">{frag}</div>', active)
 
     # ---- join (Google sign-up; the OAuth flow runs in functions/api/auth/*, server-side only)
-    jbody = '''<h1>Join HANSET.</h1>
+    if LC.is_ko():
+        jbody = f'''<h1>한셋에 가입해요.</h1>
+<p class="lead">매주 드롭인과 사우나를 확인해 드려요.</p>
+<p class="join-error" id="join-error" hidden role="alert">문제가 생겼어요. 다시 시도해 주세요.</p>
+<form class="join-form" method="get" action="/api/auth/google">
+<input type="hidden" name="nl" value="0">
+<label class="chk"><input type="checkbox" name="nl" value="1" checked> 주간 추천을 보내 주세요.</label>
+<button class="btn btn-d" type="submit">Google로 계속하기</button>
+</form>
+<p class="muted">Google로 가입하면 이메일, Google이 제공하는 이름, Google 계정 ID, 소식 수신 여부, 가입일을 저장해요. 다시 로그인하면 이메일과 이름을 새로 고치고, 처음 고른 소식 수신 여부와 가입일은 그대로 둬요. <a href="{U("/privacy/")}">개인정보</a></p>'''
+        site.add("/join/", "한셋 — 가입", "Google로 한셋에 가입해요. 매주 드롭인과 사우나를 확인해 드려요.", f'<div class="page">{jbody}</div>', "about", ("join.js",))
+        site.add("/join/welcome/", "가입됐어요", "한셋에 오신 것을 환영해요.", f'<div class="page"><h1>가입됐어요.</h1><p><a class="btn btn-d" href="{U("/")}">홈으로</a></p></div>', "about", noindex=True)
+    else:
+        jbody = '''<h1>Join HANSET.</h1>
 <p class="lead">Weekly drop-ins and saunas, checked.</p>
 <p class="join-error" id="join-error" hidden role="alert">Something went wrong. Try again.</p>
 <form class="join-form" method="get" action="/api/auth/google">
@@ -1957,11 +2424,15 @@ def build(site, venues, events, today, vevents=(), creators=()):
 <button class="btn btn-d" type="submit">Continue with Google</button>
 </form>
 <p class="muted">When you join with Google, we store your email, your name if Google provides it, your Google account ID, your newsletter choice, and your sign-up date. Signing in again refreshes your email and name and keeps your original newsletter choice and sign-up date. <a href="/privacy/">Privacy</a></p>'''
-    site.add("/join/", f"{BRAND_EN} — Join", "Join HANSET with Google. Weekly drop-ins and saunas, checked.", f'<div class="page">{jbody}</div>', "about", ("join.js",))
-    site.add("/join/welcome/", "You're in", "Welcome to HANSET.", '<div class="page"><h1>You&#x27;re in.</h1><p><a class="btn btn-d" href="/">Back home</a></p></div>', "about", noindex=True)
+        site.add("/join/", f"{BRAND_EN} — Join", "Join HANSET with Google. Weekly drop-ins and saunas, checked.", f'<div class="page">{jbody}</div>', "about", ("join.js",))
+        site.add("/join/welcome/", "You're in", "Welcome to HANSET.", '<div class="page"><h1>You&#x27;re in.</h1><p><a class="btn btn-d" href="/">Back home</a></p></div>', "about", noindex=True)
 
     guides(site, venues, today)
-    site.add("/404.html", "Page not found", "This page doesn’t exist.", f'<div class="page"><h1>Lost? Let’s get you back.</h1><p>This page doesn’t exist. Start again from <a href="/">Home</a> or the <a href="/finder/">{FINDER_LABEL}</a>.</p></div>')
+    if not LC.is_ko():
+        site.add("/404.html", "Page not found", "This page doesn’t exist.",
+                 '<div class="page"><h1>Lost? Let’s get you back.</h1><p>This page doesn’t exist. Start again from <a href="/">Home</a> or the <a href="/finder/">Drop-in &amp; Sauna Finder</a>.</p>'
+                 '<p>한국어 페이지는 <a href="/ko/">한셋 홈</a>에서 볼 수 있어요.</p></div>')
+
 
 def content_ver(content):
     return md5(content).hexdigest()[:8]
@@ -2616,12 +3087,13 @@ def drawing_hangul_check(dist):
 
 # 2026-10-29 owner order (준태님): people hate reading. Key pages must not carry long paragraphs.
 LONG_P_LIMIT = 140
-LONG_P_KEY = ("index.html", "finder/index.html", "archive/index.html", "events/index.html", "guides/index.html")
+LONG_P_KEY = ("index.html", "finder/index.html", "archive/index.html", "events/index.html", "guides/index.html",
+              "ko/index.html", "ko/finder/index.html", "ko/archive/index.html", "ko/events/index.html", "ko/guides/index.html")
 def long_text_check(dist):
     bad = []
     for p in dist.rglob("index.html"):
         rel = str(p.relative_to(dist))
-        if not (rel in LONG_P_KEY or rel.startswith("finder/")): continue
+        if not (rel in LONG_P_KEY or rel.startswith("finder/") or rel.startswith("ko/finder/")): continue
         t = re.sub(r"(?s)<details.*?</details>|<footer.*?</footer>", "", p.read_text(encoding="utf-8"))
         for para in re.findall(r"(?s)<p(?:\s[^>]*)?>(.*?)</p>", t):
             txt = html.unescape(re.sub(r"<[^>]+>", "", para)).strip()
@@ -2654,8 +3126,13 @@ def main(*, release_date=None):
     else:
         vevents = VF.load_events(VERIFIED / "events.json", today); creators = VF.load_creators(VERIFIED / "creators.json")
     pretendard = font_subsetting_available()
-    site = Site(today, a.release, pretendard=pretendard); site.creators = bool(creators)
+    LC.set_lang("en")
+    site = Site(today, a.release, pretendard=pretendard, lang="en"); site.creators = bool(creators)
     build(site, venues, events, today, vevents, creators)
+    LC.set_lang("ko")
+    site.lang = "ko"
+    build(site, localize_venues(venues), localize_events(events), today, vevents, creators)
+    LC.set_lang("en")
     if dist.exists(): shutil.rmtree(dist)
     dist.mkdir(parents=True)
     for path, h in site.pages.items():

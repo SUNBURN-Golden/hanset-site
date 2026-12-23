@@ -146,13 +146,13 @@ can confirm it.
 
 | Release surface | Output |
 | --- | --- |
-| Home and Finder | `/`, `/finder/`, and `/finder/<slug>/` for each published venue. Home ends with a compact illustration list on mobile. Finder shares its search text, city, type, sauna subtype, Sunday status, confirmed-price and official-list filters, and sort order through URL query parameters. |
+| Home and Finder | `/`, `/finder/`, and `/finder/<slug>/` for each published venue. Home ends with a compact illustration list on mobile. Finder shares its search text, city, type, sauna subtype, Sunday status, confirmed-price and official-list filters, and sort order through URL query parameters. The same routes are also published under `/ko/` with Korean copy, `lang="ko"`, and `hreflang` pairs. |
 | Categories | `/sauna/`, `/crossfit/`, `/hyrox/`, and `/gym/` are always generated. Each lists the published venues that qualify for that category. |
 | Illustrations | `/archive/` is the hand-drawn venue gallery. `/guide/` explains Finder and includes tap-to-enlarge illustrations. |
 | Visitor guides | `/guides/` links to the visitor guide pages listed below. |
 | Magazine | `/magazine/` is always generated. `/magazine/<slug>/` comes from the builder's `ARTICLES` list. Markdown in [`content/articles/_archive/`](content/articles/_archive/) is unpublished. |
 | Events and optional pages | `/events/` and `/events.ics` are always generated. `/hyrox-seoul/` requires a published event flagged as a feature and stays available after that event ends. `/creators/` requires at least one valid creator feed entry. Both optional pages appeared in the checked release. |
-| Information and sign-up | `/about/`, `/faq/`, `/privacy/`, `/corrections/`, and `/join/` are indexable in release. `/join/welcome/` is generated with `noindex,nofollow` and has no canonical URL or sitemap entry. |
+| Information and sign-up | `/about/`, `/faq/`, `/privacy/`, `/corrections/`, and `/join/` are indexable in release. `/join/welcome/` is generated with `noindex,nofollow` and has no canonical URL or sitemap entry. Korean counterparts live under `/ko/`, including `/ko/join/welcome/`. |
 | Release files and exclusions | The output root contains `404.html` and the [tracked Search Console verification file](static/root/google1cc2d472584fa095.html). `/ads/` returns 404 and has no generated page, internal link, or sitemap entry. |
 
 Release `robots.txt` allows crawling and points to `sitemap.xml`. The sitemap

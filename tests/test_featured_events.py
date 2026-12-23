@@ -156,7 +156,8 @@ def test_release_routes_sitemap_and_site_locks(inventory, tmp_path, capsys, mode
         for asset, version in re.findall(r'(?:src|href)="(/assets/(?:js|css)/[^"?]+)\?v=([a-f0-9]+)"', page):
             assert version == md5((out / asset.lstrip('/')).read_bytes()).hexdigest()[:8]
         if '<footer' in page:
-            assert ('href="/hyrox-seoul/"' in page) == (mode == 'featured' and '<body class="home">' not in page)
+            href = 'href="/ko/hyrox-seoul/"' if '<html lang="ko">' in page else 'href="/hyrox-seoul/"'
+            assert (href in page) == (mode == 'featured' and '<body class="home">' not in page)
 
 
 class Tree(HTMLParser):

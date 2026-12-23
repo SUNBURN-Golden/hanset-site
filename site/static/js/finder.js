@@ -91,7 +91,7 @@
   function apply(writeURL) {
     var ordered = cards.slice();
     if (st.sort === 'date') ordered.sort(function (a, b) { return b.dataset.date.localeCompare(a.dataset.date); });
-    else if (st.sort === 'name') ordered.sort(function (a, b) { return a.dataset.title.localeCompare(b.dataset.title, 'en'); });
+    else if (st.sort === 'name') ordered.sort(function (a, b) { return a.dataset.title.localeCompare(b.dataset.title, document.documentElement && document.documentElement.lang === 'ko' ? 'ko' : 'en'); });
     ordered.forEach(function (card) { list.appendChild(card); });
     var count = 0, words = normalize(st.q).split(' '), unknownSunday = false;
     ordered.forEach(function (card) {
@@ -114,13 +114,13 @@
       var value = button.dataset.city || '';
       button.setAttribute('aria-pressed', String(value === st.city));
     });
-    if ($('f-count')) $('f-count').textContent = count + (count === 1 ? ' place' : ' places');
+    if ($('f-count')) $('f-count').textContent = document.documentElement && document.documentElement.lang === 'ko' ? count + '곳' : count + (count === 1 ? ' place' : ' places');
     if ($('f-empty')) $('f-empty').hidden = count !== 0;
     var sundayHint = st.sunday === 'yes' && unknownSunday;
     if ($('f-no-match')) $('f-no-match').hidden = sundayHint;
     if ($('f-no-sunday')) $('f-no-sunday').hidden = !sundayHint;
     var moreCount = ['sub', 'sunday', 'price', 'hyrox', 'cf', 'sort'].filter(function (key) { return !!st[key]; }).length;
-    if ($('f-more-count')) $('f-more-count').textContent = moreCount ? '(' + moreCount + ' applied)' : '';
+    if ($('f-more-count')) $('f-more-count').textContent = moreCount ? (document.documentElement && document.documentElement.lang === 'ko' ? '(' + moreCount + '개 적용)' : '(' + moreCount + ' applied)') : '';
     setView(view, false);
     if (writeURL) writeSearch();
   }

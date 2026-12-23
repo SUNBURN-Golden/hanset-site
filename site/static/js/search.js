@@ -20,7 +20,8 @@
       if (matches) total++;
     });
     results.hidden = !query;
-    count.textContent = !query ? '' : total === 0 ? 'No matching places.' : total + (total === 1 ? ' place' : ' places');
+    var ko = !!(document.documentElement && document.documentElement.lang === 'ko');
+    count.textContent = !query ? '' : total === 0 ? (ko ? '맞는 장소가 없어요.' : 'No matching places.') : (ko ? total + '곳' : total + (total === 1 ? ' place' : ' places'));
     var params = new URLSearchParams();
     if (query) params.set('q', input.value.trim());
     if (finder) finder.search = params.toString();
