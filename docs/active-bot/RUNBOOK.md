@@ -233,6 +233,10 @@ events from midnight up to, but excluding, the cutoff.
 | `targets` | Distinct enabled venue identities |
 | `pages_fetched` | Completed, successful, nonempty body transfers |
 | `claims_new` | Distinct claims counted by receipt creation time |
+| `reconfirm_attempted` | Rule claim attempts finalized in the reporting window |
+| `reconfirm_confirmed` | Attempts with an exact grounded model match |
+| `reconfirm_mismatch` | Attempts with a different grounded value for the field |
+| `reconfirm_failed_by_reason` | Counts of other failed attempts by fixed reason code |
 | `provider_calls` | Model dispatches by provider |
 | `deploys`, `deploy_failures` | Distinct successful or failed attempts completed and durably recorded before cutoff |
 
@@ -244,9 +248,26 @@ state can delay an affected date while later dates close independently.
 A recovered older date may appear last in the file. Historical observations
 close using the fields they recorded, and pending appends in any supported
 format recover in place, including partial writes. Legacy lines omit
-`seed_tavily_calls`. Both later formats include it, and only the newest adds
-promotion diagnostics. Each emitted line stays byte-identical on subsequent
+`seed_tavily_calls`. Later formats added seed usage, promotion diagnostics
+and reconfirmation outcomes in turn. Each emitted line stays byte-identical on subsequent
 runs. Dates before metrics initialization are outside the report.
+
+The scheduled result includes a `reconfirm` summary with these four counters
+and a `stop` code. Confirmed, mismatched and all failed counts sum to
+attempted. Daily reports use completion time through the usual 23:30 KST
+cutoff. The shared budget charges at reservation time and resets at KST
+midnight. `run_cap` and `daily_budget` are normal phase stops. A reconciliation
+does not add to `claims_new`. Provider usage still comes from `model_usage`.
+
+| Outcome | Next opportunity |
+| --- | --- |
+| `quota`, `model_unavailable` | Next invocation subject to provider health. The phase stops immediately. |
+| `parse_error`, `grounding_rejected` | Existing invalid-output or grounding delay sequence, then quarantine for this evidence version |
+| `value_mismatch` | Seven days for the same claim. Counted only under mismatch. |
+| `not_found` | 48 hours |
+| `source_unavailable` | 24 hours or later if a block or hold remains active |
+| `source_changed` | Ordinary collection can extract the new version. The old claim stays unconfirmed. |
+| `interrupted` | After the reservation expires |
 
 The promotion counters come from the same reconciled collector snapshot at the
 saved pre-cutoff observation. Assessment uses the current active venue inventory

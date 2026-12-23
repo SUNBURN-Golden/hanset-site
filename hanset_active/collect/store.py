@@ -244,6 +244,7 @@ def connect(directory):
         })
     from .web_grants import SCHEMA as GRANT_SCHEMA
     db.executescript(GRANT_SCHEMA)
+    db.executescript(RECONFIRM_SCHEMA)
     os.chmod(path, 0o600)
     return db
 
@@ -711,14 +712,16 @@ def record(db, *, kind, url, text_hash, disposition, claims, venue_id, venue_key
                 return 'duplicate', []
             stored_as = 'rules_reconciled'
         elif existing:
-            prior = list(db.execute('SELECT claim_id,rules_version FROM claims WHERE receipt_id=?', (receipt_id,)))
+            prior = list(db.execute('SELECT c.claim_id,c.rules_version,x.disposition FROM claims c'
+                                    + _LATEST_RECONCILIATION + ' WHERE c.receipt_id=?', (receipt_id,)))
             db.executemany(
                 """INSERT INTO claim_reconciliations
                    (claim_id,disposition,at,source_receipt_id,extractor,rules_version)
                    VALUES (?,'model_confirmed',?,?,'model',?)""",
-                [(claim_id, seen_at, receipt_id, version) for claim_id, version in prior if claim_id in kept])
+                [(claim_id, seen_at, receipt_id, version) for claim_id, version, latest in prior
+                 if claim_id in kept and latest != 'model_confirmed'])
             db.execute('UPDATE receipts SET disposition=? WHERE receipt_id=?', (stored_as, receipt_id))
-            for claim_id, _ in prior:
+            for claim_id, _, _ in prior:
                 kept.pop(claim_id, None)
         else:
             db.execute(
@@ -1020,3 +1023,136 @@ def persist_candidates(db, candidates, *, at):
         for claim_id in item['supporting_claim_ids']:
             db.execute('INSERT OR IGNORE INTO fact_candidate_claims VALUES (?,?)', (item['candidate_id'], claim_id))
     return changed
+
+
+RECONFIRM_FAILURES = frozenset({
+    'quota', 'parse_error', 'grounding_rejected', 'not_found', 'source_unavailable',
+    'source_changed', 'interrupted', 'model_unavailable',
+})
+RECONFIRM_SCHEMA = """
+CREATE TABLE IF NOT EXISTS reconfirm_attempts (
+    attempt_id INTEGER PRIMARY KEY,
+    claim_id TEXT NOT NULL REFERENCES claims(claim_id),
+    receipt_id TEXT NOT NULL REFERENCES receipts(receipt_id),
+    run_id TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT,
+    outcome TEXT NOT NULL CHECK(outcome IN ('reserved','confirmed','mismatch','failed')),
+    reason TEXT CHECK(reason IN ('quota','parse_error','grounding_rejected','not_found',
+        'source_unavailable','source_changed','interrupted','model_unavailable','value_mismatch')),
+    retry_at TEXT, lease_until TEXT
+);
+CREATE INDEX IF NOT EXISTS reconfirm_claim ON reconfirm_attempts(claim_id,started_at);
+CREATE INDEX IF NOT EXISTS reconfirm_day ON reconfirm_attempts(started_at);
+CREATE INDEX IF NOT EXISTS reconfirm_finished ON reconfirm_attempts(finished_at);
+CREATE UNIQUE INDEX IF NOT EXISTS reconfirm_active ON reconfirm_attempts(claim_id) WHERE outcome='reserved';
+"""
+
+# Require this invocation's grant, not merely some other active scope.
+_RECONFIRM_ROWS = """
+    SELECT c.*,r.requested_url,r.final_url,r.authorization_json,r.identity_mode,s.parent_url,s.scope,
+           x.disposition AS latest,a.started_at,a.retry_at,a.outcome,a.reason
+    FROM claims c JOIN receipts r USING(receipt_id)
+    JOIN web_receipt_scopes s ON s.receipt_id=r.receipt_id
+    LEFT JOIN reconfirm_attempts a ON a.attempt_id=(
+        SELECT max(attempt_id) FROM reconfirm_attempts WHERE claim_id=c.claim_id)
+""" + _LATEST_RECONCILIATION + """
+    WHERE s.scope=? AND s.binding_current=1 AND r.binding_current=1
+      AND r.hash_version=? AND c.source_kind='web' AND r.source_kind='web'
+      AND c.extraction_method='rules' AND c.venue_id=r.venue_id AND c.venue_key=r.venue_key
+      AND c.source_url=r.source_url AND c.content_hash=r.content_hash
+      AND x.disposition IS NOT 'superseded'
+"""
+
+
+def reconfirm_candidates(db, scope, now):
+    with db:
+        db.execute("""UPDATE reconfirm_attempts SET outcome='failed',reason='interrupted',
+                      finished_at=?,lease_until=NULL WHERE outcome='reserved' AND lease_until<=?""",
+                   (now.isoformat(), now.isoformat()))
+    return db.execute(_RECONFIRM_ROWS + """
+        AND x.disposition IS NOT 'model_confirmed' AND a.outcome IS NOT 'reserved'
+        AND (a.retry_at IS NULL OR a.retry_at<=?)""", (scope, FULL_HASH_VERSION, now.isoformat()))
+
+
+def _current_attempt(db, claim):
+    current = db.execute(_RECONFIRM_ROWS + ' AND c.claim_id=?',
+                         (claim['scope'], FULL_HASH_VERSION, claim['claim_id'])).fetchone()
+    if current and all(current[k] == claim[k] for k in (
+            'receipt_id', 'requested_url', 'source_url', 'final_url', 'authorization_json',
+            'parent_url', 'identity_mode', 'venue_id', 'venue_key', 'content_hash', 'value_json', 'field',
+            'locator_json', 'quote', 'rules_input_hash', 'rules_version', 'source_type')):
+        return current
+    return None
+
+
+def reserve_reconfirm(db, candidates, run_id, now, limit, daily):
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    reserved = []
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        used = db.execute('SELECT count(*) FROM reconfirm_attempts WHERE started_at>=? AND started_at<?',
+                          (start.isoformat(), (start + timedelta(days=1)).isoformat())).fetchone()[0]
+        if used >= daily or limit <= 0:
+            return None
+        for claim in candidates:
+            row = _current_attempt(db, claim)
+            if (not row or row['latest'] == 'model_confirmed' or row['outcome'] == 'reserved'
+                    or (row['retry_at'] and row['retry_at'] > now.isoformat())):
+                continue
+            attempt = db.execute("""INSERT INTO reconfirm_attempts
+                (claim_id,receipt_id,run_id,started_at,outcome,lease_until)
+                VALUES (?,?,?,?,'reserved',?)""",
+                (row['claim_id'], row['receipt_id'], run_id, now.isoformat(),
+                 (now + timedelta(minutes=30)).isoformat()))
+            reserved.append((attempt.lastrowid, claim))
+            if len(reserved) >= min(limit, daily - used):
+                break
+    return reserved
+
+
+def finish_reconfirm(db, attempt, claim, reason, now, retry_at):
+    """Commit immutable confirmation and lease completion together, without page coverage."""
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        if not db.execute("""SELECT 1 FROM reconfirm_attempts WHERE attempt_id=? AND claim_id=?
+                            AND receipt_id=? AND outcome='reserved' AND lease_until>?""",
+                          (attempt, claim['claim_id'], claim['receipt_id'], now.isoformat())).fetchone():
+            return
+        current = _current_attempt(db, claim)
+        if not current:
+            reason, retry_at = 'source_unavailable', now + timedelta(days=1)
+        elif current['latest'] == 'model_confirmed':
+            reason, retry_at = None, None
+        elif reason is None:
+            db.execute("""INSERT INTO claim_reconciliations
+                (claim_id,disposition,at,source_receipt_id,extractor,rules_version)
+                VALUES (?,'model_confirmed',?,?,'model',?)""",
+                (claim['claim_id'], now.isoformat(), claim['receipt_id'], current['rules_version']))
+        outcome = 'confirmed'
+        if reason == 'value_mismatch':
+            outcome = 'mismatch'
+        elif reason in RECONFIRM_FAILURES:
+            outcome = 'failed'
+        elif reason is not None:
+            raise ValueError('invalid_reconfirm_reason')
+        db.execute("""UPDATE reconfirm_attempts SET outcome=?,reason=?,finished_at=?,retry_at=?,
+                      lease_until=NULL WHERE attempt_id=?""",
+                   (outcome, reason, now.isoformat(), retry_at.isoformat() if retry_at else None, attempt))
+
+
+def reconfirm_counts(db, *, bounds=None, run_id=None):
+    counts = dict(reconfirm_attempted=0, reconfirm_confirmed=0, reconfirm_mismatch=0,
+                  reconfirm_failed_by_reason={})
+    if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE name='reconfirm_attempts'").fetchone():
+        return counts
+    where = 'finished_at>=? AND finished_at<?' if bounds else 'run_id=? AND finished_at IS NOT NULL'
+    for outcome, reason, total in db.execute(
+            'SELECT outcome,reason,count(*) FROM reconfirm_attempts WHERE ' + where + ' GROUP BY outcome,reason',
+            bounds or (run_id,)):
+        counts['reconfirm_attempted'] += total
+        if outcome in ('confirmed', 'mismatch'):
+            counts['reconfirm_' + outcome] += total
+        elif reason in RECONFIRM_FAILURES:
+            counts['reconfirm_failed_by_reason'][reason] = total
+        else:
+            raise ValueError('invalid_reconfirm_outcome')
+    return counts

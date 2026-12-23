@@ -109,6 +109,7 @@ class WebExtraction:
         self.db, self.ledger, self.state, self.router = db, ledger, state, router
         self.observe_page = observe_page
         self.batch = []
+        self.answers = {}
         self.counts = dict(committed=0, pending=0, unchanged=0, rules_fallback=0)
         self.rejections = {}
         self.added = 0
@@ -212,8 +213,13 @@ class WebExtraction:
         if not self.batch:
             return
         batch, self.batch = self.batch, []
-        documents = [document for _, document in batch]
-        for (page, _), (claims, dropped, error) in zip(batch, answer_batch(self.router, documents)):
+        # A verified fragment is reusable only within this invocation and page version.
+        cached = [self.answers.get((page['row']['requested_url'], page['row']['content_hash'], doc['offset']))
+                  for page, doc in batch]
+        missing = [doc for (_, doc), answer in zip(batch, cached) if answer is None]
+        fresh = answer_batch(self.router, missing)
+        for (page, _), answer in zip(batch, cached):
+            claims, dropped, error = answer or next(fresh)
             if dropped:
                 page['grounding_rejected'] = True
             for reason in dropped:
