@@ -18,7 +18,7 @@ from .private_io import Busy, json_bytes, lock, read, read_json, replace, sync_d
 from .promotion import DIAGNOSTIC_FIELDS, FIELD_COUNTS, FIELD_REASONS, assess
 from .promotion_ops import POLICY_ABSENT, automatic_policy, current_inventory, snapshot_assessment_inputs
 from .runtime import PROVIDERS
-from .store import connect_readonly, read_claims, stored_candidates
+from .store import RECONFIRM_FAILURES, reconfirm_counts, connect_readonly, read_claims, stored_candidates
 
 CLOSE = time(23, 30)
 LEGACY_PROVIDERS = ('deepseek', 'qwen')
@@ -29,7 +29,9 @@ INVENTORY = PRE_PROMOTION_INVENTORY | {'claims_assessed_total', 'claims_eligible
 EVENTS = {'date', 'provider_calls', 'seeds_new', 'pages_fetched', 'claims_new', 'deploys', 'deploy_failures'}
 LEGACY_KEYS = LEGACY_INVENTORY | EVENTS
 PRE_PROMOTION_KEYS = PRE_PROMOTION_INVENTORY | EVENTS | {'seed_tavily_calls'}
-KEYS = INVENTORY | EVENTS | {'seed_tavily_calls'}
+PRE_RECONFIRM_KEYS = INVENTORY | EVENTS | {'seed_tavily_calls'}
+RECONFIRM_KEYS = set(reconfirm_counts(None))
+KEYS = PRE_RECONFIRM_KEYS | RECONFIRM_KEYS
 SOURCE_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error, CollectError, BudgetUnavailable)
 
 
@@ -102,8 +104,15 @@ def field_valid(counts):
 
 
 def metrics_valid(row, keys):
-    if not counts_valid(row, keys - {'promotion_by_field'}):
+    if not counts_valid(row, keys - {'promotion_by_field', 'reconfirm_failed_by_reason'}):
         return False
+    if keys & RECONFIRM_KEYS:
+        failures = row.get('reconfirm_failed_by_reason')
+        if (not RECONFIRM_KEYS <= keys or not isinstance(failures, dict)
+                or not failures.keys() <= RECONFIRM_FAILURES or not counts_valid(failures, failures)
+                or row['reconfirm_attempted'] != row['reconfirm_confirmed'] + row['reconfirm_mismatch']
+                + sum(failures.values())):
+            return False
     if 'promotion_by_field' not in keys:
         return True
     fields = row['promotion_by_field']
@@ -231,6 +240,7 @@ class DailyMetrics:
         taken_at = kst_now(self.clock)
         if taken_at.date() == day and taken_at < cutoff(day):
             replace(self._path(day), json_bytes({
+                'report_schema': 'reconfirm',
                 'observed_at': taken_at.isoformat(), 'seeds_total': seeds,
                 'targets': len({identity(row) for row in assembled['authorization']}),
                 'facts_total': len(facts), 'unverified_total': len(unverified), 'tavily_used': tavily,
@@ -251,6 +261,10 @@ class DailyMetrics:
                 row = read_json(self._path(observed_day))
                 taken_at = kst_timestamp(row['observed_at'])
                 keys = row.keys() - {'observed_at'}
+                if 'report_schema' in keys:
+                    if row['report_schema'] != 'reconfirm' or keys != INVENTORY | {'report_schema'}:
+                        raise ValueError('observation_invalid')
+                    keys.remove('report_schema')
                 if (taken_at.date() != observed_day or taken_at >= cutoff(observed_day)
                         or keys not in (LEGACY_INVENTORY, PRE_PROMOTION_INVENTORY, INVENTORY)
                         or not metrics_valid(row, keys)):
@@ -263,7 +277,10 @@ class DailyMetrics:
                 raise
             if offset and self._tavily(day):
                 raise TavilyCutoffUnknown
-            return {**{key: row[key] for key in keys}, 'tavily_used': 0 if offset else row['tavily_used']}
+            row.pop('observed_at')
+            if offset:
+                row['tavily_used'] = 0
+            return row
         raise ValueError('observation_missing')
 
     def _report(self, day, first):
@@ -285,6 +302,8 @@ class DailyMetrics:
         with ledger(self.settings.active_dir / AUDIT_FILE) as fallback:
             pages += fetched_pages(fallback, bounds)
         with ledger(self.claim_path) as claims:
+            if observed.pop('report_schema', None) == 'reconfirm':
+                observed.update(reconfirm_counts(claims, bounds=bounds))
             if has_table(claims, 'claims'):
                 claims_new = claims.execute('''SELECT count(DISTINCT c.claim_id)
                     FROM claims c JOIN receipts r USING(receipt_id)
@@ -302,7 +321,7 @@ class DailyMetrics:
 
     @staticmethod
     def _valid_line(row):
-        return (isinstance(row, dict) and row.keys() in (LEGACY_KEYS, PRE_PROMOTION_KEYS, KEYS)
+        return (isinstance(row, dict) and row.keys() in (LEGACY_KEYS, PRE_PROMOTION_KEYS, PRE_RECONFIRM_KEYS, KEYS)
                 and date.fromisoformat(row['date']).isoformat() == row['date']
                 and isinstance(row['provider_calls'], dict)
                 and set(row['provider_calls']) in (set(PROVIDERS), set(LEGACY_PROVIDERS))

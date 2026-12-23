@@ -23,7 +23,7 @@ from hanset_active.util.urls import registrable_domain
 from hanset_twin.daemon import AlreadyRunning as CollectorBusy
 from hanset_twin.daemon import ProcessLock
 
-from . import CollectError, codex_exec, runtime
+from . import CollectError, codex_exec, reconfirm, runtime
 from .config import IG_READ_MAX, SUBPAGE_MAX, CollectSettings, domain_allowed
 from .deepseek import DeepSeek, Policy, credentials_present
 from .ground import SUMMARY_INSTRUCTION, parse_items, secrets, summary_items
@@ -97,6 +97,14 @@ def public_result(result):
             isinstance(key, str) and key.replace('_', '').isalnum() and type(value) is int and 0 <= value
             for key, value in rejections.items()):
         out['rejections'] = dict(rejections)
+    summary = result.get('reconfirm')
+    if isinstance(summary, dict):
+        from .daily_metrics import RECONFIRM_KEYS, metrics_valid
+        if (RECONFIRM_KEYS <= summary.keys() and metrics_valid(summary, RECONFIRM_KEYS)
+                and isinstance(summary.get('stop'), str) and summary['stop'] in reconfirm.STOPS):
+            out['reconfirm'] = {key: summary[key] for key in (*RECONFIRM_KEYS, 'stop')}
+            if summary.get('mapping_unavailable') is True:
+                out['reconfirm']['mapping_unavailable'] = True
     providers = result.get('provider')
     if isinstance(providers, dict) and all(
             key in runtime.PROVIDERS and type(value) is int and 0 <= value
@@ -332,12 +340,20 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
     deferred_urls = set()
     unsafe = 0
     egress = None
+    egress_resolved = False
     extraction = None
     reopened = {}
+    summary = None
+    fetcher = None
+    blocked = None
+    fetched_pages = {}
+    answers = {}
 
     def finish_web(body):
         # Fetch/extraction results take precedence over cooldown notes in the
         # bounded public page list; the aggregate retains the full skip count.
+        if summary is not None:
+            body['reconfirm'] = summary
         body['pages'].extend({'url': url, 'disposition': 'recent_block_skipped'} for url in skipped)
         rejections = {**(body.get('rejections') or {}), **{k: v for k, v in reopened.items() if v}}
         if extraction is not None:
@@ -360,6 +376,80 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
             skipped[url] = True
             return True
         return False
+
+    def resolve_egress():
+        nonlocal egress, blocked, egress_resolved
+        if not egress_resolved:
+            egress, blocked, state.proxy_heal = web_proxy.resolve_run(clock=clock, host_dir=settings.active_dir)
+            egress_resolved = True
+        return blocked
+
+    def open_fetcher():
+        nonlocal fetcher
+        if fetcher is None:
+            fetcher = Fetcher(active_settings, audit, clock, egress=egress, public_scope=True, policy=COLLECTION)
+            fetcher.discover_links = True
+            if facts_only:
+                fetcher.facts_only = True
+        return None
+
+    def fetch_page(job_key, job):
+        identity_mode = job.get('identity_mode')
+        scope = job['scope_domains'] & {registrable_domain(job_key)}
+        url_allowed = partial(fetch_url_allowed, scope_domains=scope, testing=testing)
+        fetch_options = {'preserve_path': True} if job['discovery_url'] else {}
+        fetched = fetcher.fetch(job['url'], subpage=bool(job.get('discovered_subpage')),
+                                url_allowed=url_allowed, **fetch_options)
+        if fetched.outcome == 'cap_reached':
+            return {'stop': 'active_body_cap', 'disposition': 'cap_reached'}
+        seen_at = kst_now(clock).isoformat()
+        state.data['counts']['pages'] += 1
+        state.save()
+        disposition, text = classify_page(fetched, scope)
+        try:
+            final = canonical_requested_url(fetched.url or job['url'], testing=testing, identity_mode=identity_mode)
+        except ValueError:
+            final = job_key
+            disposition, text = 'denied', None
+        auth = job['source_authorization']
+        authorization = validated_authorization(
+            job['url'], final, {**auth, 'final_url': final} if auth and
+            registrable_domain(final) in scope else None, job['domains'], testing=testing)
+        transient = fetched.reason in ('host_backoff', 'resource_hold', 'robots_pending',
+                                       'robots_unavailable', 'robots_redirect')
+        if fetched.status not in BACKOFF_STATUSES and not transient:
+            remember_web_target_block(history, job['url'], disposition, status=fetched.status,
+                                      final_url=fetched.url or job['url'],
+                                      clock=clock, testing=testing, identity_mode=identity_mode)
+        if disposition != 'ready':
+            remember_web_target_observation(
+                history, job['url'], disposition, content_hash=fetched.content_hash or None,
+                observed_at=seen_at, testing=testing, identity_mode=identity_mode)
+        page = dict(fetched=fetched, disposition=disposition, text=text, source_authorization=authorization,
+                    final_url=final, seen_at=seen_at, transient=transient)
+        if fetched.outcome == 'error' and fetched.reason == 'proxy_unavailable':
+            page['stop'] = 'proxy_unavailable'
+        return page
+
+    def same_request(left, right):
+        return all(left.get(k) == right.get(k) for k in (
+            'url', 'venue_id', 'venue_key', 'source_authorization', 'identity_mode', 'discovery_url',
+            'discovered_subpage', 'domains', 'scope_domains'))
+
+    def fetch_evidence(key, job):
+        if key in fetched_pages:
+            prior, page = fetched_pages[key]
+            return page if same_request(prior, job) else None
+        if key in scheduled and not same_request(scheduled[key], job):
+            return None
+        if cooling(key, job.get('identity_mode')):
+            return None
+        if resolve_egress():
+            return {'stop': 'proxy_unavailable', 'disposition': 'error'}
+        open_fetcher()
+        page = fetch_page(key, job)
+        fetched_pages[key] = job, page
+        return page
 
     try:
         history = claim_connect(settings.data_dir)
@@ -405,8 +495,11 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
                 del scheduled[url]
             scheduled[url] = {**job, 'depth': 0}
         grants.reconcile(eligible)
+        if facts_only:
+            summary = reconfirm.run(history, ledger, grants, targets, eligible, waiting, settings.data_dir,
+                                    clock, router, fetch_evidence, answers)
         if not targets:
-            return _finish(state, _base('no_targets', 'no_targets', success=False, collected=False, mode='web'), clock)
+            return finish_web(_base('no_targets', 'no_targets', success=False, collected=False, mode='web'))
         # A child discovered before a crash can be resumed using its currently
         # authorized parent, even when that parent already completed today.
         parents = {}
@@ -448,8 +541,7 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
         if not pending and not deferred:
             reason = notes[0]['disposition'] if notes else 'no_urls'
             return finish_web(_base('stopped', reason, success=False, collected=False, mode='web', pages=notes))
-        egress, blocked, state.proxy_heal = web_proxy.resolve_run(clock=clock, host_dir=settings.active_dir)
-        if blocked:
+        if resolve_egress():
             return finish_web(_base('stopped', blocked, success=False, collected=False, mode='web', pages=notes))
         pages = list(notes[:PAGE_SAMPLE])
         proposal_evidence = []
@@ -465,10 +557,8 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
                 if not facts_only:
                     leases = stack.enter_context(closing(open_leases(settings.active_dir)))
                     stack.enter_context(RunLock(leases, active_settings.data_dir, 'collect-web', clock=clock))
-                fetcher = Fetcher(active_settings, audit, clock, egress=egress, public_scope=True, policy=COLLECTION)
-                fetcher.discover_links = True
-                if facts_only:
-                    fetcher.facts_only = True
+                open_fetcher()
+                extraction.answers = answers
                 try:
                     attempted, children = set(), {}
                     while pending or deferred:
@@ -477,38 +567,16 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
                         if cooling(job_key, identity_mode) or job_key in completed or job_key in attempted:
                             continue
                         attempted.add(job_key)
-                        scope = job['scope_domains'] & {registrable_domain(job_key)}
-                        url_allowed = partial(fetch_url_allowed, scope_domains=scope, testing=testing)
-                        fetch_options = {'preserve_path': True} if job['discovery_url'] else {}
-                        fetched = fetcher.fetch(job['url'], subpage=bool(job.get('discovered_subpage')),
-                                                url_allowed=url_allowed, **fetch_options)
-                        proxy_outage = fetched.outcome == 'error' and fetched.reason == 'proxy_unavailable'
-                        if fetched.outcome == 'cap_reached':
+                        prior, page = fetched_pages.pop(job_key, (None, None))
+                        if prior is None or not same_request(prior, job):
+                            page = fetch_page(job_key, job)
+                        if page.get('stop') == 'active_body_cap':
                             stop_reason = 'active_body_cap'
                             break
-                        seen_at = kst_now(clock).isoformat()
-                        state.data['counts']['pages'] += 1
-                        state.save()
-                        disposition, text = classify_page(fetched, scope)
-                        try:
-                            final = canonical_requested_url(fetched.url or job['url'], testing=testing, identity_mode=identity_mode)
-                        except ValueError:
-                            final = job_key
-                            disposition, text = 'denied', None
-                        auth = job['source_authorization']
-                        authorization = validated_authorization(
-                            job['url'], final, {**auth, 'final_url': final} if auth and
-                            registrable_domain(final) in scope else None, job['domains'], testing=testing)
-                        transient = fetched.reason in ('host_backoff', 'resource_hold', 'robots_pending',
-                                                       'robots_unavailable', 'robots_redirect')
-                        if fetched.status not in BACKOFF_STATUSES and not transient:
-                            remember_web_target_block(history, job['url'], disposition, status=fetched.status,
-                                                      final_url=fetched.url or job['url'],
-                                                      clock=clock, testing=testing, identity_mode=identity_mode)
-                        if disposition != 'ready':
-                            remember_web_target_observation(
-                                history, job['url'], disposition, content_hash=fetched.content_hash or None,
-                                observed_at=seen_at, testing=testing, identity_mode=identity_mode)
+                        fetched, disposition, text = page['fetched'], page['disposition'], page['text']
+                        authorization, final, seen_at = page['source_authorization'], page['final_url'], page['seen_at']
+                        transient = page['transient']
+                        proxy_outage = page.get('stop') == 'proxy_unavailable'
                         target_key = (job['venue_id'], job['venue_key'])
                         if (job['depth'] == 0 and authorization and fetched.outcome == 'ok'
                                 and disposition in ('ready', 'empty_body')
@@ -567,6 +635,7 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
                     extraction.flush()
                 finally:
                     fetcher.close()
+                    fetcher = None
         except ActiveBusy:
             return finish_web(_base('deferred', 'active_busy', success=False, collected=False,
                                     mode='web', pages=pages))
@@ -584,6 +653,8 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
     except (sqlite3.Error, ValueError, TypeError):
         raise CollectError('state_corrupt') from None
     finally:
+        if fetcher is not None:
+            fetcher.close()
         if history is not None:
             history.close()
 

@@ -17,7 +17,7 @@ from hanset_active.collect import runtime, scheduled
 from hanset_active.collect.change_feeds import ARTIFACTS, COMMON, canonical_bytes, sha
 from hanset_active.collect.changes import DETECTOR_VERSION
 from hanset_active.collect.config import CollectSettings
-from hanset_active.collect.daily_metrics import KEYS, LEGACY_INVENTORY, LEGACY_KEYS
+from hanset_active.collect.daily_metrics import KEYS, LEGACY_INVENTORY, LEGACY_KEYS, PRE_RECONFIRM_KEYS
 from hanset_active.collect.daily_metrics import INVENTORY, PRE_PROMOTION_INVENTORY, PRE_PROMOTION_KEYS
 from hanset_active.collect.ground import FIELDS
 from hanset_active.collect.promotion import empty_diagnostics
@@ -667,6 +667,8 @@ def test_metrics_cutoff_rollover_and_partial_append(job, monkeypatch):
         assert hours['claims_assessed'] == hours['claims_eligible'] == 3
         assert hours['value_group_rejections'] == {}
         assert report == {'date': '2026-11-20', 'seeds_total': 2, 'seeds_new': 1, 'targets': 1,
+                          'reconfirm_attempted': 0, 'reconfirm_confirmed': 0, 'reconfirm_mismatch': 0,
+                          'reconfirm_failed_by_reason': {},
                           'pages_fetched': 2, 'claims_new': 3, 'facts_total': 1, 'unverified_total': 2,
                           'deploys': 1, 'deploy_failures': 1, 'provider_calls': {'deepseek': 1, 'qwen': 1, 'codex': 1},
                           'tavily_used': 3, 'seed_domains_total': 1, 'seed_venues_total': 1,
@@ -755,17 +757,21 @@ def test_metrics_carries_sleep_days_and_a_nonzero_unobserved_bucket_can_retry(jo
 
 @pytest.mark.parametrize('inventory,keys', [(LEGACY_INVENTORY, LEGACY_KEYS),
                                            (PRE_PROMOTION_INVENTORY, PRE_PROMOTION_KEYS),
-                                           (INVENTORY, KEYS)])
+                                           (INVENTORY, PRE_RECONFIRM_KEYS),
+                                           (INVENTORY | {'report_schema'}, KEYS)])
 def test_metrics_recovers_all_observations_and_pending_lines(job, inventory, keys):
     day = at('20T23:29').date()
     replace(job.metrics.initialized, json_bytes({'date': day.isoformat()}))
     observed = {**dict.fromkeys(inventory, 0), 'observed_at': at('20T23:29').isoformat()}
-    if inventory == INVENTORY:
+    if 'report_schema' in inventory:
+        observed['report_schema'] = 'reconfirm'
+    if 'promotion_by_field' in inventory:
         observed['promotion_by_field'] = empty_diagnostics()
     replace(job.metrics._path(day), json_bytes(observed))
     assert job.metrics._observation(day, day).keys() == inventory
     report = job.metrics._report(day, day)
     assert report.keys() == keys
+    assert job.metrics._report(at('21T00:05').date(), day).keys() == keys
     if keys == LEGACY_KEYS:
         report['provider_calls'].pop('codex')
         assert not job.metrics._valid_line({**report, 'seed_tavily_calls': 1})
@@ -978,7 +984,7 @@ def test_historical_fields_close_without_exposing_raw_field(job):
 
 
 @pytest.mark.parametrize('path,bad', [
-    ('promotion_policy_absent', True), ('promotion_policy_absent', 2), ('claims_eligible_total', 1),
+    ('report_schema', 'unknown'), ('promotion_policy_absent', True), ('promotion_policy_absent', 2), ('claims_eligible_total', 1),
     ('claims_assessed_total', 1), ('promotion_by_field', {}), ('promotion_by_field.extra', {}),
     ('promotion_by_field.hours', {}), ('promotion_by_field.hours.extra', 1),
     ('promotion_by_field.hours.claim_exclusions', []), ('promotion_by_field.hours.pairs_assessed', -1),

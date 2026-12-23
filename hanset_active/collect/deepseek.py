@@ -282,7 +282,7 @@ class DeepSeek:
         runtime.finished(db, attempt, outcome)
         return outcome
 
-    def _deepseek_hold(self, db, key):
+    def _deepseek_hold(self, db, key, *, single=False):
         if self._balance_latched:
             return 'model_insufficient_balance'
         health = runtime.health(db, 'deepseek', self.state.clock)
@@ -293,7 +293,7 @@ class DeepSeek:
             health = None
         if health is None and key:
             health = self._probe(db, key)
-            if health in _TRANSIENT:
+            if health in _TRANSIENT and not single:
                 self.state.clock.sleep(1)
                 health = self._probe(db, key)
             self._remember_health(db, health, confirmed=health in _TRANSIENT)
@@ -427,7 +427,22 @@ class DeepSeek:
             raise CollectError(codex_reason)
         raise CollectError(deepseek_reason or qwen_reason or hold or codex_reason)
 
-    def ask(self, documents, *, policy, instruction=INSTRUCTION, validate=lambda answer: answer, split_child=False):
+    def _reconfirm_once(self, db, provider, key, batch):
+        """One completion at most, with no fallback or repeated health probe."""
+        if not key:
+            raise CollectError('missing_credentials')
+        if provider == 'qwen':
+            # Qwen already makes one completion and maintains its balance latch.
+            return self._ask_qwen(db, key, *batch)
+        if provider != 'deepseek':
+            raise CollectError('model_unavailable')
+        hold = self._deepseek_hold(db, key, single=True)
+        if hold:
+            raise CollectError(hold)
+        return self._complete(db, provider, key, *batch, retried=True)
+
+    def ask(self, documents, *, policy, instruction=INSTRUCTION, validate=lambda answer: answer, split_child=False,
+            reconfirm_provider=None):
         self.last_model = None
         content = encode_payload(documents)
         count = len(documents) if isinstance(documents, list) else 1
@@ -436,10 +451,15 @@ class DeepSeek:
         batch = content, instruction, OUTPUT_TOKENS_PER_ITEM * count, validate
         self.channel, self.split_child = policy.value, split_child
         only = model_only()
+        single = reconfirm_provider is not None
+        if single and (not only or only != reconfirm_provider):
+            raise CollectError('model_unavailable')
         qwen = '' if only == 'deepseek' else eligible_qwen_key(self.state.clock)
         deepseek = '' if only == 'qwen' else deepseek_key()
         with closing(runtime.connect(self.state.active_dir)) as db:
             try:
+                if single:
+                    return self._reconfirm_once(db, only, qwen if only == 'qwen' else deepseek, batch)
                 if only == 'qwen':
                     if not qwen:
                         raise CollectError('missing_credentials')

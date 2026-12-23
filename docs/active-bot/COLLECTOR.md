@@ -246,6 +246,47 @@ These receipts live in `collector.sqlite3`. The scheduled twin reads
 `active.sqlite3`. A separate handoff is required before the scheduled twin can
 ingest the collector's rule evidence.
 
+### Scheduled rule claim reconfirmation
+
+Daily and wide web collection check outstanding web rules claims once under
+the existing collector lock, after reconciling grants and before skipping
+already completed URLs. This includes restored claims and omissions on
+receipts already processed by a model. Manual collection has no separate
+backlog phase.
+
+| Environment setting | Default | Unit |
+| --- | ---: | --- |
+| `HANSET_COLLECT_RECONFIRM_RUN_CAP` | 60 | Claim reservations per invocation |
+| `HANSET_COLLECT_RECONFIRM_DAILY_BUDGET` | 240 | Claim reservations across all invocations per KST calendar day |
+| `HANSET_COLLECT_RECONFIRM_BATCH_SIZE` | 6 | Documents per request, capped at six |
+
+Zero or invalid settings disable the pass. Every reserved claim consumes
+one unit, even on failure or when several claims share a fragment. A crash
+leaves the charge intact. A subsequent pass marks expired 30-minute leases
+as `interrupted` and can reserve those claims again. The private
+`reconfirm_attempts` table stores references, timestamps and outcome codes.
+
+Published identities take precedence. The collector matches exact venue ID
+and key pairs from the external `site_slug_map.json` against unique published
+slugs in `site/content/venues.json`. If no usable mapping exists, the run
+reports `mapping_unavailable` and continues. Within each group, admission
+prices, hours, closures, tattoo and foreigner policies, and drop-in access
+come first. Untried claims precede older attempts. Generic or weekend hours
+do not establish Sunday opening.
+
+The guarded fetcher recovers sanitized fragments even for facts-only receipts
+with empty quotes. The source binding, final URL, page hash, locator and
+available evidence hashes must match. The selected single provider
+(DeepSeek by default) independently extracts from indexed text. Only a
+grounded match with the same field and all qualifiers can append a model
+confirmation. Targeted writes preserve original evidence, receipt coverage,
+retry state and approval policy. Ordinary collection can reuse the same
+fetch and fragment results and still requires complete page coverage.
+
+Legacy multi-provider mode disables this phase with `single_provider_required`.
+A rate limit, exhausted balance or unavailable provider stops the phase
+without fallback. See [daily metrics](RUNBOOK.md#cron) for retry timing.
+
 ### Information subpages and URL cooldowns
 
 Web runs select up to two information links per venue identity per invocation,
