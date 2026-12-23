@@ -119,9 +119,6 @@ def test_release_metadata_and_mutations(rendered, tmp_path):
     assert rendered.modified['/finder/alpha/'] == TODAY - dt.timedelta(days=90)
     assert rendered.modified['/magazine/story/'] == dt.date(2026, 10, 12)
     assert rendered.modified['/'] is None
-    for route in urls:
-        for raw in Q.Page(pages[route]).fields['script']:
-            assert not re.search('telephone|email|price|hours|rating|address', raw, re.I)
     page = tmp_path / 'finder/alpha/index.html'
     page.write_text(page.read_text().replace('"Place"', '"Place","rating":5')
                     .replace('rel="canonical"', 'rel="alternate"')
@@ -132,18 +129,91 @@ def test_release_metadata_and_mutations(rendered, tmp_path):
         'sitemap_coverage': 1, 'json_ld': 1, 'canonical': 1, 'open_graph': 1, 'noindex': 1}
 
 
-def test_social_image_and_safe_script(monkeypatch, tmp_path):
+def metadata_keys(value):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            yield key.casefold()
+            yield from metadata_keys(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from metadata_keys(child)
+
+
+def test_metadata_fields(rendered):
+    publisher = {'@type': 'Organization', 'name': 'HANSET', 'url': B.SITE_URL + '/'}
+    schemas = {}
+    for route, markup in rendered.pages.items():
+        page = Q.Page(markup)
+        if route in rendered.noindex or route == '/404.html':
+            assert not page.fields['script']
+            continue
+        nodes = [json.loads(raw) for raw in page.fields['script']]
+        assert nodes
+        assert 'MZ 사우나' not in json.dumps([nodes, page.fields], ensure_ascii=False)
+        if route == '/':
+            home, = nodes
+            assert home['@type'] == 'WebSite'
+            assert home['publisher'].pop('email') == 'hanset@soulbound.co.kr'
+            assert home['publisher'] == publisher
+        forbidden = {'telephone', 'email', 'price', 'pricerange', 'hours', 'openinghours',
+                     'rating', 'aggregaterating', 'address'}
+        assert forbidden.isdisjoint(metadata_keys(nodes))
+        schemas[route] = nodes
+
+    story, crumbs = schemas['/magazine/story/']
+    assert story['publisher'] == publisher
+    assert story['dateModified'] == story['datePublished'] == '2026-10-12'
+    assert crumbs['@type'] == 'BreadcrumbList'
+    listing, = schemas['/finder/']
+    cards = Q.Page(rendered.pages['/finder/']).cards
+    assert set(cards) == {'alpha', 'beta', 'gamma'}
+    assert listing['itemListElement'] == [
+        {'@type': 'ListItem', 'position': i, 'url': f'{B.SITE_URL}/finder/{slug}/'}
+        for i, slug in enumerate(cards, 1)]
+    place, crumbs = schemas['/finder/alpha/']
+    assert place == {'@context': 'https://schema.org', '@type': 'Place',
+                     'name': 'Fixture alpha', 'url': B.SITE_URL + '/finder/alpha/'}
+    assert [entry['item'] for entry in crumbs['itemListElement']] == [
+        B.SITE_URL + path for path in ('/', '/finder/', '/finder/alpha/')]
+
+
+def test_schema_rejects_nested_fields(rendered):
+    for route, index, path, keys in [
+        ('/', 0, ('publisher',), ['email', 'telephone']),
+        ('/magazine/story/', 0, ('publisher',), ['email', 'telephone']),
+        ('/finder/alpha/', 1, ('itemListElement', 2),
+         ['email', 'telephone', 'price', 'openingHours', 'aggregateRating']),
+    ]:
+        page = Q.Page(rendered.pages[route])
+        assert Q.schema_valid(page, route, [])
+        original = page.fields['script'][index]
+        for key in keys:
+            node = target = json.loads(original)
+            for part in path:
+                target = target[part]
+            target[key] = 'fixture'
+            page.fields['script'][index] = json.dumps(node)
+            assert not Q.schema_valid(page, route, [])
+
+
+@pytest.mark.parametrize('exists', [True, False])
+def test_social_image_and_safe_script(monkeypatch, tmp_path, exists):
     monkeypatch.setattr(B, 'ROOT', tmp_path)
     image = tmp_path / 'static/img/magazine/example.webp'
     image.parent.mkdir(parents=True)
-    image.write_bytes(b'fixture')
-    article = {'본문': 'Image: /assets/img/magazine/example.webp | An illustration', 'date': '2026-11-01'}
+    if exists:
+        image.write_bytes(b'fixture')
+    article = {'본문': 'Image: /assets/img/magazine/example.webp | An illustration',
+               'date': '2026-11-01', 'modified': '2026-11-02'}
     title = '</script><b>sample</b>'
     html = B.social_metadata('/magazine/example/', title, article=article)
     assert title not in html
     page = Q.Page(html)
-    assert page.one('og:image') == B.SITE_URL + '/assets/img/magazine/example.webp'
-    assert json.loads(page.fields['script'][0])['headline'] == title
+    story = json.loads(page.fields['script'][0])
+    expected = '/assets/img/magazine/example.webp' if exists else B.DEFAULT_IMAGE
+    assert story['image'] == page.one('og:image') == B.SITE_URL + expected
+    assert story['dateModified'] == '2026-11-02'
+    assert story['headline'] == title
     assert json.loads(page.fields['script'][1])['@type'] == 'BreadcrumbList'
 
 
