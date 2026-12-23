@@ -5,7 +5,6 @@ import re
 import sqlite3
 from collections import OrderedDict
 from contextlib import ExitStack, closing
-from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -23,7 +22,7 @@ from hanset_active.util.urls import registrable_domain
 from hanset_twin.daemon import AlreadyRunning as CollectorBusy
 from hanset_twin.daemon import ProcessLock
 
-from . import CollectError, codex_exec, reconfirm, runtime
+from . import CollectError, codex_exec, published_priority, reconfirm, runtime
 from .config import IG_READ_MAX, SUBPAGE_MAX, CollectSettings, domain_allowed
 from .deepseek import DeepSeek, Policy, credentials_present
 from .ground import SUMMARY_INSTRUCTION, parse_items, secrets, summary_items
@@ -38,7 +37,7 @@ from .web import classify_page, select_subpages
 from .web_extraction import WebExtraction, batches_fit
 from .web_grants import WebGrants
 from ..crawl_policy import COLLECTION
-from .plan import assemble_targets, ensure_daily_plan, load_targets, local_target_order, order_targets
+from .plan import assemble_targets, ensure_daily_plan, identity, load_targets, local_target_order, order_targets
 from .promotion_ops import POLICY_ABSENT, automatic_policy, current_inventory, snapshot_assessment_inputs
 from .watchlist_proposals import inspect_page, write_proposals
 
@@ -307,6 +306,7 @@ def _run_web(settings, *, targets_path, clock, session, search, testing, planner
 
 
 def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, testing, planner, planner_session, active, audit, assembled, facts_only):
+    gaps = {} if targets_path else assembled['published_gaps']
     state.proxy_heal = web_proxy.new_heal_status()
     path = Path(targets_path) if targets_path else settings.data_dir / 'web_targets.json'
     if targets_path:
@@ -396,7 +396,11 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
     def fetch_page(job_key, job):
         identity_mode = job.get('identity_mode')
         scope = job['scope_domains'] & {registrable_domain(job_key)}
-        url_allowed = partial(fetch_url_allowed, scope_domains=scope, testing=testing)
+
+        def url_allowed(url):
+            return (fetch_url_allowed(url, scope_domains=scope, testing=testing)
+                    and published_priority.allowed(job, url, gaps))
+
         fetch_options = {'preserve_path': True} if job['discovery_url'] else {}
         fetched = fetcher.fetch(job['url'], subpage=bool(job.get('discovered_subpage')),
                                 url_allowed=url_allowed, **fetch_options)
@@ -410,6 +414,8 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
             final = canonical_requested_url(fetched.url or job['url'], testing=testing, identity_mode=identity_mode)
         except ValueError:
             final = job_key
+            disposition, text = 'denied', None
+        if not published_priority.allowed(job, fetched.url or job['url'], gaps):
             disposition, text = 'denied', None
         auth = job['source_authorization']
         authorization = validated_authorization(
@@ -437,6 +443,18 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
             'discovered_subpage', 'domains', 'scope_domains'))
 
     def fetch_evidence(key, job):
+        # Reconfirmation runs before normal extraction. Drain higher tiers
+        # through the same cache first so a historical claim cannot jump them.
+        while priority:
+            first = next(iter(priority))
+            if published_priority.tier(priority[first], gaps) >= published_priority.tier(job, gaps):
+                break
+            page = cached_fetch(first, priority.pop(first))
+            if page and page.get('stop'):
+                return page
+        return cached_fetch(key, job)
+
+    def cached_fetch(key, job):
         if key in fetched_pages:
             prior, page = fetched_pages[key]
             return page if same_request(prior, job) else None
@@ -460,14 +478,14 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
         scope_id = deterministic_id('web-target-file', str(path)) if targets_path else 'default'
         grants = WebGrants(history, scope_id, complete=complete, testing=testing,
                            disabled={(row['venue_id'], row['venue_key']) for row in disabled})
-        needs_search = active is not None and any(search_specs(item) for item in targets)
+        needs_search = active is not None and any(identity(t) not in gaps and search_specs(t) for t in targets)
         jobs, notes = resolve_jobs(
             targets,
             search=search if search is not None or not needs_search else _default_search(active_settings.data_dir),
             db=active if active is not None or search is None else audit,
             clock=clock,
             testing=testing,
-            lead_cache=grants.search_urls,
+            lead_cache=grants.search_urls, no_search=gaps,
         )
         unsafe += sum(note['disposition'] == 'unsafe_url_skipped' for note in notes)
         last_fetched, unchanged = web_target_history(history, clock=clock, testing=testing)
@@ -482,6 +500,12 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
         eligible, eligibility_notes, unsafe_jobs = eligible_jobs(jobs, grant_scope=scope_id, testing=testing)
         notes.extend(eligibility_notes)
         unsafe += unsafe_jobs
+        grants.reconcile(eligible)
+        # The complete inventory still backs existing receipts. Only approved
+        # roots may enter dispatch, including retry and reconfirmation parents.
+        eligible = [j for j in eligible if identity(j) not in gaps or
+                    (j['source_authorization'] and published_priority.allowed(j, j['url'], gaps))]
+        eligible.sort(key=lambda j: published_priority.tier(j, gaps))
         for job in eligible:
             url = job['requested_url']
             if not job['dispatchable']:
@@ -489,17 +513,12 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
             if cooling(url) or url in completed or (url, job['venue_id'], job['venue_key']) in waiting:
                 continue
             if url in scheduled:
-                if job['seed_url'] or not scheduled[url]['seed_url']:
+                if (published_priority.tier(scheduled[url], gaps) < published_priority.tier(job, gaps)
+                        or job['seed_url'] or not scheduled[url]['seed_url']):
                     continue
                 # A manual or gap URL owns this fetch even if the seed ranked first.
                 del scheduled[url]
             scheduled[url] = {**job, 'depth': 0}
-        grants.reconcile(eligible)
-        if facts_only:
-            summary = reconfirm.run(history, ledger, grants, targets, eligible, waiting, settings.data_dir,
-                                    clock, router, fetch_evidence, answers)
-        if not targets:
-            return finish_web(_base('no_targets', 'no_targets', success=False, collected=False, mode='web'))
         # A child discovered before a crash can be resumed using its currently
         # authorized parent, even when that parent already completed today.
         parents = {}
@@ -512,6 +531,9 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
                    FROM extraction_retries WHERE (retry_at<=? OR retry_state!='pending')
                    AND parent_url IS NOT NULL''',
                 (kst_now(clock).isoformat(),)):
+            # Approved subpages already have their own explicit root jobs.
+            if (venue_id, venue_key) in gaps:
+                continue
             if key in scheduled or key in completed or cooling(key, identity_mode):
                 continue
             parent = parents.get((parent_url, venue_id, venue_key))
@@ -521,17 +543,27 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
                     and canonical_requested_url(fetch_url, testing=testing, identity_mode=identity_mode) == key):
                 scheduled[key] = {**parent, 'url': fetch_url, 'parent_url': parent_url, 'depth': 1,
                                   'source_authorization': None, 'discovered_subpage': True, 'identity_mode': identity_mode}
-        pending, deferred = OrderedDict(), OrderedDict()
+        queues = {(tier, unchanged_page): OrderedDict()
+                  for tier in range(3) for unchanged_page in (False, True)}
         for url, job in scheduled.items():
             # Canonical keys deduplicate work; explicit receipt URLs retain
             # their existing identity (including a trailing slash).
-            queue = pending
-            if digest(url) in unchanged:
+            unchanged_page = digest(url) in unchanged
+            if unchanged_page:
                 deferred_urls.add(url)
-                queue = deferred
-            queue[url] = job
-        pending = _rotate_seed_jobs(pending, last_fetched)
-        deferred = _rotate_seed_jobs(deferred, last_fetched)
+            queues[published_priority.tier(job, gaps), unchanged_page][url] = job
+        # Soft deferral and seed rotation operate within each Finder tier.
+        priority = OrderedDict()
+        for tier in (0, 1):
+            for unchanged_page in (False, True):
+                priority.update(_rotate_seed_jobs(queues[tier, unchanged_page], last_fetched))
+        pending = priority | _rotate_seed_jobs(queues[2, False], last_fetched)
+        deferred = _rotate_seed_jobs(queues[2, True], last_fetched)
+        if facts_only:
+            summary = reconfirm.run(history, ledger, grants, targets, eligible, waiting, settings.data_dir,
+                                    clock, router, fetch_evidence, answers, gaps)
+        if not targets:
+            return finish_web(_base('no_targets', 'no_targets', success=False, collected=False, mode='web'))
         if not pending and not deferred and skipped:
             return finish_web(_base('done', 'recent_block_skipped', success=True, collected=False, mode='web', pages=notes))
         if not pending and not deferred and unsafe and not eligible:
@@ -564,7 +596,8 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
                     while pending or deferred:
                         job_key, job = (pending or deferred).popitem(last=False)
                         identity_mode = job.get('identity_mode')
-                        if cooling(job_key, identity_mode) or job_key in completed or job_key in attempted:
+                        if (job_key in completed or job_key in attempted
+                                or (job_key not in fetched_pages and cooling(job_key, identity_mode))):
                             continue
                         attempted.add(job_key)
                         prior, page = fetched_pages.pop(job_key, (None, None))
@@ -578,7 +611,7 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
                         transient = page['transient']
                         proxy_outage = page.get('stop') == 'proxy_unavailable'
                         target_key = (job['venue_id'], job['venue_key'])
-                        if (job['depth'] == 0 and authorization and fetched.outcome == 'ok'
+                        if (target_key not in gaps and job['depth'] == 0 and authorization and fetched.outcome == 'ok'
                                 and disposition in ('ready', 'empty_body')
                                 and children.get(target_key, 0) < SUBPAGE_MAX):
                             fresh_children, deferred_children = [], []

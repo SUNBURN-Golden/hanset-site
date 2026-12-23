@@ -78,9 +78,12 @@ def _age(checked, today, threshold):
     return {'days': days, 'state': status, 'checked_on': checked.isoformat() if days is not None else None}
 
 
-def _public_fields(site, v, today, numeric):
+def _public_fields(site, v, today, numeric, *, core_only=False):
     price = site.headline_publication(v, today)
     sunday, evidence = site.resolve_sunday(v, today)
+    core = {'price_verified': bool(price), 'sunday_verified': sunday != 'unk'}
+    if core_only:
+        return core
     dates = {'venue': v['last_verified'], 'price': price.checked_on if price else None,
              'sunday': evidence.checked_on if sunday != 'unk' else None,
              'access': None, 'booking': None, 'hours': None}
@@ -108,25 +111,28 @@ def _public_fields(site, v, today, numeric):
         'csv_price_present': numeric, 'headline_bound': bool(v['price_key']),
         'price_gap_reason': (None if price else 'csv_missing' if not numeric
                              else 'unbound' if not v['price_key'] else 'evidence_missing'),
-        'price_verified': bool(price), 'hours_verified': bool(dates['hours']),
+        **core, 'hours_verified': bool(dates['hours']),
         'access_verified': bool(dates['access']), 'booking_verified': bool(dates['booking']),
-        'sunday_verified': sunday != 'unk', 'sunday': sunday, 'sunday_conflict': sunday == 'unk' and bool(evidence),
+        'sunday': sunday, 'sunday_conflict': sunday == 'unk' and bool(evidence),
         'missing_fields': [f for f, d in dates.items() if f != 'venue' and d is None],
     }
 
 
-def _published(today):
+def _published(today, *, core_only=False):
     site = _builder()
     venues, *_ = site.load(today)
-    prices = {(kind, row['name']) for kind, key in (('boxes', 'drop_in_price_krw'), ('saunas', 'price_krw'))
-              for row in site.read_csv(kind + '.csv') if site.won(row[key])}
+    prices = set()
+    if not core_only:
+        for kind, key in (('boxes', 'drop_in_price_krw'), ('saunas', 'price_krw')):
+            prices.update((kind, row['name']) for row in site.read_csv(kind + '.csv') if site.won(row[key]))
     rows = {}
     for venue in venues:
         slug = venue['slug']
         if (not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', slug) or evidence_rejection(slug)
                 or re.search(r'(?:\d-?){8}', slug) or slug in rows or is_excluded(slug, venue['name'])):
             raise ValueError
-        rows[slug] = _public_fields(site, venue, today, (venue['c']['csv'], venue['name']) in prices)
+        numeric = (venue['c']['csv'], venue['name']) in prices
+        rows[slug] = _public_fields(site, venue, today, numeric, core_only=core_only)
     return rows
 
 
@@ -163,6 +169,13 @@ def _twin(settings):
             FROM candidate_branches c LEFT JOIN entities e
             ON e.entity_id=c.branch_id AND e.entity_type='branch'
             WHERE c.subject_ref LIKE 'active:%'"""))
+
+
+def _duplicates(identities, twin):
+    keys = Counter(key for _, key in identities)
+    branches = Counter(twin.get(key) for _, key in identities) if twin else {}
+    return ({key for key, count in keys.items() if count > 1},
+            {branch for branch, count in branches.items() if branch and count > 1})
 
 
 def _sources(settings, inventory, mapped, today):
@@ -267,26 +280,27 @@ def report(settings, inventory, today, *, dist=None):
         by_id = dict(identity(v) for v in inventory['recorded_venues'])
         candidates, approved, policy_status = _sources(settings, inventory, identities, today)
     twin, baselines = _twin(settings), _baselines(settings)
-    seen_branches = Counter(twin.get(key[1]) for key in identities) if twin else {}
-    seen_keys = Counter(key[1] for key in identities)
+    duplicate_keys, duplicate_branches = _duplicates(identities, twin)
     reviewable = {}
     for slug, row in rows.items():
         keys = mapping.get(slug, ())
         key = keys[0] if len(keys) == 1 else None
         target = targets.get(key)
         branch = twin.get(key[1]) if twin is not None and key else None
-        identity_conflict = bool(key and (seen_keys[key[1]] > 1 or by_id.get(key[0], key[1]) != key[1]))
+        identity_conflict = bool(key and (key[1] in duplicate_keys or by_id.get(key[0], key[1]) != key[1]))
         row.update(
             venue_identity_mapped=bool(key) if has_mapping else None,
             identity_conflict=identity_conflict,
             twin_mapped=bool(branch) if twin is not None and key else None,
-            twin_duplicate=bool(branch and seen_branches[branch] > 1),
+            twin_duplicate=branch in duplicate_branches,
             current_target=bool(target) if inventory is not None and key else None,
             collector_official_urls=bool(target and target['official_urls']) if inventory is not None and key else None,
             urls_for_review=candidates.get(key, 0) if inventory is not None and key else None,
             official_source_available=bool(approved.get(key)) if inventory is not None and key else None,
         )
         ambiguous = identity_conflict or row['twin_duplicate']
+        missing = sum(not row[field + '_verified'] for field in ('price', 'sunday'))
+        row['collection_priority'] = 2 - missing if missing and not ambiguous and approved.get(key) else None
         if not ambiguous and approved.get(key):
             reviewable[key] = row
         _coverage(row, key, target, () if ambiguous else approved.get(key, ()), baselines, today)

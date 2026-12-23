@@ -81,6 +81,10 @@ def test_public_metrics_match_builder_and_release(public, tmp_path):
     assert counts['finder_html'] == {'cards': 2, 'extra_cards': 0, 'missing_or_changed': 0}
     first, second = result['venues']
     assert first['site_slug'] == 'sample' and first['priority'] == 1
+    assert first['collection_priority'] is None
+    assert gaps._published(TODAY, core_only=True) == {
+        'sample': {'price_verified': False, 'sunday_verified': False},
+        'fixture': {'price_verified': True, 'sunday_verified': True}}
     assert second['sunday'] == 'no' and second['checks']['sunday']['days'] == 2
     assert second['blocking_reason'] == 'unmapped'
     assert 'Example Sauna' not in json.dumps(result) and URL not in json.dumps(result)
@@ -146,6 +150,7 @@ def test_authorized_first_observation_can_only_prompt_review(public):
     (public.data_dir/'promotion_policy.json').write_text(json.dumps({'schema_version': 1, 'approvals': [approval]}))
     before = gaps.report(public, inventory(), TODAY)
     assert before['official_priority'] == ['sample']
+    assert before['venues'][0]['collection_priority'] == 0
     with closing(collector(public.data_dir)) as db:
         observe(db)
     report = gaps.report(public, inventory(), TODAY)

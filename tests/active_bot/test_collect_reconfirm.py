@@ -320,3 +320,57 @@ def test_missing_index_keeps_only_grounded_sibling(tmp_path, monkeypatch):
     assert report['reconfirm_confirmed'] == 1
     assert report['reconfirm_failed_by_reason'] == {'parse_error': 1}
     assert len(runner.calls) == 1
+
+
+def test_published_gap_without_approval_holds_historical_claim(tmp_path, monkeypatch):
+    from hanset_active.collect import published_priority
+
+    settings, clock, collect, urls, pages, fetched = workset(tmp_path, monkeypatch, 2)
+    monkeypatch.setattr(published_priority, '_published', lambda *a, **kw: {
+        'spa': dict(price_verified=False, sunday_verified=False)})
+    (settings.data_dir / 'site_slug_map.json').write_text(json.dumps({
+        'spa-0000': {'venue_key': 'spa-0000', 'site_slug': 'spa'}}))
+    result = collect(model())
+    assert fetched == urls[1:]
+    assert result['reconfirm']['reconfirm_attempted'] == 1
+    with closing(store.connect(settings.data_dir)) as db:
+        assert all(row['binding_current'] for row in store.read_claims(db))
+
+
+def test_new_gap_fetch_precedes_ordinary_reconfirmation_and_is_reused(tmp_path, monkeypatch):
+    from hanset_active.collect import published_priority
+    from hanset_active.db import connect
+    from tests.active_bot.test_collect_plan import venue
+    from tests.active_bot.test_collect_published_priority import register
+
+    settings, clock, collect, urls, pages, fetched = workset(tmp_path, monkeypatch)
+    monkeypatch.setattr(published_priority, '_published', lambda *a, **kw: {
+        'both': dict(price_verified=False, sunday_verified=False)})
+    with closing(connect(settings.active_dir / 'active.sqlite3')) as db:
+        item = venue(db, 3)
+        register((settings, clock, db), (item, 'both'))
+    pages[item['urls'][0]] = pages[urls[0]]
+    result = collect(model())
+    assert fetched == item['urls'] + urls
+    assert result['reconfirm']['reconfirm_confirmed'] == 1
+
+
+def test_approved_gap_skips_incomplete_claims_before_url_review(tmp_path, monkeypatch):
+    from hanset_active.collect import published_priority
+
+    url = 'https://venue2.example/hours'
+    venue = dict(venue_id='v002', venue_key='key002')
+    gaps = {('v002', 'key002'): published_priority.Gap(frozenset({'price'}), frozenset({url}))}
+    job = dict(venue, url=url, requested_url=url, name='Fixture', dispatchable=True)
+    claim = dict(venue, requested_url=url, source_url=url, final_url=url, parent_url=None,
+                 authorization_json=None, identity_mode=None, field='hours', started_at=None, claim_id='valid')
+    rows = [{**claim, 'claim_id': field, field: value}
+            for field in ('requested_url', 'source_url', 'final_url') for value in (None, '')]
+    monkeypatch.setattr(store, 'reconfirm_candidates', lambda *_: [*rows, claim])
+    review = Mock(wraps=published_priority.allowed)
+    monkeypatch.setattr(published_priority, 'allowed', review)
+    clock = FakeClock(datetime.fromisoformat('2026-12-22T20:00:00+09:00'))
+    with closing(runtime.connect(tmp_path)) as ledger:
+        selected = reconfirm.candidates(None, ledger, Mock(testing=True), [], [job], set(), clock, set(), gaps)
+        assert [row['claim_id'] for row in selected] == ['valid']
+    assert {call.args[0]['claim_id'] for call in review.call_args_list} == {'valid'}

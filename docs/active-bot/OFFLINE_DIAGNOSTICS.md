@@ -31,6 +31,7 @@ python3 -m hanset_active collect inventory --previous "$PREVIOUS_JSON" --json
 ```
 
 * **C01~C03, C06~C07** · `published_gaps.py`는 빌더의 공개 기준으로 가격과 일요일 표시를 다시 판정합니다. 원자료에 가격이 있어도 출처 연결과 공개 요건을 통과한 경우만 확인된 가격입니다. 요일을 추정하지 않습니다. 확인 후 76~90일은 재확인 임박, 90일 초과는 오래됨으로 분류합니다. `venues`에 우선순위, 차단 사유와 다음 검토 항목이 있습니다. `--dist`를 생략하면 HTML 대조만 생략합니다.
+* `collector_official_urls`는 등록된 후보의 유무이고 `official_source_available`은 현재 소유권과 승인을 확인한 출처의 유무입니다. `collection_priority`는 매핑과 출처 검토를 통과한 업장 중 가격과 일요일 정보가 모두 미확인이면 0, 하나만 미확인이면 1입니다. 정기 일요일 휴무는 확인된 정보입니다. 우선 수집 대상이 아니면 null이며, 검토 순서인 `priority`와 별개입니다. 수집을 보류한 이유는 `blocking_reason`에서 확인하세요.
 * **C04~C05** · `stored_coverage.py`는 공식 승인과 매핑이 일치하는 경우에만 저장된 하위 페이지 심사 후보와 최근 직접 근거를 셉니다. 하위 페이지에 상위 URL의 승인을 상속하지 않습니다. `held`는 검토 가능한 승인 대상이 없다는 의미입니다.
 * **C08** · `target_inventory.py`는 전체 대상 목록을 해시로 비교합니다. 이전 결과를 비공개 JSON 파일로 보관한 경우에만 추가·제외·주소 변경을 진단합니다. 기록에 없는 제외 사유는 추정하지 않습니다.
 * **D01~D02** · `gaps`의 `first_evidence_review`와 `unwatched_fields`는 최초 근거 검토와 기존 변경 감지의 사각지대를 구분합니다. 기초값 생성이나 정보 갱신은 없습니다.
