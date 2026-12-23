@@ -5,7 +5,9 @@ from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 from hanset_active.db import deterministic_id
 from hanset_active.util.timeutil import kst_now
-from hanset_active.util.urls import registrable_domain
+from hanset_active.util.urls import MULTI_LABEL_SUFFIXES, registrable_domain
+from hanset_active.collect.shared_hosts import excluded_host
+from hanset_active.venues import is_listing_title, is_listing_url
 from .store import dumps, vhash
 
 ENTITY_TYPES = ('venue', 'branch', 'facility', 'price_plan', 'hours', 'usage_condition', 'program')
@@ -45,6 +47,43 @@ def branch_key(name):
     """Normalisation that KEEPS branch tokens (지점/점/branch) so branches never collapse."""
     return re.sub(r'[^a-z0-9가-힣]', '', (name or '').casefold())
 
+def brand_domain(website):
+    """Offline ownership veto. A shared page may still support a source claim."""
+    url = (website or '').strip()
+    if not url or any(char in url for char in '\r\n\t'):
+        return None
+    if '://' not in url:
+        url = 'https://' + url.removeprefix('//')
+    try:
+        parsed = urlsplit(url)
+        if (parsed.scheme not in ('http', 'https') or parsed.username is not None
+                or parsed.port == 0 or parsed.netloc.endswith(':') or not parsed.hostname or '\\' in parsed.netloc):
+            return None
+        host = parsed.hostname.encode('idna').decode().lower().removesuffix('.')
+    except ValueError:
+        return None
+    # DNS suffixes are alphabetic or internationalized. IP literals have no owner domain.
+    if '.' not in host or not re.fullmatch(r'[a-z]{2,63}|xn--[a-z0-9-]+', host.split('.')[-1]):
+        return None
+    domain = registrable_domain(host)
+    if domain in MULTI_LABEL_SUFFIXES or is_listing_url(host) or excluded_host(host):
+        return None
+    return domain
+
+
+def invalid_brand(kind):
+    # Legacy name keys are branch_key() strings and cannot contain dots.
+    key = kind.removeprefix('brand:')
+    return '.' in key and brand_domain(key) is None
+
+
+_SAUNA_NAME = re.compile(r'\b(?:sauna|spa)\b|사우나|스파', re.I)
+_CROSSFIT = re.compile(r'crossfit|크로스\s*핏', re.I)
+_HYROX_GYM = re.compile(
+    r'(?:hyrox|하이록스).{0,40}(?:\bgym\b|\bbox\b|짐$|박스|체육관)'
+    r'|(?:\bgym\b|\bbox\b|짐|박스|체육관)\s*(?:hyrox|하이록스)', re.I
+)
+
 _ARTICLE_TITLE = re.compile(
     r'\bWikipedia\s*$|추천|\bBEST\s*\d+\b|[?？](?:\s|$)|(?:\S+\s+){2}\S+[!！](?:\s|$)', re.I
 )
@@ -57,11 +96,16 @@ def classify_branch(name, website=None, *, directory_name_confirmed=False):
     (real venues are often imported from directory listings), so it never closes claims here.
     CrossFit gyms are checked first so an affiliate listing never turns a gym into 'not_a_venue'."""
     name = name or ''
-    if 'crossfit' in name.lower():
+    # A sauna named first can mention nearby training facilities.
+    sauna = _SAUNA_NAME.search(name)
+    crossfit = _CROSSFIT.search(name)
+    if crossfit and (not sauna or crossfit.start() < sauna.start()):
         return 'not_sauna'
-    from hanset_active.venues import is_listing_title, is_listing_url
     if _ARTICLE_TITLE.search(name) or is_listing_title(name) or is_listing_url(website):
         return 'not_a_venue'
+    hyrox = _HYROX_GYM.search(name)
+    if hyrox and (not sauna or hyrox.start() < sauna.start()):
+        return 'not_sauna'
     if website:
         url = website.strip()
         try:
@@ -73,24 +117,28 @@ def classify_branch(name, website=None, *, directory_name_confirmed=False):
             return 'not_a_venue'
     return None
 
+def subject_reason(row):
+    return classify_branch(row['name'], row['website']) or classify_branch(row['name_ko'])
+
+
 def excluded_branches(db):
-    """Yield excluded branches using their originating metadata ahead of merged records."""
-    for bid, name, website, confirmed in db.execute('''
-        SELECT e.entity_id, e.name, (
-            SELECT c.website FROM candidate_branches c
-            WHERE c.branch_id=e.entity_id
-            ORDER BY CASE c.resolution WHEN 'csv_seed' THEN 0 WHEN 'new' THEN 1 ELSE 2 END,
-                     c.subject_ref LIMIT 1
-        ), EXISTS (
-            SELECT 1 FROM candidates c
-            WHERE c.branch_id=e.entity_id AND c.field='name' AND c.verdict='accepted'
-              AND c.source_type='official_directory' AND json_extract(c.value_json, '$')=e.name
+    """Use originating metadata, never a merged subject to disqualify a curated branch."""
+    for row in db.execute('''
+        SELECT e.entity_id, e.name, c.name AS subject_name, c.website, c.name_ko, x.reason
+        FROM entities e LEFT JOIN entity_exclusions x USING(entity_id)
+        LEFT JOIN candidate_branches c ON c.subject_ref=(
+            SELECT subject_ref FROM candidate_branches WHERE branch_id=e.entity_id
+              AND (resolution IN ('csv_seed','new') OR resolution IS NULL)
+            ORDER BY CASE resolution WHEN 'csv_seed' THEN 0 WHEN 'new' THEN 1 ELSE 2 END,
+                     subject_ref LIMIT 1
         )
-        FROM entities e WHERE e.entity_type='branch' ORDER BY e.name, e.entity_id
+        WHERE e.entity_type='branch' AND (e.origin='active_store' OR x.entity_id IS NOT NULL)
+        ORDER BY e.name, e.entity_id
     '''):
-        reason = classify_branch(name, website, directory_name_confirmed=confirmed)
+        reason = row['reason'] or subject_reason(row) or classify_branch(row['subject_name'])
         if reason:
-            yield bid, name, reason
+            yield row['entity_id'], row['name'], reason
+
 
 def map_field(field, value):
     """Evidence field -> list of (entity_type, kind, qualifiers, attribute, value, unit)."""

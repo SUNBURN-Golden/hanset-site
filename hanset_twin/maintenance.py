@@ -126,3 +126,111 @@ def purge_closed(db, reasons, *, apply=False):
                         json.dumps({'command': 'purge-closed', **result})))
         db.execute('DROP TABLE temp.purge_targets')
         return result
+
+
+HYGIENE_VERSION = 'entity_hygiene_data_v1'
+
+
+def _hygiene_metrics(db):
+    def count(table, where='1'):
+        return db.execute(f'SELECT count(*) FROM {table} WHERE {where}').fetchone()[0]
+
+    migrated = count('sqlite_master', "name='entity_exclusions'")
+    entities = 'eligible_entities' if migrated else 'entities'
+
+    def statuses(condition):
+        totals = dict(db.execute(f'SELECT status,count(*) FROM facts WHERE {condition} GROUP BY status'))
+        return {key: totals.get(key, 0) for key in ('fact', 'source_claim', 'unverified')}
+
+    return {
+        'branches': count(entities, "entity_type='branch'"),
+        'brand_venues': count(entities, "entity_type='venue' AND kind LIKE 'brand:%'"),
+        'non_sauna_branch_suspect': count('quality_issues', "state='open' AND check_id='non_sauna_branch_suspect'"),
+        'excluded_domain_brand': count('quality_issues', "state='open' AND check_id='excluded_domain_brand'"),
+        'service_views': count('service_views'),
+        'open': statuses('effective_to IS NULL'),
+        'non_superseded': statuses('superseded_by IS NULL'),
+        'entities': count('entities'),
+        'facts': count('facts'),
+        'cached_views': count('service_view_cache' if migrated else 'service_views'),
+        'corrections': count('corrections'),
+        'exclusions': count('entity_exclusions') if migrated else 0,
+        'subject_rejections': count('subject_rejections') if migrated else 0,
+    }
+
+
+def _integrity(db):
+    if db.execute('PRAGMA integrity_check').fetchone()[0] != 'ok' or db.execute('PRAGMA foreign_key_check').fetchone():
+        raise ValueError('Twin integrity or foreign key check failed')
+
+
+def _exclude_brands(db, at):
+    from .ontology import invalid_brand
+    rows = db.execute("""SELECT entity_id, kind FROM eligible_entities
+                         WHERE entity_type='venue' AND kind LIKE 'brand:%'""").fetchall()
+    db.executemany("INSERT INTO entity_exclusions VALUES (?,'excluded_domain_brand',?,?)",
+                   ((eid, at, HYGIENE_VERSION) for eid, kind in rows if invalid_brand(kind)))
+
+
+def _migrate_entities(db, before, at):
+    from . import ontology, stages, store
+
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        store.migrate(db)
+        db.execute('CREATE TEMP TABLE prior_closed AS SELECT * FROM facts WHERE effective_to IS NOT NULL')
+        db.execute('CREATE TEMP TABLE prior_cache AS SELECT branch_id FROM service_view_cache')
+        _exclude_brands(db, at)
+        exclusions = stages.reject_ineligible_subjects(db, at)
+        stages._close_inapplicable_facts(db, at, exclusions=exclusions)
+        ontology.refresh_conflicts(db)
+        ctx = stages.Ctx(db, None, csv_path='.', run_id=HYGIENE_VERSION)
+        stages.recompute_views(ctx, None)
+        stages.quality_check(ctx, None)
+        after = _hygiene_metrics(db)
+        if (any(before[key] != after[key] for key in ('entities', 'facts', 'non_superseded'))
+                or after['branches'] != after['service_views'] or after['excluded_domain_brand']
+                or db.execute('SELECT * FROM prior_closed EXCEPT SELECT * FROM facts LIMIT 1').fetchone()
+                or db.execute('SELECT branch_id FROM prior_cache EXCEPT SELECT branch_id FROM service_view_cache LIMIT 1').fetchone()
+                or db.execute('SELECT 1 FROM facts WHERE effective_to < effective_from LIMIT 1').fetchone()
+                or db.execute('''SELECT 1 FROM facts JOIN excluded_subtrees USING(entity_id)
+                                 WHERE effective_to IS NULL LIMIT 1''').fetchone()):
+            raise ValueError('Entity hygiene preservation or coverage check failed')
+        db.execute('INSERT INTO schema_version VALUES (?,?)', (HYGIENE_VERSION, at))
+        _integrity(db)
+    return after
+
+
+def entity_hygiene(path, *, apply=False):
+    """Simulate on a memory snapshot or apply once under the daemon lock."""
+    from contextlib import closing
+    import sqlite3
+    from .daemon import ProcessLock
+    from .store import connect
+
+    with ProcessLock(path.parent / 'daemon.lock'), closing(connect(path, initialize=False)) as db:
+        now = kst_now()
+        before = _hygiene_metrics(db)
+        result = {'before': before, 'applied': False}
+        if db.execute('SELECT 1 FROM schema_version WHERE version=?', (HYGIENE_VERSION,)).fetchone():
+            return dict(result, after=before, already_applied=True)
+        if apply:
+            backup = path.with_name(f'{path.name}.backup-{now:%Y%m%d}-pre-entity-hygiene')
+            # Exclusive creation prevents clobbering even an incomplete previous backup.
+            backup.touch(mode=0o600, exist_ok=False)
+            with closing(sqlite3.connect(backup)) as copy:
+                db.backup(copy)
+                _integrity(copy)
+                if _hygiene_metrics(copy) != before:
+                    raise ValueError('Backup metrics mismatch')
+            result['backup'] = str(backup)
+            after = _migrate_entities(db, before, now.isoformat())
+            result['applied'] = True
+        else:
+            with closing(connect(':memory:', initialize=False)) as copy:
+                db.backup(copy)
+                after = _migrate_entities(copy, before, now.isoformat())
+        result['after'] = after
+        result['changes'] = {key: after[key] - before[key] for key in ('exclusions', 'subject_rejections', 'corrections')}
+        result['changes']['closed_periods'] = sum(before['open'].values()) - sum(after['open'].values())
+        return result

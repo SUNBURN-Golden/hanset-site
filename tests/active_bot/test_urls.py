@@ -73,3 +73,12 @@ def test_kst_fake_clock():
     assert kst_now(clock).hour==0
     clock.sleep(5)
     assert clock.monotonic()==5
+
+
+@pytest.mark.parametrize('suffix', ['co.kr', 'co.id', 'com.br', 'com.vn', 'co.za', 'com.au'])
+def test_offline_multi_label_suffix(suffix):
+    from hanset_active.collect.promotion_policy import inferred_domain
+    url = f'https://spa.example.{suffix}/info'
+    assert registrable_domain(url) == inferred_domain(url) == f'example.{suffix}'
+    assert registrable_domain(suffix) == suffix
+    assert inferred_domain('https://' + suffix) is None

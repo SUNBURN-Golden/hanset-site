@@ -203,12 +203,14 @@ def test_unscoped_multiple_hours_are_reviewed(env):
 def test_quality_issues_follow_current_conditions(env):
     from hanset_twin.stages import Ctx, quality_check
     a, twin, run, csv = env
-    a.venue('alpha::', 'Example Crossfit', URL)
+    a.venue('alpha::', 'Example Sauna', URL)
     a.doc(URL, '2026-10-01T09:00:00+09:00', [
         ('name', 'Visit Seoul Example', 'fact', 'Visit Seoul Example'),
         ('hours', {'hours': '06:00-22:00'}, 'fact', '06:00-22:00')], 'alpha::')
     run()
     ctx = Ctx(twin, None, csv_path=csv, run_id='synthetic')
+    twin.execute("UPDATE entities SET name='Example Crossfit' WHERE entity_type='branch'")
+    quality_check(ctx, None)
     fid = twin.execute("SELECT fact_id FROM facts WHERE attribute='name'").fetchone()[0]
     assert twin.execute("SELECT state FROM quality_issues WHERE ref=?", (fid,)).fetchone()[0] == 'open'
     twin.execute("UPDATE facts SET effective_to='2026-10-02', closed_reason='evidence_removed' WHERE fact_id=?", (fid,))

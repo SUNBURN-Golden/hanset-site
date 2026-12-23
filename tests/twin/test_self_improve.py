@@ -228,6 +228,10 @@ def test_q1_excludes_non_sauna_suspects_and_reports_them(env):
     a.doc('https://crossfit-demo.example', '2026-10-01T09:00:00+09:00',
           [('hours', {'hours': '06:00-22:00'}, 'fact', '06:00-22:00')], 'box::')
     assert run()[1] == 'ok'
+    # Simulate a legacy branch that has not yet gone through cleanup.
+    from hanset_twin import ontology, stages
+    ontology.ensure_entity(twin, 'branch', None, 'branch', name='Crossfit Box Demo')
+    stages.quality_check(stages.Ctx(twin, None, csv_path=csv, run_id='test'), None)
     assert twin.execute("SELECT count(*) FROM quality_issues WHERE check_id='non_sauna_branch_suspect' AND state='open'").fetchone()[0] == 1
     q = q_rapid_cold_foreigner_day_pass(twin, date(2026, 10, 27))
     assert [x['name'] for x in q] == ['Terma Spa Demo']  # suspect branch removed from the candidate list

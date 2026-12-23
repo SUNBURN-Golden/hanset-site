@@ -25,25 +25,36 @@ def connect(path, *, initialize=True):
     db.execute('PRAGMA foreign_keys=ON')
     if not initialize:
         return db
+    # Existing populated stores need the locked, backed-up maintenance path.
+    if (db.execute("SELECT 1 FROM sqlite_master WHERE name='entities'").fetchone()
+            and db.execute("SELECT 1 FROM entities LIMIT 1").fetchone()
+            and not db.execute("SELECT 1 FROM sqlite_master WHERE name='entity_exclusions'").fetchone()):
+        db.close()
+        raise ValueError('Run entity-hygiene --apply before opening this Twin store')
     db.execute('PRAGMA journal_mode=WAL')
     db.execute('CREATE TABLE IF NOT EXISTS schema_version(version TEXT PRIMARY KEY, applied_at TEXT)')
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        migrate(db)
+    return db
+
+
+def migrate(db):
+    """Apply pending SQL within the caller's transaction, without executescript commits."""
+    if not db.in_transaction:
+        raise RuntimeError('Migration requires a transaction')
     for sql in sorted((Path(__file__).parent / 'migrations').glob('*.sql')):
         if db.execute('SELECT 1 FROM schema_version WHERE version=?', (sql.name,)).fetchone():
             continue
-        with db:
-            db.execute('BEGIN IMMEDIATE')
-            if db.execute('SELECT 1 FROM schema_version WHERE version=?', (sql.name,)).fetchone():
-                continue
-            script = sql.read_text(encoding='utf-8')
-            start = 0
-            for index, char in enumerate(script):
-                if char == ';' and sqlite3.complete_statement(script[start:index + 1]):
-                    db.execute(script[start:index + 1])
-                    start = index + 1
-            if script[start:].strip():
-                db.execute(script[start:])
-            db.execute('INSERT INTO schema_version VALUES (?,?)', (sql.name, kst_now().isoformat()))
-    return db
+        script = sql.read_text(encoding='utf-8')
+        start = 0
+        for index, char in enumerate(script):
+            if char == ';' and sqlite3.complete_statement(script[start:index + 1]):
+                db.execute(script[start:index + 1])
+                start = index + 1
+        if script[start:].strip():
+            db.execute(script[start:])
+        db.execute('INSERT INTO schema_version VALUES (?,?)', (sql.name, kst_now().isoformat()))
 
 def open_active_readonly(path):
     """Active-bot store is opened read-only; the twin never writes to it."""
