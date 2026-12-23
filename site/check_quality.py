@@ -65,40 +65,52 @@ def _unique_pairs(pairs):
     return data
 
 
+def route_lang(route):
+    if route == '/ko/' or route.startswith('/ko/'):
+        return 'ko', '/' if route == '/ko/' else route[3:]
+    return 'en', route
+
+
 def schema_valid(page, route, urls):
     """Exact field sets prevent unexpected facts in nested objects, too."""
+    lang, inner = route_lang(route)
+    prefix = '/ko' if lang == 'ko' else ''
+    brand = '한셋' if lang == 'ko' else site.BRAND_EN
+    finder_label = '드롭인 · 사우나 찾기' if lang == 'ko' else site.FINDER_LABEL
+    magazine = '매거진' if lang == 'ko' else 'Magazine'
+    home = prefix + '/'
     url = site.SITE_URL + route
-    publisher = {'@type': 'Organization', 'name': site.BRAND_EN, 'url': site.SITE_URL + '/'}
+    publisher = {'@type': 'Organization', 'name': brand, 'url': site.SITE_URL + '/'}
     title, parent = page.one('h1'), None
-    if route == '/':
-        node = {'@type': 'WebSite', 'name': site.BRAND_EN, 'url': url,
+    if inner == '/':
+        node = {'@type': 'WebSite', 'name': brand, 'url': url,
                 'publisher': {**publisher, 'email': 'hanset@soulbound.co.kr'}}
-    elif route == '/finder/':
-        links = [f'{site.SITE_URL}/finder/{slug}/' for slug in page.cards]
+    elif inner == '/finder/':
+        links = [f'{site.SITE_URL}{prefix}/finder/{slug}/' for slug in page.cards]
         if len(set(links)) != len(links) or set(links) != {
                 u for u in urls if u.startswith(url) and u != url}:
             return False
         node = {'@type': 'ItemList', 'url': url, 'itemListElement': [
             {'@type': 'ListItem', 'position': i, 'url': link} for i, link in enumerate(links, 1)]}
-    elif route.startswith('/finder/'):
+    elif inner.startswith('/finder/'):
         node = {'@type': 'Place', 'name': title, 'url': url}
-        parent = (site.FINDER_LABEL, '/finder/')
-    elif route.startswith('/magazine/') and route != '/magazine/':
-        article = next((a for a in site.ARTICLES if route == f"/magazine/{a['slug']}/"), None)
+        parent = (finder_label, prefix + '/finder/')
+    elif inner.startswith('/magazine/') and inner != '/magazine/':
+        article = next((a for a in site.ARTICLES if inner == f"/magazine/{a['slug']}/"), None)
         if not article or article['date'] != page.one('article:published_time'):
             return False
         node = {'@type': 'Article', 'headline': title, 'url': url, 'image': page.one('og:image'),
                 'datePublished': article['date'], 'dateModified': article.get('modified', article['date']),
                 'publisher': publisher}
-        parent = ('Magazine', '/magazine/')
+        parent = (magazine, prefix + '/magazine/')
     else:
         name = page.one('title') or ''
-        node = {'@type': 'WebPage', 'name': name.removesuffix(' · ' + site.BRAND_EN), 'url': url}
+        node = {'@type': 'WebPage', 'name': name.removesuffix(' · ' + brand), 'url': url}
     expected = [node]
     if parent:
         expected.append({'@type': 'BreadcrumbList', 'itemListElement': [
             {'@type': 'ListItem', 'position': i, 'name': name, 'item': site.SITE_URL + path}
-            for i, (name, path) in enumerate(((site.BRAND_EN, '/'), parent, (title, route)), 1)]})
+            for i, (name, path) in enumerate(((brand, home), parent, (title, route)), 1)]})
     try:
         data = [json.loads(raw, object_pairs_hook=_unique_pairs) for raw in page.fields['script']]
         expected = [{'@context': 'https://schema.org', **node} for node in expected]
@@ -127,7 +139,8 @@ def release_report(dist):
         urls = {node.text for node in ElementTree.parse(dist / 'sitemap.xml').findall('.//{*}loc')}
         # The post-signup confirmation page has always been private.
         routes = {'/' + name.removesuffix('index.html'): name for name in files['pages']
-                  if name not in ('404.html', artifact.VERIFICATION, 'join/welcome/index.html')}
+                  if name not in ('404.html', artifact.VERIFICATION, 'join/welcome/index.html',
+                                  'ko/join/welcome/index.html')}
         if urls != {site.SITE_URL + route for route in routes}:
             errors['sitemap_coverage'] += 1
         titles, descriptions = set(), set()
@@ -136,6 +149,15 @@ def release_report(dist):
             result['pages'] += 1
             if page.one('canonical') != site.SITE_URL + route:
                 errors['canonical'] += 1
+            markup = (dist / name).read_text(encoding='utf-8')
+            lang, inner = route_lang(route)
+            if f'<html lang="{lang}">' not in markup:
+                errors['html_lang'] += 1
+            en = site.SITE_URL + (inner if inner != '/' else '/')
+            ko = site.SITE_URL + ('/ko/' if inner == '/' else '/ko' + inner)
+            if (f'hreflang="en" href="{en}"' not in markup or f'hreflang="ko" href="{ko}"' not in markup
+                    or f'hreflang="x-default" href="{en}"' not in markup):
+                errors['hreflang'] += 1
             if any(re.search(r'\b(noindex|none)\b', value, re.I)
                    for key in ('robots', 'googlebot') for value in page.fields[key]):
                 errors['noindex'] += 1
@@ -144,11 +166,11 @@ def release_report(dist):
                 errors['headings'] += 1
             titles.add(title)
             descriptions.add(desc)
-            article = route.startswith('/magazine/') and route != '/magazine/'
+            article = inner.startswith('/magazine/') and inner != '/magazine/'
             image = next((src for src in page.images if src and src.startswith(
                 ('/assets/img/magazine/', '/assets/venue-sketch/')) and
                 src[1:] in files['artifacts']), site.DEFAULT_IMAGE) if (
-                    article or (route.startswith('/finder/') and route != '/finder/')) else site.DEFAULT_IMAGE
+                    article or (inner.startswith('/finder/') and inner != '/finder/')) else site.DEFAULT_IMAGE
             if (page.one('og:url') != site.SITE_URL + route or page.one('og:title') != title
                     or page.one('og:description') != desc or not page.one('og:image:alt')
                     or page.one('og:type') != ('article' if article else 'website')

@@ -27,8 +27,9 @@
       if (start === null || end === null || end < start) return;
       var ended = today > end;
       var state = ended ? 'ended' : (today < start ? 'upcoming' : 'ongoing');
-      var label = ended ? 'Ended' : (today < start ? 'D-' + (start - today) :
-        (today === start ? 'D-DAY' : 'Live now'));
+      var ko = !!(document.documentElement && document.documentElement.lang === 'ko');
+      var label = ended ? (ko ? '종료' : 'Ended') : (today < start ? 'D-' + (start - today) :
+        (today === start ? 'D-DAY' : (ko ? '진행 중' : 'Live now')));
       el.setAttribute('data-event-lifecycle', state);
       var status = el.querySelector('[data-event-status]');
       if (status) status.textContent = label;

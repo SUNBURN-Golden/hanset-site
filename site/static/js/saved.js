@@ -17,7 +17,8 @@
     Array.prototype.forEach.call(document.querySelectorAll('[data-save]'), function (button) {
       var on = saved.indexOf(button.getAttribute('data-save')) >= 0;
       button.setAttribute('aria-pressed', String(on));
-      button.textContent = on ? 'Saved' : 'Save';
+      var ko = !!(document.documentElement && document.documentElement.lang === 'ko');
+      button.textContent = on ? (ko ? '저장됨' : 'Saved') : (ko ? '저장' : 'Save');
     });
   }
   function renderList() {
