@@ -240,6 +240,24 @@ events from midnight up to, but excluding, the cutoff.
 | `provider_calls` | Model dispatches by provider |
 | `deploys`, `deploy_failures` | Distinct successful or failed attempts completed and durably recorded before cutoff |
 
+New lines also group these signals into four objects. A count of zero means
+zero recorded items. A nullable field is `null` when evidence is unavailable.
+
+| Object | Fields |
+| --- | --- |
+| `collection` | Daily `pages` counts completed successful nonempty body transfers across both audit logs. Daily `claims_new` counts distinct claims by receipt creation. Inventory `unverified_total` can carry forward. |
+| `promotion` | `eligible` counts eligible claims, `candidates` counts stored candidates including holds and conflicts, `new_candidates_if_promoted` counts proposed new IDs, and `facts` counts qualified facts. |
+| `promotion` | `policy_status` is `promotion_policy_absent` for a missing default, `promotion_policy_invalid` for an unreadable or invalid registry or missing override, and `ok` for a valid registry. `approved_url_count` counts distinct canonical URLs in validated approvals (zero for absent or empty, `null` for invalid). This count alone establishes no claim authorization. Invalid policy grants no approvals in the diagnostic assessment. |
+| `publish_deploy` | `last_auto_publish_result` is the latest known `deployed`, `no_change`, `failed` or observed `pending`. `last_auto_publish_at` is the KST event time. For `pending` it records when waiting was observed. Upload start time is unknown. A terminal outcome may predate the reporting day. Receipts must be completed and recorded before cutoff. |
+| `publish_deploy` | `last_successful_release_id` and `release_source` require a validated upload pointer (`last_uploaded`) or verified deployment pointer and manifest (`managed_release`). `site_output_changed` compares confirmed file names and bytes with the immediately preceding KST date, independent of release ID and append order. |
+| `model_usage` | `deepseek_calls` counts DeepSeek dispatches including balance probes. `quota_stops` counts recorded insufficient-balance and rate-limit outcomes by dispatch time. Cached holds that prevent dispatch leave no usage row and cannot be counted. |
+
+On a fully missed date, legacy inventory carries forward while all new
+promotion fields and release identity are unknown. Waiting is never carried
+forward or reconstructed from current files. A missing observation or
+fingerprint breaks the daily comparison. The next confirmed fingerprint
+establishes a fresh baseline and reports `site_output_changed` as `null`.
+
 On wake, metrics closes earlier dates from saved aggregates before sampling
 today. A full date asleep carries forward inventory totals and counts its
 own timestamped events. A missing Tavily bucket is zero. A nonzero bucket

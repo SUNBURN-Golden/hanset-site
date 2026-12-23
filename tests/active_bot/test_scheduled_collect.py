@@ -17,7 +17,7 @@ from hanset_active.collect import runtime, scheduled
 from hanset_active.collect.change_feeds import ARTIFACTS, COMMON, canonical_bytes, sha
 from hanset_active.collect.changes import DETECTOR_VERSION
 from hanset_active.collect.config import CollectSettings
-from hanset_active.collect.daily_metrics import KEYS, LEGACY_INVENTORY, LEGACY_KEYS, PRE_RECONFIRM_KEYS
+from hanset_active.collect.daily_metrics import SPLIT_KEYS, KEYS, LEGACY_INVENTORY, LEGACY_KEYS, PRE_RECONFIRM_KEYS
 from hanset_active.collect.daily_metrics import INVENTORY, PRE_PROMOTION_INVENTORY, PRE_PROMOTION_KEYS
 from hanset_active.collect.ground import FIELDS
 from hanset_active.collect.promotion import empty_diagnostics
@@ -656,7 +656,7 @@ def test_metrics_cutoff_rollover_and_partial_append(job, monkeypatch):
         usage(3)
         job.metrics.run()
         assert not job.metrics.output.exists()
-        assert set(job.metrics._report(at('20T23:30').date(), at('20T23:30').date())) == KEYS
+        assert set(job.metrics._report(at('20T23:30').date(), at('20T23:30').date())) == SPLIT_KEYS
         job.clock.start = at('21T00:05')
         usage(4)
         replace(policy, json_bytes({'schema_version': 1, 'approvals': []}))
@@ -666,6 +666,13 @@ def test_metrics_cutoff_rollover_and_partial_append(job, monkeypatch):
         hours = report['promotion_by_field']['hours']
         assert hours['claims_assessed'] == hours['claims_eligible'] == 3
         assert hours['value_group_rejections'] == {}
+        assert report.pop('collection') == {'pages': 2, 'claims_new': 3, 'unverified_total': 2}
+        assert report.pop('promotion') == {'eligible': 3, 'candidates': 1, 'new_candidates_if_promoted': 0,
+                                           'facts': 1, 'policy_status': 'ok', 'approved_url_count': 1}
+        assert report.pop('model_usage') == {'deepseek_calls': 1, 'quota_stops': 0}
+        assert report.pop('publish_deploy') == {
+            'last_auto_publish_result': 'failed', 'last_auto_publish_at': at('20T23:17').isoformat(),
+            'last_successful_release_id': None, 'release_source': None, 'site_output_changed': None}
         assert report == {'date': '2026-11-20', 'seeds_total': 2, 'seeds_new': 1, 'targets': 1,
                           'reconfirm_attempted': 0, 'reconfirm_confirmed': 0, 'reconfirm_mismatch': 0,
                           'reconfirm_failed_by_reason': {},
@@ -676,7 +683,7 @@ def test_metrics_cutoff_rollover_and_partial_append(job, monkeypatch):
                           'claims_assessed_total': 3, 'claims_eligible_total': 3,
                           'new_candidates_if_promoted': 0, 'promotion_policy_absent': 0,
                           'promotion_by_field': report['promotion_by_field']}
-        line = json_bytes(report)
+        line = json_bytes(job.metrics._report(day, day))
         replace(job.metrics.journal, json_bytes({'offset': 0, 'line': line.decode(),
                                                  'prefix_sha256': hashlib.sha256(b'').hexdigest()}))
         replace(job.metrics.output, line[:37])
@@ -768,7 +775,7 @@ def test_metrics_recovers_all_observations_and_pending_lines(job, inventory, key
     if 'promotion_by_field' in inventory:
         observed['promotion_by_field'] = empty_diagnostics()
     replace(job.metrics._path(day), json_bytes(observed))
-    assert job.metrics._observation(day, day).keys() == inventory
+    assert job.metrics._observation(day, day)[1].keys() == inventory
     report = job.metrics._report(day, day)
     assert report.keys() == keys
     assert job.metrics._report(at('21T00:05').date(), day).keys() == keys
@@ -788,7 +795,7 @@ def test_metrics_recovers_all_observations_and_pending_lines(job, inventory, key
     job.clock.start = at('21T23:30')
     job.metrics.run()
     old, new = job.metrics.output.read_bytes().splitlines(keepends=True)
-    assert old == line and json.loads(new).keys() == KEYS
+    assert old == line and json.loads(new).keys() == SPLIT_KEYS
 
 
 def test_guarded_active_persists_only_validated_evidence_and_twin_holds_missing(job, monkeypatch):

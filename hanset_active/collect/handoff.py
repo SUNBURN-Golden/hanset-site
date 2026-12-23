@@ -1,4 +1,5 @@
 """Durable review-export handoff to the external operations publisher."""
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -140,34 +141,77 @@ class Outbox:
                 raise ValueError('request_conflict')
             sync_directory(self.requests)
 
+    def _receipt_event(self, path, start, cutoff, *, include_no_change=False):
+        row = read_json(path)
+        status = row['status']
+        if status == 'pending' or (status == 'no_change' and not include_no_change):
+            return None
+        # An invalid request has no validated identity to bind to an attempt.
+        if status == 'failed' and row.get('reason') == 'request_invalid':
+            return None
+        completed = timestamp(row.get('completed_at'))
+        recorded = timestamp(row.get('recorded_at'))
+        if (status not in TERMINAL | {'no_change'} or completed is None
+                or recorded is None or completed > recorded):
+            raise ValueError('receipt_invalid')
+        if not (start <= completed < cutoff and recorded < cutoff):
+            return None
+        request_id = row['request_id']
+        if not digest(request_id) or request_id != path.parent.name:
+            raise ValueError('receipt_invalid')
+        request = read_json(self.requests / (request_id + '.json'))
+        self.validate_request(request)
+        if (row['schema_version'] != VERSION or request['request_id'] != request_id
+                or row['generation_digest'] != request['generation_digest']):
+            raise ValueError('receipt_invalid')
+        attempt = None
+        if status in TERMINAL:
+            attempt = row['deployment_attempt_id']
+            if not isinstance(attempt, str) or not 0 < len(attempt) <= 200:
+                raise ValueError('receipt_invalid')
+        return attempt, status, completed
+
     def terminal_attempts(self, start, cutoff):
         """Read receipt records only. A missing or pending receipt has no count."""
         attempts = {}
         for path in sorted((self.receipts / start.astimezone(KST).date().isoformat()).glob('*/*.json')):
-            row = read_json(path)
-            status = row['status']
-            if status in ('pending', 'no_change'):
+            event = self._receipt_event(path, start, cutoff)
+            if event is None:
                 continue
-            # A malformed request has no validated identity to bind to an attempt.
-            if status == 'failed' and row.get('reason') == 'request_invalid':
-                continue
-            completed = timestamp(row.get('completed_at'))
-            recorded = timestamp(row.get('recorded_at'))
-            if status not in TERMINAL or completed is None or recorded is None or completed > recorded:
-                raise ValueError('receipt_invalid')
-            if not (start <= completed < cutoff and recorded < cutoff):
-                continue
-            request_id = row['request_id']
-            if not digest(request_id) or request_id != path.parent.name:
-                raise ValueError('receipt_invalid')
-            request = read_json(self.requests / (request_id + '.json'))
-            self.validate_request(request)
-            attempt_id = row['deployment_attempt_id']
-            if (row['schema_version'] != VERSION or request['request_id'] != request_id
-                    or row['generation_digest'] != request['generation_digest']
-                    or not isinstance(attempt_id, str) or not 0 < len(attempt_id) <= 200):
-                raise ValueError('receipt_invalid')
+            attempt_id, status, completed = event
             value = (status, completed)
             if attempts.setdefault(attempt_id, value) != value:
                 raise ValueError('receipt_conflict')
         return [status for status, _ in attempts.values()]
+
+    def latest_outcome(self, cutoff):
+        """Find the latest bound receipt, including earlier completion dates."""
+        for folder in sorted(self.receipts.glob('????-??-??'), reverse=True):
+            try:
+                start = datetime.strptime(folder.name, '%Y-%m-%d').replace(tzinfo=KST)
+            except ValueError:
+                continue
+            if start >= cutoff or folder.is_symlink():
+                continue
+            events = {}
+            for path in folder.glob('*/*.json'):
+                try:
+                    if path.parent.is_symlink():
+                        continue
+                    event = self._receipt_event(path, start, cutoff, include_no_change=True)
+                    if event is None:
+                        continue
+                    attempt, status, completed = event
+                    completed = completed.astimezone(KST)
+                    if completed.date() != start.date():
+                        continue
+                    key = attempt or path
+                    value = (completed, status)
+                    if events.setdefault(key, value) != value:
+                        events[key] = None  # conflicting historical evidence
+                except (*ERRORS, RecursionError, OverflowError):
+                    continue
+            latest = max(filter(None, events.values()), default=None)
+            if latest:
+                return latest
+        return None

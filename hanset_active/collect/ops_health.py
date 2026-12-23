@@ -208,24 +208,34 @@ def _receipts(outbox, release_id):
 def _release(outbox, rid, rm):
     if not digest(rid):
         raise ValueError
-    record = read_json(outbox.root / 'releases' / rid / 'release.json')
-    if record['schema_version'] != 1 or rm.digest(rm.canonical(record)) != rid:
+    path = outbox.root / 'releases' / rid / 'release.json'
+    if any(p.is_symlink() for p in path.parents):
         raise ValueError
-    return kst_timestamp(record['created_at']), rm.validate_manifest(record['manifest'])
+    record = read_json(path)
+    if (type(record['schema_version']) is not int or record['schema_version'] != 1
+            or rm.digest(rm.canonical(record)) != rid):
+        raise ValueError
+    manifest = rm.validate_manifest(record['manifest'])
+    if any(re.search(r'[\\\x00-\x1f]', name) for name in manifest['artifacts']):
+        raise ValueError
+    return kst_timestamp(record['created_at']), manifest
 
 
-def _pending(outbox, baseline, rm):
+def pending_state(outbox, baseline, rm):
     # Inspect the same release and confirmation binding as the publisher.
     # Never call its constructor, which creates operational directories.
     path = outbox.root / 'pending.json'
-    if not path.exists() and not path.is_symlink():
-        return {'state': 'absent'}
     try:
+        if any(p.is_symlink() for p in path.parents):
+            raise ValueError
+        if not path.exists() and not path.is_symlink():
+            return {'state': 'absent'}
         pending = read_json(path)
         rid, previous = pending['release_id'], pending['previous_id']
         phase, attempt = pending['phase'], pending['attempt']
         requests = pending['requests']
-        if (pending['schema_version'] != 1 or not digest(previous) or not digest(rid)
+        if (type(pending['schema_version']) is not int or pending['schema_version'] != 1
+                or not digest(previous) or not digest(rid)
                 or not re.fullmatch('[0-9a-f]{32}', attempt)
                 or phase not in ('waiting', 'confirmed', 'failed')
                 or not isinstance(requests, list) or not requests):
@@ -255,38 +265,63 @@ def _pending(outbox, baseline, rm):
         return {'state': 'invalid'}
 
 
-def deployments(root):
+def release_module():
     sys.path.insert(0, str(REPO_ROOT / 'site'))
     try:
         import release_manifest as rm
     finally:
         sys.path.pop(0)
+    return rm
+
+
+def managed_release(outbox, rm):
+    path = outbox.root / 'last-deployed.json'
+    if any(p.is_symlink() for p in path.parents):
+        raise ValueError
+    pointer = read_json(path)
+    rid = pointer['release_id']
+    if type(pointer['schema_version']) is not int or pointer['schema_version'] != 1 or not digest(rid):
+        raise ValueError
+    created, manifest = _release(outbox, rid, rm)
+    return rid, created, manifest
+
+
+def artifact_stamp(tag):
+    if not isinstance(tag, str) or not re.fullmatch(r'[0-9]{8}-[0-9]{6}', tag):
+        raise ValueError
+    return datetime.strptime(tag, '%Y%m%d-%H%M%S')
+
+
+def uploaded_static(root):
+    uploads = root / 'release-artifacts'
+    if uploads.is_symlink():
+        raise ValueError
+    pointer = Path(read(uploads / 'LAST_UPLOADED').decode().strip())
+    tag = pointer.parent.name
+    artifact_stamp(tag)
+    home = pointer / 'index.html'
+    if (pointer != uploads / tag / 'static' or any(p.is_symlink() for p in (pointer.parent, pointer, home))
+            or not home.is_file() or not home.stat().st_size):
+        raise ValueError
+    return pointer
+
+
+def deployments(root):
+    rm = release_module()
     outbox = Outbox(root)
     result = {'state': 'ok', 'pending_release': (outbox.root / 'pending.json').exists()}
     release_id = manifest = None
     try:
-        pointer = read_json(outbox.root / 'last-deployed.json')
-        rid = pointer['release_id']
-        if pointer['schema_version'] != 1 or not digest(rid):
-            raise ValueError
-        created, manifest = _release(outbox, rid, rm)
-        release_id = rid
+        release_id, created, manifest = managed_release(outbox, rm)
         result['baseline'] = {'state': 'verified', 'created_at': created.isoformat(),
                               'pages': manifest['page_count'], 'venues': manifest['venue_count']}
     except FileNotFoundError:
         result['baseline'] = {'state': 'missing'}
     except (*_ERRORS, rm.GateError):
         result['baseline'] = {'state': 'invalid'}
-    uploads = root / 'release-artifacts'
     try:
-        # Resolve only under the expected artifact root, never follow arbitrary pointers.
-        pointer = Path(read(uploads / 'LAST_UPLOADED').decode().strip())
-        tag = pointer.parent.name
-        if (not re.fullmatch(r'\d{8}-\d{6}', tag) or pointer != uploads / tag / 'static'
-                or any(p.is_symlink() for p in (uploads, pointer.parent, pointer))
-                or not (pointer / 'index.html').is_file()):
-            raise ValueError
-        result['artifact'] = {'state': 'present', 'stamp': datetime.strptime(tag, '%Y%m%d-%H%M%S').isoformat()}
+        pointer = uploaded_static(root)
+        result['artifact'] = {'state': 'present', 'stamp': artifact_stamp(pointer.parent.name).isoformat()}
         if manifest:
             files = manifest['artifacts']
             different = sum(1 for name, info in files.items() if not _matches(pointer, name, info, rm))
@@ -297,7 +332,7 @@ def deployments(root):
         result['artifact'] = {'state': 'missing'}
     except _ERRORS:
         result['artifact'] = {'state': 'invalid'}
-    result['pending'] = _pending(outbox, release_id, rm)
+    result['pending'] = pending_state(outbox, release_id, rm)
     result['automatic'] = _receipts(outbox, release_id)
     return result
 
