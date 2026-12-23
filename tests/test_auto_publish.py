@@ -151,7 +151,7 @@ def ops(tmp_path):
     put(root / 'data/pipeline/queue.json', {'stages': {'4_published_or_expired': {
         'excluded_declined_venues': [{'slug': 'runport-mapo', 'reason': 'Declined 2026-10-19'}],
     }}})
-    for name in ('site/build_site.py', 'site/verified.py', 'site/release_manifest.py',
+    for name in ('site/build_site.py', 'site/i18n.py', 'site/ko_copy.py', 'site/verified.py', 'site/release_manifest.py',
                  'site/release_artifact.py', 'scripts/release_contract.py'):
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
