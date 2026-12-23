@@ -23,7 +23,7 @@
       var value = params.get(key) || '';
       st[key] = choices[key].includes(value) ? value : '';
     });
-    view = params.get('view') === 'area' ? 'area' : 'list';
+    view = params.get('view') === 'map' || params.get('view') === 'area' ? 'map' : 'list';
     syncFields();
   }
   function syncFields() {
@@ -55,18 +55,24 @@
       apply(true);
     });
   });
+  function wideFinder() {
+    return !!(window.matchMedia && window.matchMedia('(min-width:980px)').matches);
+  }
   function setView(next, writeURL) {
-    view = next === 'area' ? 'area' : 'list';
-    var board = $('area-board');
-    if (board) board.hidden = view !== 'area';
+    view = next === 'map' ? 'map' : 'list';
+    var board = $('place-map');
+    var wide = wideFinder();
+    if (board) board.hidden = wide ? false : view !== 'map';
+    if (list) list.hidden = wide ? false : view === 'map';
     if ($('view-list')) $('view-list').setAttribute('aria-pressed', String(view === 'list'));
-    if ($('view-area')) $('view-area').setAttribute('aria-pressed', String(view === 'area'));
+    if ($('view-map')) $('view-map').setAttribute('aria-pressed', String(view === 'map'));
     if (writeURL) writeSearch();
   }
-  ['view-list', 'view-area'].forEach(function (id) {
+  ['view-list', 'view-map'].forEach(function (id) {
     if (!$(id)) return;
-    $(id).addEventListener('click', function () { setView(id === 'view-area' ? 'area' : 'list', true); });
+    $(id).addEventListener('click', function () { setView(id === 'view-map' ? 'map' : 'list', true); });
   });
+  if (window.addEventListener) window.addEventListener('resize', function () { setView(view, false); });
   ['all', 'seoul', 'busan', 'jeju', 'gyeonggi'].forEach(function (city) {
     var button = $('jump-' + city);
     if (!button) return;
@@ -78,7 +84,7 @@
   function writeSearch() {
     var params = new URLSearchParams();
     Object.keys(st).forEach(function (key) { if (st[key]) params.set(key, st[key]); });
-    if (view === 'area') params.set('view', 'area');
+    if (view === 'map') params.set('view', 'map');
     var search = params.toString();
     history.replaceState(null, '', location.pathname + (search ? '?' + search : '') + location.hash);
   }
