@@ -71,7 +71,8 @@ def schema_valid(page, route, urls):
     publisher = {'@type': 'Organization', 'name': site.BRAND_EN, 'url': site.SITE_URL + '/'}
     title, parent = page.one('h1'), None
     if route == '/':
-        node = {'@type': 'WebSite', 'name': site.BRAND_EN, 'url': url, 'publisher': publisher}
+        node = {'@type': 'WebSite', 'name': site.BRAND_EN, 'url': url,
+                'publisher': {**publisher, 'email': 'hanset@soulbound.co.kr'}}
     elif route == '/finder/':
         links = [f'{site.SITE_URL}/finder/{slug}/' for slug in page.cards]
         if len(set(links)) != len(links) or set(links) != {

@@ -592,13 +592,14 @@ DEFAULT_IMAGE = "/assets/img/og-image.png"
 
 
 def social_metadata(path, title, *, venue=None, article=None, listing=None):
-    """Only include fields visible to visitors. No source or contact records."""
+    """Only include public fields. Contact information is confined to the homepage publisher."""
     url = SITE_URL + path
     publisher = {"@type": "Organization", "name": BRAND_EN, "url": SITE_URL + "/"}
     image, alt = DEFAULT_IMAGE, "HANSET - hand-drawn floor plan of a CrossFit box"
     parent = None
     if path == "/":
-        item = {"@type": "WebSite", "name": BRAND_EN, "url": url, "publisher": publisher}
+        item = {"@type": "WebSite", "name": BRAND_EN, "url": url,
+                "publisher": {**publisher, "email": "hanset@soulbound.co.kr"}}
     elif listing is not None:
         item = {"@type": "ItemList", "url": url, "itemListElement": [
             {"@type": "ListItem", "position": i, "url": f'{SITE_URL}/finder/{v["slug"]}/'}
