@@ -283,6 +283,7 @@ def test_failing_gates_keep_previous_release(ops, failure, gate):
     assert calls(ops).count('deploy') == int(gate == 'deploy')
     assert not (ops[3].parent / 'live').exists()
     log = (ops[1] / 'publish/publish.log').read_text().splitlines()
+    assert log[-1].endswith(' operation=publish')
     assert len(log) == 2 and f'gate={gate}' in log[-1] and '+09:00 ' in log[-1]
 
 
@@ -335,6 +336,7 @@ def test_failed_readiness_invalidates_old_marker_and_preserves_state(ops):
     shutil.copytree(ops[3], different)
     (different / 'index.html').write_text('different artifact')
     assert run(ops, '--check-readiness', '--deployed-artifact', different).returncode == 1
+    assert (ops[1] / 'publish/publish.log').read_text().rstrip().endswith(' operation=admin')
     assert not ops[2].ready() and baseline(ops) == old
     assert [p.read_bytes() for p in paths] == old_bytes and not calls(ops)
     assert run(ops, '--check-readiness', '--deployed-artifact', different, '--rebaseline-baseline').returncode == 0

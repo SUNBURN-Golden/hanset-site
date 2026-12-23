@@ -824,7 +824,8 @@ def main(argv=None):
         gate, reason = 'publication', 'operation_failed'
     if publication is not None:
         try:
-            log(publication.logdir, gate, reason)
+            admin = args.check_readiness or args.recover or args.reconcile_live or args.reconcile_checkout or args.status
+            log(publication.logdir, gate, reason, ' operation=admin' if admin else ' operation=publish')
         except OSError:
             pass
     print(f'{gate} {reason}', file=sys.stderr)
