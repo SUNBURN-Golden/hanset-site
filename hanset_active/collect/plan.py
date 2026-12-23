@@ -37,6 +37,8 @@ INSTRUCTION = ('Rank only the supplied anonymous venue indices for evidence revi
                '{"order":[0,1]}. Include every supplied index exactly once, no other values.')
 DIGEST_RE = re.compile(r'[a-f0-9]{64}')
 DIAGNOSTIC_CODES = frozenset({
+    'published_mapping_invalid', 'published_inputs_unavailable', 'published_review_invalid',
+    'published_ambiguous', 'published_unapproved',
     'active_db_missing', 'active_db_unreadable', 'watchlist_missing', 'watchlist_invalid',
     'watchlist_excluded', 'stale_gap_state', 'targets_missing', 'targets_empty', 'targets_invalid',
     'plan_invalid', 'plan_symlink', 'targets_changed', 'removed_targets', 'unplanned_targets',
@@ -190,7 +192,9 @@ def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bo
     Planning may fall back to manual input on a DB failure. Change detection
     must inspect db_status and defer instead of retiring derived authorization.
     """
+    from . import published_priority
     notes, disabled = Counter(), []
+    published = published_priority.load(settings, now.date(), notes)
     manual, status = load_targets(settings.data_dir / 'web_targets.json',
                                   testing=testing, disabled=disabled)
     watchlist = _watchlist(settings, notes) if include_watchlist else []
@@ -235,11 +239,13 @@ def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bo
                 gaps = {r['field'] for r in db.execute(
                     "SELECT field FROM gaps WHERE venue_id=? AND state IN ('open','conflict')",
                     (venue['venue_id'],))} & set(KEY_FIELDS)
-                if not gaps:
+                gap = published.get(identity(venue))
+                priority = gap and not gap.hold
+                if not priority and not gaps:
                     continue
                 projected = project_needs(db, venue['venue_id'], now=now)
                 # Missing unrelated fields must not revive stale-satisfied gaps.
-                if not gaps.intersection(f['field_id'] for f in projected['fields']):
+                if not priority and not gaps.intersection(f['field_id'] for f in projected['fields']):
                     continue
                 target = derive_target(venue, ownership[2][venue['venue_id']], notes,
                                        seeds=seeds_by_identity.get(identity(venue), ()))
@@ -256,19 +262,26 @@ def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bo
             safe = [t for t in authorization if _ident(t)]
             notes['unsafe_identity_skipped'] += len(authorization) - len(safe)
             authorization = safe
-            notes['derived_truncated'] += max(0, len(authorization) - MAX_TARGETS)
-            targets = authorization[:MAX_TARGETS]
-        materialized = _snapshot_rows(db, targets, watchlist, now=now,
-                                      ownership=[venues, aliases, seed_id, seeds, seed_domains])
         recorded_venues = [
             {**venue, 'first_party_urls': tuple(sorted(recorded_official_urls.get(identity(venue), ())))}
             for venue in venues
         ]
+        restrictions = published_priority.authorize(settings, now.date(), published, authorization,
+                                                     recorded_venues, notes)
+        # Keep held sources in reconciliation, but reserve plan slots for usable targets.
+        ordered = [t for t in authorization
+                   if (gap := restrictions.get(identity(t))) is None or gap.urls]
+        ordered.sort(key=lambda t: published_priority.tier(t, restrictions))
+        notes['derived_truncated'] += max(0, len(ordered) - MAX_TARGETS)
+        targets = ordered[:MAX_TARGETS]
+        materialized = _snapshot_rows(db, targets, watchlist, now=now,
+                                      ownership=[venues, aliases, seed_id, seeds, seed_domains])
     except (OSError, sqlite3.Error, ValueError, TypeError, RecursionError, CollectError):
         # Discard all partial authorization and ownership on failure.
         db_status = 'missing' if not (settings.active_dir / 'active.sqlite3').is_file() else 'unreadable'
-        notes = Counter({k: v for k, v in notes.items() if k.startswith('watchlist_')})
+        notes = Counter({k: v for k, v in notes.items() if k.startswith(('watchlist_', 'published_'))})
         notes['active_db_' + db_status] += 1
+        restrictions = published  # No ownership proof during manual recovery.
         authorization = manual
         recorded_venues = []
         targets = manual[:MAX_TARGETS]
@@ -279,7 +292,7 @@ def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bo
     notes.update(snapshot_notes)
     return {'targets': targets, 'authorization': authorization, 'targets_status': status, 'db_status': db_status,
             'disabled': disabled, 'watchlist': watchlist, 'snapshot': (rows, fingerprint, notes),
-            'recorded_venues': recorded_venues}
+            'recorded_venues': recorded_venues, 'published_gaps': restrictions}
 
 
 class Ranker(Protocol):

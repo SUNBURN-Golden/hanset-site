@@ -10,7 +10,7 @@ from hanset_active.db import deterministic_id
 from hanset_active.util.timeutil import kst_now
 from hanset_active.util.urls import is_excluded, registrable_domain
 
-from . import CollectError, ModelInvalid, runtime, store
+from . import CollectError, ModelInvalid, published_priority, runtime, store
 from .change_feeds import _mapping
 from .config import domain_allowed, reconfirm_limits
 from .deepseek import Policy, model_only
@@ -50,13 +50,14 @@ def excluded(url):
     return is_naver(url) or registrable_domain(url) in ('instagram.com', 'instagr.am')
 
 
-def candidates(db, ledger, grants, targets, jobs, waiting, clock, priority):
+def candidates(db, ledger, grants, targets, jobs, waiting, clock, priority, gaps):
     roots = defaultdict(list)
     for job in jobs:
         if job['dispatchable'] and not excluded(job['url']):
             roots[job['requested_url'], job['venue_id'], job['venue_key']].append(job)
     selected = []
-    rows = [dict(row) for row in store.reconfirm_candidates(db, grants.scope, kst_now(clock))]
+    rows = [dict(row) for row in store.reconfirm_candidates(db, grants.scope, kst_now(clock))
+            if row['requested_url'] and row['source_url'] and row['final_url']]
     for row in rows:
         row['source_authorization'] = json.loads(row['authorization_json']) if row['authorization_json'] else None
     revalidate_bindings(rows, targets, testing=grants.testing)
@@ -66,8 +67,11 @@ def candidates(db, ledger, grants, targets, jobs, waiting, clock, priority):
         url, parent = row['requested_url'], row['parent_url']
         venue = row['venue_id'], row['venue_key']
         if (not _identity(row) or venue in ambiguous or row.get('binding_current') == 0
-                or not url or not row['final_url'] or (url, *venue) in waiting
+                or (url, *venue) in waiting
                 or excluded(url) or excluded(row['final_url']) or runtime.retry_hold(ledger, row, clock)):
+            continue
+        if venue in gaps and not all(published_priority.allowed(row, destination, gaps)
+                                     for destination in (url, row['source_url'], row['final_url'])):
             continue
         for job in roots[parent or url, *venue]:
             if not grants._matches(row, job) or is_excluded(job['name'], url, row['final_url']):
@@ -82,7 +86,8 @@ def candidates(db, ledger, grants, targets, jobs, waiting, clock, priority):
                     canonical_requested_url(job['url'], testing=grants.testing,
                                             identity_mode=row['identity_mode']) != url):
                 continue
-            rank = (venue not in priority, row['field'] not in PRIORITY, row['started_at'] or '', row['claim_id'])
+            rank = (published_priority.tier(row, gaps), venue not in priority,
+                    row['field'] not in PRIORITY, row['started_at'] or '', row['claim_id'])
             selected.append((rank, {**row, 'job': job}))
             break
     return (claim for _, claim in sorted(selected, key=lambda item: item[0]))
@@ -193,7 +198,7 @@ def retry(db, claim, reason, now):
     return now.replace(year=9999, month=12, day=31)
 
 
-def run(db, ledger, grants, targets, jobs, waiting, directory, clock, router, fetch, answers):
+def run(db, ledger, grants, targets, jobs, waiting, directory, clock, router, fetch, answers, gaps):
     cap, daily, size = reconfirm_limits()
     run_id, provider = uuid4().hex, model_only()
     summary = {}
@@ -211,7 +216,7 @@ def run(db, ledger, grants, targets, jobs, waiting, directory, clock, router, fe
         priority = set()
     if not priority:
         summary['mapping_unavailable'] = True
-    queue = candidates(db, ledger, grants, targets, jobs, waiting, clock, priority)
+    queue = candidates(db, ledger, grants, targets, jobs, waiting, clock, priority, gaps)
     evidence = {}
     while cap:
         reserved = store.reserve_reconfirm(db, queue, run_id, kst_now(clock), min(size, cap), daily)

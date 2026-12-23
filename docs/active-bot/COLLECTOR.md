@@ -383,8 +383,8 @@ After URL safety, block holds, and same-day completion checks, web execution
 uses observations from the past seven days to defer canonical requested URLs
 with `duplicate`, `empty_extraction`, or `applied` with a hash matching an
 applied web receipt for that URL. At seven days the URL returns to normal
-priority. Initial jobs keep their planner order within each queue. The normal
-queue drains first and deferred jobs then fetch under the same guards.
+priority. Within each Finder tier, normal jobs run before deferred jobs.
+Seed rotation uses the history for that tier. All queues use the same guards.
 
 Fresh link candidates get first choice of each venue's two subpage slots.
 Within each group the original link ranking applies. Fresh children follow
@@ -473,8 +473,27 @@ portal, map, directory and OTA URLs are fetch targets with third-party
 supply internal evidence. Listing still requires the venue's consent.
 Discovery and collection write internal state.
 
-The planner records up to 100 targets. Fetch execution rotates and drains
-the full current authorization set. Change detection sees that same set.
+The planner selects up to 100 targets. Before that limit, an explicit
+`site_slug_map.json` match to a published Finder venue can add a target even
+without an active gap. Only mapped gaps with a currently approved official
+URL take a planning slot. Venues missing both a publishable price and regular
+Sunday status go first, then venues missing either. A verified regular Sunday
+closure counts as known. Age alone does not change the tier.
+
+Default web runs reapply these tiers after daily plan replay. For mapped gaps
+the collector requires an exact, current, reviewed web approval in the
+promotion policy and verified venue ownership. Same-operator booking pages
+and facility-specific public agency sources use the existing ownership and
+evidence checks. Each redirect and historical claim must pass the same URL
+restriction. Approved subpages run as explicit targets. There is no search
+fallback. Ambiguous mappings and unapproved sources are held. If Finder
+inputs or active ownership records become unavailable, known affected targets
+stay on hold. Run `python3 -m hanset_active collect gaps --published --json`
+to check coverage and blocking reasons.
+
+Execution considers the full current authorization set, including targets
+outside the plan. Filtering requests leaves that set intact for receipt
+reconciliation and change detection.
 A plan over 512 KB fails as `plan_invalid`.
 See [GAP_PRIORITY.md](GAP_PRIORITY.md) for ownership/seed ties, identity
 resolution, count-only diagnostics, snapshot reuse and DB failure semantics.

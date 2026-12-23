@@ -25,6 +25,7 @@ from .targets import source_authorization
 _SHARED = re.compile(
     r'(?:^|[.-])(?:airbnb|agoda|expedia|hotels\w*|travelmyth|tripadvisor|'
     r'kayak|trip|trivago|klook|yanolja|goodchoice|myrealtrip|traveloka|'
+    r'visitseoul|visitkorea|tourism|touristinfo|tourportal|'
     r'obud|saunaasia|findmy\w*|hyresult\w*|hyrox\w*|roxskin|daangn|coupang|'
     r'gmarket|carrot|tavily|wikipedia|wikimedia|namu|reddit|threads|twitter|'
     r'x|tiktok|linkedin|facebook|youtube|instagram|naver|pstatic|daum|kakao|'

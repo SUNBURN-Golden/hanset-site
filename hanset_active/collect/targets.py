@@ -548,19 +548,24 @@ def target_jobs(target, urls, *, testing, search_lead=False, dispatchable=True):
         }
 
 
-def resolve_jobs(targets, *, search, db, clock, testing, lead_cache=None):
+def resolve_jobs(targets, *, search, db, clock, testing, lead_cache=None, no_search=()):
     """Emit each current grant before the fetch queue deduplicates by URL."""
     jobs, notes = [], []
     for target in targets:
         jobs.extend(target_jobs(target, target['urls'], testing=testing))
+        # Retain cached grants for reconciliation without dispatching a search.
+        restricted = (target['venue_id'], target['venue_key']) in no_search
         for spec, domains in search_specs(target):
             grant_target = {**target, 'domains': domains}
             key = search_grant(grant_target, spec)
-            urls, reason = _resolve_leads(grant_target, spec, search, db, clock, testing=testing)
+            if restricted:
+                urls, reason = None, 'published_search_held'
+            else:
+                urls, reason = _resolve_leads(grant_target, spec, search, db, clock, testing=testing)
             if lead_cache is not None:
                 urls = lead_cache(key, urls)
             accepted = [url for url in (urls or ()) if fetch_url_allowed(url, domains, testing=testing)]
-            dispatchable = db is not None and search is not None
+            dispatchable = not restricted and db is not None and search is not None
             jobs.extend(target_jobs(grant_target, accepted, testing=testing, search_lead=True,
                                     dispatchable=dispatchable))
             if not accepted or not dispatchable or reason == 'unsafe_url_skipped':
