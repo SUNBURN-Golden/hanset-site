@@ -391,14 +391,21 @@ class ReleaseLeakTests(unittest.TestCase):
         self.assertEqual(1, result.stdout.count('skipping font subsetting'))
         out = self.out
         excalifont = '/assets/fonts/Excalifont/Excalifont-Regular.woff2'
-        gaegu = '/assets/fonts/Gaegu/Gaegu-Regular.woff2'
+        anton = '/assets/fonts/Anton/Anton-Regular.woff2'
+        local_fonts = [
+            excalifont,
+            '/assets/fonts/Gaegu/Gaegu-Regular.woff2',
+            anton,
+            '/assets/fonts/Archivo/Archivo-Variable.woff2',
+            '/assets/fonts/CaveatBrush/CaveatBrush-Regular.woff2',
+        ]
         self.assertEqual([], list((out / 'assets/fonts').glob('Pretendard-*')))
         css = out / 'assets/css/site.css'
         css_text = css.read_text(encoding='utf-8')
         font_urls = re.findall(r'url\(\s*["\']?([^\s"\')]+)', '\n'.join(
             re.findall(r'@font-face\s*\{([^}]+)\}', css_text)
         ))
-        self.assertCountEqual([excalifont, gaegu], [
+        self.assertCountEqual(local_fonts, [
             self.assert_local_font(B.SITE_URL + '/assets/css/site.css', href) for href in font_urls
         ])
         css_hash = md5(css.read_bytes()).hexdigest()[:8]
@@ -437,7 +444,7 @@ class ReleaseLeakTests(unittest.TestCase):
                         stylesheets.append(link['href'])
                 if stylesheets:
                     self.assertEqual([f'/assets/css/site.css?v={css_hash}'], stylesheets)
-                    self.assertEqual([excalifont], font_preloads)
+                    self.assertEqual([anton, excalifont], font_preloads)
                 else:
                     self.assertFalse(font_preloads)
         self.assertIn(f'/assets/css/site.css?v={css_hash}', home)

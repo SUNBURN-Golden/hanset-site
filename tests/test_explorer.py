@@ -41,7 +41,7 @@ class Explorer(unittest.TestCase):
         home, finder = (self.site.pages[p] for p in ('/', '/finder/'))
         self.assertNotIn('<form class="filters"', home)
         self.assertNotIn('class="illrow', home)
-        self.assertIn('HANSET, Sweat on Korea', home)
+        self.assertIn('SWEAT ON KOREA', home)
         self.assertIn('/assets/js/search.js?v=', home)
         positions = [finder.index(token) for token in (
             '<form class="filters"', 'id="f-count"', 'id="finder-list"')]
@@ -62,15 +62,22 @@ class Explorer(unittest.TestCase):
         for token in ('data-seg="city"', 'data-seg="type"', 'id="f-q"'):
             self.assertIn(token, basic)
 
-    def test_no_map_markup_or_view_toggle_on_any_page(self):
-        for path, page in self.site.pages.items():
+    def test_finder_has_list_map_pins_and_sheet(self):
+        page = self.site.pages['/finder/']
+        self.assertIn('id="view-list"', page)
+        self.assertIn('id="view-map"', page)
+        self.assertIn('id="place-map"', page)
+        self.assertIn('id="place-sheet"', page)
+        self.assertEqual(page.count('class="place-pin"'), len(self.venues))
+        self.assertEqual(page.count('data-sheet='), len(self.venues))
+        self.assertIn('/assets/js/finder-map.js?v=', page)
+        self.assertIn('Pins follow the published city and district.', page)
+        for path, other in self.site.pages.items():
+            if path == '/finder/':
+                continue
             with self.subTest(path=path):
-                for token in ('venue-map', 'district-map', 'data-map-city', 'data-pin=',
-                              'map-legend', 'map-selection', 'map-preview', 'map-heading',
-                              'map-view', 'map-tabs', 'map-zone', 'selected-venue',
-                              'Explore the map', 'Select a pin', 'Schematic map',
-                              'Map/List', 'data-view=', 'view-toggle', '<template id="preview-'):
-                    self.assertNotIn(token, page)
+                self.assertNotIn('id="place-map"', other)
+                self.assertNotIn('class="place-pin"', other)
 
     def test_all_regional_venues_remain_in_the_list_once(self):
         for path in ('/finder/',):
@@ -91,11 +98,11 @@ class Explorer(unittest.TestCase):
             self.assertEqual([a['data-v'] for tag, a in Elements(group).elements if tag == 'button'],
                              ['', 'seoul', 'busan', 'jeju', 'gyeonggi'])
 
-    def test_css_removes_map_styles_and_compacts_mobile_hero(self):
+    def test_css_keeps_map_styles_and_compacts_mobile_hero(self):
         css = (ROOT / 'site/static/css/site.css').read_text()
-        for token in ('.map-', '#map-', '.venue-map', '.district-map', '.legend-pin',
-                      '.pin-', '.river-label', '.selected-venue'):
-            self.assertNotIn(token, css)
+        self.assertIn('.place-map', css)
+        self.assertIn('.place-pin', css)
+        self.assertIn('.place-sheet', css)
         self.assertIn('[hidden]{display:none!important}', css)
         self.assertIn('.home-search h1{font-size:40px;', css)
         self.assertIn('.search-form input{', css)

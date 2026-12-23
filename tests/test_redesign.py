@@ -70,7 +70,8 @@ def test_home_search_switch_illustrations_and_contact(inventory):
     _, _, site = inventory
     page = site.pages['/']
     tags = Tags(page).tags
-    assert page.count('<h1>HANSET, Sweat on Korea</h1>') == 1
+    assert page.count('<h1>SWEAT ON KOREA</h1>') == 1
+    assert 'find your pace' in page
     inputs = [attrs for tag, attrs in tags if tag == 'input']
     assert len(inputs) == 1
     assert inputs[0]['placeholder'] == 'Where do you want to sweat in Korea?'
