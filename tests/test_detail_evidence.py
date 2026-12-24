@@ -592,7 +592,10 @@ def test_headline_date_and_evidence_are_independent_of_an_equal_reply_rate(load_
     html = B.price_html(v, today)
     assert 'Guest discount rate:</strong> Not confirmed yet' in html
     assert 'Venue reply' not in html
-    assert 'data-price="1"' in B.venue_card(v, today)
+    card = B.venue_card(v, today)
+    assert 'data-price="1"' in card
+    evidence = card.split('class="price-evidence">')[1].split('</p>')[0]
+    assert f'Checked {checked}' in evidence and (B.OUTDATED in evidence) == (age > 90)
 
 
 @pytest.mark.parametrize('terms,csv_fields', [
@@ -939,3 +942,30 @@ def test_reply_price_terms_stay_pending_at_any_age(venues, age):
     html = B.price_html(v, today)
     assert B.UNKNOWN in html and '₩79,000' not in html
     assert checked.isoformat() not in html and B.OUTDATED not in html
+
+
+@pytest.mark.parametrize('override', [
+    {}, {'checked_on': 'invalid'}, {'checked_on': '2026-11-04'},
+    {'source_kind': 'venue_reply'}, {'source_kind': 'third_party', 'source_url': 'https://blog.example.org/rates'},
+    {'source_url': 'invalid'}, {'value': 'Adult ₩56,000'},
+])
+def test_compact_price_field_source_and_detail_parity(load_price_case, override):
+    today = dt.date(2026, 11, 3)
+    field = dict(value='Adult ₩55,000', source_kind='official_page',
+                 source_url='https://example.org/rates?a=1&b=2', checked_on='2026-10-24') | override
+    v = load_price_case('grand-josun-busan', [('Price', 'Adult {price}')], today,
+                        last_verified='2026-10-24', field_evidence={'Price': field})
+    card = B.venue_card(v, today)
+    numeric = numeric_price_part(v, today)
+    venue = card.split('class="card-evidence">')[1].split('</p>')[0]
+    assert f'href="{B.E(v["source"])}"' in venue
+    assert f'data-price="{int(not override)}"' in card
+    for markup in (card, B.mini_card(v, today), B.place_sheet([v], today), B.fact_strip(v, today)):
+        link = f'href="{B.E(field["source_url"])}"'
+        if override:
+            assert not numeric and link not in markup
+            assert 'price-short' not in markup and 'price-evidence' not in markup
+        else:
+            evidence = markup.split('class="price-evidence">')[1].split('</p>')[0]
+            assert link in evidence and link in numeric and link not in venue
+            assert 'Checked 2026.10.24' in evidence

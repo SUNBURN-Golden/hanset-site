@@ -610,3 +610,27 @@ class NoMapHelpers(unittest.TestCase):
                      'pin_glyph', 'city_tabs'):
             self.assertFalse(hasattr(B, name), name)
         self.assertFalse(any(name.startswith('MAP_') for name in vars(B)))
+
+
+@pytest.mark.parametrize('lang', ['en', 'ko'])
+def test_compact_plan_and_stale_price_in_finder_and_preview(monkeypatch, lang):
+    today = dt.date(2026, 11, 3)
+    v = next(v for v in B.load(today)[0] if v['slug'] == 'grand-josun-busan')
+    monkeypatch.setattr(B.LC, 'LANG', lang)
+    v = B.localize_venues([v])[0]
+    v['price_label'] = 'Plan "A" & <B>'
+    v['c']['price_hours_evidence'] = {
+        'Price': dict(value=v['price_term'], source_kind='official_page',
+                      source_url='https://example.org/rates', checked_on='2026-07-01')
+    }
+    card = B.venue_card(v, today, preview=True)
+    assert 'data-price="1"' in card
+    full = B.E(f'{v["price_label"]} {v["price"]}')
+    for markup in (card, B.place_sheet([v], today), B.fact_strip(v, today), B.mini_card(v, today)):
+        assert f'class="price-short" title="{full}"' in markup
+        assert '<span aria-hidden="true">₩55,000~</span>' in markup
+        assert f'<span class="vh">{full}</span>' in markup
+        evidence = markup.split('class="price-evidence">')[1].split('</p>')[0]
+        assert f'<b>{B.shown("Price")}</b>' in evidence
+        assert ('오래됨' if lang == 'ko' else 'Outdated') in evidence
+        assert 'href="https://example.org/rates"' in evidence
