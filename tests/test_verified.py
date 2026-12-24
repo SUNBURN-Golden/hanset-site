@@ -3,6 +3,7 @@ import datetime as dt, json, sys, tempfile, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "site"))
 import verified as VF
+import build_site as B
 
 TODAY = dt.date(2026, 10, 21)
 # Phone/email fixtures are assembled at runtime so no phone number or address literal sits in the repo (AGENTS.md rule 1).
@@ -64,6 +65,32 @@ class Loading(unittest.TestCase):
             p.write_text(json.dumps({"version": 1, "updated": "2026-10-21", "events": [
                 ev(id="b", start="2026-12-01", end=None), ev(id="a"), ev(id="old", start="2026-01-01", end=None), ev(id="bad", official_url="http://x")]}))
             self.assertEqual([e["id"] for e in VF.load_events(p, TODAY)], ["a", "b"])
+    def test_validated_calendar_inventory(self):
+        rows = [ev(id="single", end=None, source_url="https://example.org/directory"),
+                ev(id="ongoing", start="2026-10-20", end=str(TODAY)),
+                ev(id="winter", start="2026-12-31", end="2027-01-02"),
+                ev(id="ended", start="2026-10-20", end=None),
+                ev(id="invalid", source_url="http://example.org"), ev(id="sample", example=True),
+                ev(id="duplicate"), ev(id="duplicate", source_url="https://example.org/second"),
+                ev(id="disputed"), ev(id="disputed", start="2026-11-14")]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "events.json"
+            path.write_text(json.dumps({"version": 1, "events": rows}))
+            validated = VF.load_events(path, TODAY)
+        self.assertEqual(len(validated), 7)
+        result = B.reconcile_events([], validated, TODAY)
+        self.assertEqual(result, B.reconcile_events([], reversed(validated), TODAY))
+        self.assertEqual([e["slug"] for e in result.calendar], ["ongoing", "duplicate", "single", "winter"])
+        self.assertEqual(result.feed_only, result.calendar)
+        self.assertEqual(len(result.warnings), 1)
+        self.assertIn("disputed", result.warnings[0])
+        _, duplicate, single, winter = result.calendar
+        self.assertEqual(len(duplicate["schedule_sources"]), 1)
+        self.assertEqual(single["start"], single["end"])
+        self.assertEqual(single["url"], EV["official_url"])
+        self.assertEqual(single["source_url"], rows[0]["source_url"])
+        self.assertEqual(winter["end"], dt.date(2027, 1, 2))
+
     def test_repo_files_valid(self):
         root = Path(__file__).resolve().parents[1] / "data/verified"
         for name, key in (("events.json", "events"), ("creators.json", "creators")):

@@ -343,6 +343,10 @@ def test_injected_far_future_and_cross_year_dates_control_events(inventory):
         expected = {e['slug'] for e in events if e['end'] >= today}
         assert set(re.findall(r'UID:([^@]+)@hanset', calendar)) == expected
         assert {e['slug'] for e in events if f'id="{e["slug"]}"' in html} == expected
+        if today > feed['end']:
+            assert 'class="vmon"' not in html
+            assert 'data-events-empty>' in html
+            continue
         month = re.search(r'<span class="vmon">(.*?)</span>', html)[1]
         assert month == ('Jan 2041' if today.year == 2040 else 'Jan')
 
