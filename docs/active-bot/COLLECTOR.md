@@ -762,9 +762,15 @@ python3 -m hanset_active collect policy propose --out /tmp/hanset-policy-draft.j
 python3 -m hanset_active collect backfill --dry-run
 ```
 
-The proposer drafts unreviewed rows from enabled first-party targets at a new
-external path. The operator reviews domain boundaries and origin groups before
-setting approval dates. Backfill uses read-only, in-memory snapshots of both
+The offline proposer checks enabled URLs for registered venues. It rejects
+listing titles and shared platforms, requires a distinctive name match for
+roots and prefers authorized detail pages with recent direct evidence.
+`proposed_approvals` counts approval rows only. At zero, check the new external
+output path for a private review-only draft. If there are no reportable rows,
+no file is created. See [review reasons](POLICY_AUDIT.md). The operator must
+review domain boundaries and origin groups and install policy separately.
+
+Backfill uses read-only, in-memory snapshots of both
 databases and reports candidate counts, conflicts, qualified internal facts,
 and exclusions under the current automatic policy and target inventory.
 Event dates await the operator-managed event and edition registry.

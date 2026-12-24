@@ -20,9 +20,18 @@ SHARED = re.compile(
     r'listings?|directories|directory|reviews?|portal|marketplace|aggregator|ota)(?:[.-]|$)')
 
 
-def excluded_host(host):
+# Match these families only at the registrable boundary. A venue may run
+# its own booking subdomain. Short links without a brand label need exact domains.
+_PLATFORM_LABELS = frozenset({
+    'booking', 'feverup', 'hotelincn', 'interpark', 'interparktriple', 'kkday',
+    'yeogi', 'tmon', 'wemakeprice', 'yelp', 'openstreetmap',
+})
+
+
+def excluded_host(host, *, profile=None):
     """One-way veto only. A passing host is never proof of ownership."""
     host = host.lower().rstrip('.')
     return (not domain_host(host) or bool(SHARED.search(host))
-            or registrable_domain(host).startswith('booking.')
-            or not official_site('https://' + host))
+            or registrable_domain(host).partition('.')[0] in _PLATFORM_LABELS
+            or host == 'kko.to' or host.endswith('.kko.to')
+            or not official_site('https://' + host, profile=profile))

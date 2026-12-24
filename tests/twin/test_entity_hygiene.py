@@ -8,9 +8,19 @@ from tests.twin.test_twin import env  # noqa: F401
 
 
 @pytest.mark.parametrize('host', [
+    'feverup.com', 'www.feverup.com', 'm.feverup.com', 'hotelincn.com', 'interpark.com',
+    'interparktriple.com', 'ticket.interpark.com', 'tickets.interpark.com', 'booking.com',
+    'agoda.com', 'trip.com', 'klook.com', 'kkday.com', 'expedia.com', 'expedia.co.kr',
+    'hotels.com', 'yanolja.com', 'yanolja.co.kr', 'goodchoice.kr', 'yeogi.com', 'tmon.co.kr',
+    'wemakeprice.com', 'tripadvisor.com', 'tripadvisor.co.kr', 'www.tripadvisor.co.kr',
+    'tripadvisor.co.uk', 'www.tripadvisor.co.uk', 'travelmyth.com', 'yelp.com', 'trivago.com',
+    'kayak.com', 'airbnb.com', 'airbnb.co.kr', 'booking.naver.com', 'BOOKING.NAVER.COM.',
+    'place.naver.com', 'm.place.naver.com', 'map.naver.com', 'naver.me', 'map.kakao.com',
+    'place.map.kakao.com', 'kko.to', 'maps.google.com', 'maps.google.co.kr', 'google.com',
+    'google.co.kr', 'goo.gl', 'maps.app.goo.gl', 'g.page', 'openstreetmap.org', 'FEVERUP.COM.',
     'example-ota.com', 'sub.airbnb.com.br', 'travelmyth.co.za', 'cdn.example.com',
     'maps.googleapis.com', 'en.wikipedia.org', 'instagram.com', 'gwangjunewsgic.com',
-    'hyroxbenelux.com', 'naver.com', 'tavily.com', 'trip.com', 'findmynextrace.com',
+    'hyroxbenelux.com', 'naver.com', 'tavily.com', 'findmynextrace.com',
     'co.kr', 'co.id', 'com.br', 'com.vn', 'co.za', 'com.au', '127.0.0.1', '[::1]',
     'localhost', 'bad..host', 'bad-.example', 'invalid.example:bad', 'file:///tmp',
 ])

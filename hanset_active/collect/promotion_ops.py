@@ -14,7 +14,7 @@ from .ground import offline_diagnostics
 from .plan import assemble_targets, identity
 from .private_io import json_bytes
 from .promotion import assess
-from .promotion_policy import MAX_APPROVALS, MAX_POLICY_BYTES, configured_policy, load_policy, source_identity
+from .promotion_policy import MAX_APPROVALS, MAX_POLICY_BYTES, configured_policy, load_policy
 from .store import candidate_changed, connect_readonly, read_claims, stored_candidates
 from .targets import eligible_jobs, resolve_jobs
 from .web_grants import WebGrants
@@ -157,37 +157,56 @@ def _write_draft(path, data):
             raise
 
 
+def _proposal_rows(review, targets):
+    from .official_review import ProposalDecision
+
+    rows = {}
+    for target in targets:
+        key = identity(target)
+        for url in target['official_urls']:
+            decision = review.proposal(target, url)
+            if decision is None:
+                continue
+            candidate = (*key, decision.source)
+            previous = rows.get(candidate)
+            if previous is None or decision.priority < previous.priority:
+                rows[candidate] = decision
+
+    # Evidence selects among authorized URLs and never adds a new candidate.
+    preferred = {(vid, key, registrable_domain(url)) for (vid, key, url), decision in rows.items()
+                 if decision.code == 'direct_claim_page'}
+    approvals, reviews, skipped = [], [], []
+    for (vid, key, url), decision in sorted(rows.items()):
+        if not decision.reportable:
+            continue
+        domain = registrable_domain(url)
+        if decision.code == 'official_homepage' and (vid, key, domain) in preferred:
+            decision = ProposalDecision(url, 'prefer_claim_page', decision.direct)
+        metadata = {'venue_name': review.venues[vid, key]['name'],
+                    'reason_code': decision.code, 'reason': decision.reason}
+        if not decision.eligible:
+            skipped.append({**metadata, 'approval_index': None, 'decision': 'skipped',
+                            'venue_key': key, 'source_url': url})
+            continue
+        reviews.append({**metadata, 'approval_index': len(approvals), 'decision': 'proposed'})
+        approvals.append({'venue_id': vid, 'venue_key': key, 'source_url': url,
+                          'source_kind': 'web', 'registrable_domain': domain, 'document_origin_group': domain,
+                          'domain_boundary_reviewed': False, 'approved_at': ''})
+    return approvals, reviews + skipped
+
+
 @offline_diagnostics()
 def run_policy_propose(settings, *, out, clock=None):
     """Draft exact first-party approvals for operator review."""
     try:
         path = _draft_path(settings, out)
-        from .official_review import OfficialReview, public_evidence
+        from .official_review import OfficialReview, proposal_evidence
         now = kst_now(clock or Clock())
         inventory = current_inventory(settings, now=now, bounded=True)
         targets = inventory['authorization']
-        review = OfficialReview(inventory, claims=public_evidence(settings, targets), now=now)
-        rows = {}
-        for target in targets:
-            key = identity(target)
-            venue = review.venues.get(key)
-            if venue is None:
-                continue
-            for url in target['official_urls']:
-                reason = review.reason(target, url)
-                if reason:
-                    source = source_identity(url, 'web')
-                    rows[(*key, source)] = (venue['name'], reason)
-        # Preserve the exact v1 row schema. Review metadata stays separate,
-        # so even filling approval dates cannot make this draft installable.
-        approvals, reviews = [], []
-        for (vid, key, url), (name, reason) in sorted(rows.items()):
-            domain = registrable_domain(url)
-            reviews.append({'approval_index': len(approvals), 'venue_name': name, 'reason': reason})
-            approvals.append({'venue_id': vid, 'venue_key': key, 'source_url': url,
-                              'source_kind': 'web', 'registrable_domain': domain, 'document_origin_group': domain,
-                              'domain_boundary_reviewed': False, 'approved_at': ''})
-        if approvals:
+        review = OfficialReview(inventory, claims=proposal_evidence(settings), now=now, proposal=True)
+        approvals, reviews = _proposal_rows(review, targets)
+        if reviews:
             data = json_bytes({'schema_version': 1, 'approvals': approvals, 'reviews': reviews})
             if len(approvals) > MAX_APPROVALS or len(data) > MAX_POLICY_BYTES:
                 raise CollectError('promotion_draft_too_large')

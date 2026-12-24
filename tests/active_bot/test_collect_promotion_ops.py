@@ -753,3 +753,161 @@ def test_ranking_aggregates_fields_and_preserves_all_reasons():
     assert ranked[0] == {'stage': 'claim', 'reason': reasons[-1], 'count': 2}
     assert [entry['reason'] for entry in ranked[1:]] == reasons[:9]
     assert sorted(fields['hours']['claim_exclusions']) == reasons
+
+
+def _proposal_inventory(settings, rows):
+    from tests.active_bot.test_collect_targets import eligible
+    from hanset_active.util.urls import registrable_domain
+
+    settings.data_dir.mkdir()
+    targets = []
+    with closing(active_connect(settings.active_dir / 'active.sqlite3')) as db:
+        for n, (name, key, urls) in enumerate(rows, 1):
+            target = eligible(db, n, website=urls[0])
+            with db:
+                db.execute('UPDATE venues SET name=?,venue_key=? WHERE venue_id=?',
+                           (name, key, target['venue_id']))
+            targets.append(dict(target, name=name, venue_key=key, urls=urls, official_urls=urls,
+                                domains={registrable_domain(url) for url in urls}))
+    save_targets(settings.data_dir / 'web_targets.json', targets)
+    return targets
+
+
+_REJECTIONS = [
+    ('Goon Sauna Tickets Yongin', 'goonsaunaticketsyongin::',
+     ['https://feverup.com', 'https://feverup.com/m/637976/en']),
+    ('Nami Island Pig Dream Spa Pension Meeting Room Reserve',
+     'namiislandpigdreamspapensionmeetingroomreserve::', ['https://hotelincn.com/room']),
+    ('Feverup Spa', 'feverupspa::', ['https://www.feverup.com']),
+    ('Sample Spa', 'samplespa::', ['https://unrelated.test']),
+    ('Example Sauna', 'examplesauna::', ['https://sauna.test/']),
+]
+
+
+@pytest.mark.parametrize('index,code', [
+    (0, 'listing_venue_key'), (1, 'listing_venue_key'), (2, 'third_party_domain'),
+    (3, 'unverified_root'), (4, 'unverified_root'),
+])
+def test_review_only_draft_is_private_bounded_and_noninstallable(setup, monkeypatch, index, code):
+    settings, clock = setup
+    _proposal_inventory(settings, [_REJECTIONS[index]])
+    draft = settings.data_dir.parent / 'review.json'
+    assert run_policy_propose(settings, out=draft, clock=clock)['proposed_approvals'] == 0
+    data = json.loads(draft.read_text())
+    assert data['approvals'] == [] and data['schema_version'] == 1
+    assert [r['source_url'] for r in data['reviews']] == [url.rstrip('/') for url in _REJECTIONS[index][2]]
+    for row in data['reviews']:
+        assert row['decision'] == 'skipped' and row['approval_index'] is None
+        assert row['reason_code'] == code and row['reason']
+        assert row['venue_key'] == _REJECTIONS[index][1]
+    assert draft.stat().st_mode & 0o777 == 0o600
+    with pytest.raises(CollectError, match='promotion_policy_invalid'):
+        load_policy(draft)
+    assert run_policy_propose(settings, out=draft, clock=clock)['reason'] == 'promotion_draft_path_refused'
+    smaller = draft.with_name('small.json')
+    monkeypatch.setattr('hanset_active.collect.promotion_ops.MAX_POLICY_BYTES', draft.stat().st_size - 1)
+    assert run_policy_propose(settings, out=smaller, clock=clock)['reason'] == 'promotion_draft_too_large'
+    assert not smaller.exists()
+
+
+def test_mixed_proposals_are_stable_and_manual(setup):
+    settings, clock = setup
+    targets = _proposal_inventory(settings, _REJECTIONS + [
+        ('Owned Spa', 'ownedspa::', ['https://owned.test/', 'https://owned.test', 'https://owned.test/hours']),
+        ('Public Pool', 'publicpool::', ['https://agency.go.kr/pool/north']),
+    ])
+    first = settings.data_dir.parent / 'first.json'
+    second = first.with_name('second.json')
+    assert run_policy_propose(settings, out=first, clock=clock)['proposed_approvals'] == 2
+    save_targets(settings.data_dir / 'web_targets.json',
+                 [dict(t, urls=t['urls'][::-1]) for t in reversed(targets)])
+    assert run_policy_propose(settings, out=second, clock=clock)['proposed_approvals'] == 2
+    assert first.read_bytes() == second.read_bytes()
+    data = json.loads(first.read_text())
+    assert [r['reason_code'] for r in data['reviews']] == [
+        'official_homepage', 'official_website', 'listing_venue_key', 'listing_venue_key',
+        'listing_venue_key', 'third_party_domain', 'unverified_root', 'unverified_root']
+    assert [r['approval_index'] for r in data['reviews']] == [0, 1] + [None] * 6
+    for row in data['approvals']:
+        assert row['approved_at'] == '' and row['domain_boundary_reviewed'] is False
+        row.update(approved_at='2026-11-01', domain_boundary_reviewed=True)
+    second.write_text(json.dumps(data))
+    with pytest.raises(CollectError, match='promotion_policy_invalid'):
+        load_policy(second)
+
+
+@pytest.mark.parametrize('kind', ['symlink', 'corrupt', 'wal_only'])
+def test_proposal_fails_closed_on_unsafe_collector(setup, kind):
+    settings, clock = setup
+    _proposal_inventory(settings, [_REJECTIONS[0]])
+    db = settings.data_dir / 'collector.sqlite3'
+    if kind == 'symlink':
+        db.symlink_to(settings.active_dir / 'active.sqlite3')
+    else:
+        db.write_bytes(b'invalid')
+        if kind == 'wal_only':
+            db.with_name(db.name + '-wal').touch()
+    draft = settings.data_dir.parent / 'draft.json'
+    assert run_policy_propose(settings, out=draft, clock=clock)['reason'] == 'state_corrupt'
+    assert not draft.exists() and not db.with_name(db.name + '-shm').exists()
+
+
+@pytest.mark.parametrize('case', ['unsafe', 'ambiguous', 'duplicate_owner', 'closed', 'discovery',
+                                  'unregistered', 'unsafe_key', 'unsafe_url', 'excluded'])
+def test_silent_rejections_override_listing_and_platform(setup, monkeypatch, case):
+    settings, clock = setup
+    url = 'https://feverup.com/m/637976/en'
+    venue = dict(venue_id='sample', venue_key='sampletickets::', name='Sample Tickets',
+                 state='active', website=url)
+    if case == 'unsafe_key':
+        venue['venue_key'] += '[token]'
+    if case == 'unsafe_url':
+        url += '?token=fixture'
+    target = dict(venue, urls=[url], official_urls=[url], domains={'feverup.com'})
+    inventory = {'authorization': [target], 'recorded_venues': [venue]}
+    if case == 'unsafe':
+        inventory['authorization'].append(dict(target, name='Tickets [phone]'))
+    elif case == 'ambiguous':
+        target['manual_identity_ambiguous'] = True
+    elif case == 'duplicate_owner':
+        inventory['authorization'].append(dict(target, venue_id='other'))
+    elif case == 'closed':
+        venue['state'] = 'closed'
+    elif case == 'discovery':
+        target['official_urls'] = []
+    elif case == 'unregistered':
+        inventory['recorded_venues'] = []
+    elif case == 'excluded':
+        target['name'] = 'Runport Tickets'
+    monkeypatch.setattr('hanset_active.collect.promotion_ops.current_inventory', lambda *a, **kw: inventory)
+    draft = settings.data_dir.parent / 'draft.json'
+    assert run_policy_propose(settings, out=draft, clock=clock)['proposed_approvals'] == 0
+    assert not draft.exists()
+
+
+@pytest.mark.parametrize('display,expected', [('Sample Tickets', 'listing_venue_key'), ('Sample [phone]', None)])
+def test_duplicate_display_names_cannot_hide_rejections(setup, display, expected):
+    settings, clock = setup
+    target, = _proposal_inventory(settings, [('Sample Spa', 'sample::', ['https://sample.test/hours'])])
+    rows = [target, dict(target, name=display)]
+    for i in range(2):
+        save_targets(settings.data_dir / 'web_targets.json', rows)
+        draft = settings.data_dir.parent / f'draft{i}.json'
+        assert run_policy_propose(settings, out=draft, clock=clock)['proposed_approvals'] == 0
+        if expected:
+            review, = json.loads(draft.read_text())['reviews']
+            assert review['reason_code'] == expected and review['venue_name'] == 'Sample Spa'
+        else:
+            assert not draft.exists()
+        rows.reverse()
+
+
+def test_duplicate_url_safety_check_precedes_platform_review(setup):
+    settings, clock = setup
+    urls = ['https://feverup.com', 'https://feverup.com/#fragment']
+    target, = _proposal_inventory(settings, [('Example Spa', 'example::', urls)])
+    draft = settings.data_dir.parent / 'draft.json'
+    for order in (urls, urls[::-1]):
+        save_targets(settings.data_dir / 'web_targets.json', [dict(target, urls=order)])
+        assert run_policy_propose(settings, out=draft, clock=clock)['proposed_approvals'] == 0
+        assert not draft.exists()

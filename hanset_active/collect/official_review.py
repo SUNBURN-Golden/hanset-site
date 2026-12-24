@@ -1,8 +1,10 @@
 """Offline review of exact first-party URLs. This module never grants trust."""
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import timedelta
 from functools import cache
 import re
+import unicodedata
 from urllib.parse import urlsplit
 
 from hanset_active.config import load_profile
@@ -16,7 +18,7 @@ from .ground import ground, secrets
 from .normalize import normalize_value
 from .plan import identity
 from .promotion import timestamp
-from .promotion_policy import inferred_domain, source_identity
+from .promotion_policy import domain_host, inferred_domain, source_identity
 from .safety import asset_type, evidence_rejection, venue_identity_safe
 from .targets import source_authorization
 
@@ -39,25 +41,126 @@ _REASONS = {
 }
 
 
+REPORTABLE_SKIP_CODES = frozenset({
+    'listing_venue_key', 'third_party_domain', 'unverified_root', 'prefer_claim_page',
+})
+_REJECTION_ORDER = ('unsafe', 'listing_venue_key', 'third_party_domain', 'unverified_binding',
+                    'unverified_root', 'prefer_claim_page')
+_PROPOSAL_REASONS = {
+    'official_manual': '수동 등록 도메인과 업장 식별자가 일치합니다.',
+    'official_website': '등록된 업장 웹사이트와 도메인이 일치합니다.',
+    'direct_claim_page': '등록된 업장 페이지에 최근 직접 근거가 있습니다.',
+    'official_homepage': '업장명 또는 브랜드와 홈페이지 도메인이 일치합니다.',
+    'official_property': '등록된 지점 경로와 일치합니다.',
+    'official_booking': '등록된 업장 웹사이트의 예약 경로입니다.',
+    'public_facility': '공공기관 시설 경로와 최근 직접 근거가 일치합니다.',
+    'listing_venue_key': '판매·예약 상품명으로 보이는 업장 키입니다.',
+    'third_party_domain': '외부 예약·판매·정보 플랫폼으로 제외했습니다.',
+    'unverified_root': '업장 소유를 확인할 수 없는 루트 주소입니다.',
+    'prefer_claim_page': '직접 근거가 있는 상세 페이지를 우선했습니다.',
+}
+
+
+@dataclass(frozen=True)
+class ProposalDecision:
+    source: str
+    code: str
+    direct: bool = False
+
+    @property
+    def eligible(self):
+        return self.code in _PROPOSAL_REASONS and self.code not in REPORTABLE_SKIP_CODES
+
+    @property
+    def reportable(self):
+        return self.code in _PROPOSAL_REASONS
+
+    @property
+    def priority(self):
+        return len(_REJECTION_ORDER) if self.eligible else _REJECTION_ORDER.index(self.code)
+
+    @property
+    def reason(self):
+        return _PROPOSAL_REASONS[self.code]
+
+
+_TRANSACTION = re.compile(
+    r'ticket(?:s|ing)?|reserve|reservations?|meetingrooms?(?:booking|rental|package)|'
+    r'pensionpackages?|입장권|이용권|티켓|예매|예약|회의실대관|펜션패키지')
+_ROOT_GENERIC = _GENERIC | frozenset('''
+    pension resort motel hostel gym official online center centre club group company
+    ticket tickets package packages 스파 사우나 호텔 펜션 리조트 찜질방 목욕탕 수영장 온천
+    공식 홈페이지 예약 센터 본점 지점 korea 한국 대한민국
+'''.split())
+
+
+def _fold(text):
+    return unicodedata.normalize('NFKC', text or '').casefold()
+
+
+def listing_identity(venue, display_names):
+    # is_article_title includes is_listing_title for readable names.
+    for name in (venue['venue_key'].partition(':')[0], venue['name'], venue.get('name_ko'), *display_names):
+        if is_article_title(name) or _TRANSACTION.search(normalize_name(_fold(name))):
+            return True
+    return False
+
+
+def _tokens(text):
+    return {normalize_name(word) for word in re.findall(r'[a-z0-9]+|[가-힣]+', _fold(text))}
+
+
+def _distinctive_root(venue, domain):
+    label = domain.partition('.')[0]
+    if label.startswith('xn--'):
+        try:
+            label = label.encode('ascii').decode('idna')
+        except UnicodeError:
+            return False
+    label = normalize_name(_fold(label))
+    excluded = _ROOT_GENERIC | _tokens(venue.get('city')) | {
+        normalize_name(_fold(term)) for pair in _regions() for term in pair}
+
+    def distinctive(token):
+        if len(re.findall('[a-z]', token)) < 4 and len(re.findall('[가-힣]', token)) < 2:
+            return False
+        # Word breaks disappear in labels like seoulspa. Try every segmentation.
+        ends = {0}
+        for i in range(len(token)):
+            if i in ends:
+                ends.update(i + len(word) for word in excluded if token.startswith(word, i))
+        return len(token) not in ends
+
+    if not distinctive(label):
+        return False
+    for name in (venue['name'], venue.get('name_ko')):
+        tokens = _tokens(name)
+        if label in tokens or (label == normalize_name(_fold(name)) and any(map(distinctive, tokens))):
+            return True
+    return False
+
+
 def _public(domain):
     return domain.endswith(('.go.kr', '.gov', '.or.kr'))
 
 
+def _safe_url(url, source):
+    # Do not turn escaped separators or dot segments into property matches.
+    raw, parts = urlsplit(url), urlsplit(source)
+    return (not raw.fragment and raw.port in (None, 443) and '\\' not in url
+            and not re.search(r'%(?:2f|5c|2e|3f|23|25)', raw.path, re.I)
+            and not parts.query and domain_host(parts.hostname.rstrip('.'))
+            and not asset_type(None, source)
+            and not parts.path.lower().endswith(('.json', '.css', '.js', '.woff', '.woff2', '.xml'))
+            and all(re.fullmatch(r'[\w.-]+', p) and p not in ('.', '..') for p in _path(source)))
+
+
 def _canonical(url):
     try:
-        # Do not turn escaped separators or dot segments into property matches.
-        parsed = urlsplit(url)
-        if (parsed.fragment or parsed.port not in (None, 443) or '\\' in url
-                or re.search(r'%(?:2f|5c|2e|3f|23|25)', parsed.path, re.I)):
-            return None
         result = source_identity(url, 'web')
-        parts = urlsplit(result)
-        host = parts.hostname
-        if (parts.query or excluded_host(host) or asset_type(None, result)
-                or parts.path.lower().endswith(('.json', '.css', '.js', '.woff', '.woff2', '.xml'))
-                or not all(re.fullmatch(r'[\w.-]+', p) and p not in ('.', '..')
-                           and (p.lower() in _GENERIC or not SHARED.search(p.lower()))
-                           for p in parts.path.split('/')[1:])):
+        host = urlsplit(result).hostname
+        if (not _safe_url(url, result) or excluded_host(host)
+                or any(p.lower() not in _GENERIC and SHARED.search(p.lower()) for p in _path(result))):
             return None
         # Unknown suffix boundaries require manual review outside the draft.
         if not inferred_domain(result, testing=True) and not (
@@ -72,11 +175,11 @@ def _path(url):
     return tuple(urlsplit(url).path.split('/')[1:])
 
 
-def _venue_name(name, credentials):
+def _safe_name(name, credentials):
     return (isinstance(name, str) and 0 < len(name) <= 200 and name.isprintable()
             and not re.search(r'@|https?://|(?:^|\s)(?:tel|fax)\b', name, re.I)
             and sum(c.isdigit() for c in name) < 7 and safe_text(name)
-            and not evidence_rejection(name, credentials) and not is_article_title(name))
+            and not evidence_rejection(name, credentials))
 
 
 @cache
@@ -101,7 +204,7 @@ def _property_path(website, url, venue):
 
 
 def direct_evidence(claim, now):
-    """Require a current, located web observation for the public-agency exception."""
+    """Require a current, located web observation for the authorized page."""
     if (not eligible(claim) or not claim.get('source_authorization')
             or claim.get('binding_current') != 1 or not claim.get('model_confirmed')
             or claim.get('extraction_method') not in ('rules', 'model')
@@ -129,7 +232,7 @@ def direct_evidence(claim, now):
 class OfficialReview:
     """Match inventory records conservatively. No model, network or writes."""
 
-    def __init__(self, inventory, *, claims=(), now=None):
+    def __init__(self, inventory, *, claims=(), now=None, proposal=False):
         self.venues = {identity(v): v for v in inventory['recorded_venues']}
         self.targets = {identity(t): t for t in inventory['authorization']}
         self.owners = defaultdict(set)
@@ -145,30 +248,89 @@ class OfficialReview:
             if site:
                 self.websites[key] = site
                 self.domains[registrable_domain(site)].add(key)
+        candidates = defaultdict(list)
         for target in inventory['authorization']:
             for url in target['official_urls']:
                 try:
-                    source = source_identity(url, 'web')
+                    source = source_identity(url, 'web', review_only=proposal)
                 except (CollectError, ValueError, TypeError):
                     continue
+                candidates[identity(target), source].append(target)
                 self.owners[source].add(identity(target))
                 self.domains[registrable_domain(source)].add(identity(target))
         for claim in claims:
-            target = self.targets.get(identity(claim))
-            source = claim.get('requested_url')
-            if (target and source in self.owners and _public(registrable_domain(source))
-                    and now and direct_evidence(claim, now)
-                    and source_authorization(target, source) == claim['source_authorization']):
-                self.direct.add((identity(target), source))
+            key, source = identity(claim), claim.get('requested_url')
+            if (key in self.venues and (key, source) in candidates and now
+                    and (proposal or _public(registrable_domain(source)))
+                    and direct_evidence(claim, now)
+                    and any(source_authorization(t, source) == claim['source_authorization']
+                            for t in candidates[key, source])):
+                self.direct.add((key, source))
+
+    def proposal(self, target, url):
+        """Classify only registered, authorized URLs. Silent decisions veto duplicates."""
+        key = identity(target)
+        venue = self.venues.get(key)
+        try:
+            source = source_identity(url, 'web', review_only=True)
+        except (CollectError, ValueError, TypeError):
+            return None
+        silent = ProposalDecision(source, 'unsafe')
+        if (not venue or venue['state'] == 'closed' or target.get('manual_identity_ambiguous')
+                or not target.get('enabled', True) or url not in target['official_urls']
+                or self.owners[source] != {key} or not venue_identity_safe(*key, self.credentials)
+                or not safe_text(source) or not source_authorization(target, source)):
+            return silent
+        # Derived additions use the registered name. Validate all manual aliases
+        # before reporting a canonical URL, regardless of the input order.
+        inputs = target.get('review_inputs')
+        aliases = inputs.get(source, [(venue['name'], url)]) if inputs is not None else [(target['name'], url)]
+        display_names = set()
+        for name, raw in aliases:
+            if (not _safe_url(raw, source) or not raw.isprintable() or raw != raw.strip()
+                    or urlsplit(raw).netloc.endswith(':') or is_excluded(raw)):
+                return silent
+            display_names.add(name)
+        names = [venue['name'], *display_names, key[1]]
+        if venue.get('name_ko'):
+            names.append(venue['name_ko'])
+        if not re.fullmatch('[0-9a-f]{64}', key[0]):
+            names.append(key[0])
+        if (not all(_safe_name(name, self.credentials) for name in names)
+                or is_excluded(*names, source)):
+            return silent
+        direct = (key, source) in self.direct
+        if listing_identity(venue, display_names):
+            return ProposalDecision(source, 'listing_venue_key', direct)
+        if excluded_host(urlsplit(source).hostname):
+            return ProposalDecision(source, 'third_party_domain', direct)
+        # Require the full production source check even after safety classification.
+        binding = self._binding(target, url)
+        if not binding:
+            return ProposalDecision(source, 'unverified_binding', direct)
+        if binding == 'public':
+            code = 'public_facility'
+        elif not _path(source):
+            owned = _distinctive_root(venue, registrable_domain(source))
+            code = 'official_homepage' if owned else 'unverified_root'
+        elif direct:
+            code = 'direct_claim_page'
+        else:
+            code = 'official_' + binding
+        return ProposalDecision(source, code, direct)
 
     def reason(self, target, url):
+        return _REASONS.get(self._binding(target, url))
+
+    def _binding(self, target, url):
         key = identity(target)
         venue = self.venues.get(key)
         name = (venue or target).get('name')
         source = _canonical(url)
         if (not source or self.owners[source] != {key} or target.get('manual_identity_ambiguous')
                 or not venue_identity_safe(*key, self.credentials)
-                or not _venue_name(name, self.credentials) or is_excluded(name, key[1], target['name'])
+                or not _safe_name(name, self.credentials) or is_article_title(name)
+                or is_excluded(name, key[1], target['name'])
                 or (venue and venue['state'] == 'closed')
                 or not source_authorization(target, source)):
             return None
@@ -184,7 +346,7 @@ class OfficialReview:
                     or label not in re.findall(r'[\w-]+', name.casefold())
                     or url in target.get('seed_urls', ())):
                 return None
-            return _REASONS['manual']
+            return 'manual'
         if not site or registrable_domain(site) != domain:
             return None
         if shared or _public(domain):
@@ -192,10 +354,10 @@ class OfficialReview:
                     other != key and self.websites.get(other) == site for other in self.domains[domain]):
                 return None
             if _public(domain):
-                return _REASONS['public'] if (key, source) in self.direct else None
+                return 'public' if (key, source) in self.direct else None
         if _BOOKING.intersection(urlsplit(source).hostname.split('.') + list(_path(source))):
-            return _REASONS['booking']
-        return _REASONS['property' if shared else 'website']
+            return 'booking'
+        return 'property' if shared else 'website'
 
     def matches(self, approval):
         """Validate an already loaded approval against today's exact authorization."""
@@ -212,10 +374,25 @@ def public_evidence(settings, targets):
     """Only public facilities require a matching field observation at draft time."""
     if not any(_public(registrable_domain(url)) for t in targets for url in t['official_urls']):
         return []
+    return _read_evidence(settings, strict=False)
+
+
+def _read_evidence(settings, *, strict):
+    """Read committed observations without creating a collector or its sidecars."""
     from .diagnostic_db import ledger
     from .store import read_claims
     path = settings.data_dir / 'collector.sqlite3'
     if path.is_symlink():
         raise CollectError('state_corrupt')
     with ledger(path) as db:
+        if strict and db is None and any(path.with_name(path.name + suffix).exists()
+                                         for suffix in ('-wal', '-shm', '-journal')):
+            raise CollectError('state_corrupt')
+        if strict and db is not None and not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='claims'").fetchone():
+            raise CollectError('state_corrupt')
         return read_claims(db)
+
+
+def proposal_evidence(settings):
+    return _read_evidence(settings, strict=True)
