@@ -1,4 +1,6 @@
 """Memory-only HTTP extraction; no full-body disk cache."""
+from html import unescape
+from typing import NamedTuple
 from html.parser import HTMLParser
 import re
 from .config import Rejected, policy_for
@@ -7,14 +9,30 @@ from .network_gate import NetworkGate
 from .privacy_filter import text
 
 
+class _Frame(NamedTuple):
+    tag: str
+    blocked: bool
+    inert: bool
+    evidence: bool
+    metadata: bool
+
+
 class MinimalHTML(HTMLParser):
     """First semantic candidate only; HTTP visibility checks are HTML/inline-only."""
-    BLOCKED = {'script', 'style', 'title', 'input', 'textarea', 'iframe', 'form', 'nav', 'footer', 'header', 'noscript', 'svg', 'template'}
+    # Let HTMLParser buffer raw content across feed() boundaries. Only a matching
+    # end tag can close it. Title references are decoded separately below.
+    CDATA_CONTENT_ELEMENTS = ('script', 'style', 'noscript', 'iframe', 'textarea', 'title')
+    INERT = {*CDATA_CONTENT_ELEMENTS, 'template'}
+    BLOCKED = {*INERT, 'svg', 'nav', 'header', 'footer', 'form', 'input', 'select',
+               'option', 'optgroup', 'button', 'fieldset', 'legend', 'label', 'datalist', 'output'}
+    HEAD_TAGS = {'html', 'head', 'meta', 'link', 'base', 'title', 'style', 'script', 'noscript', 'template'}
     VOID = {'input', 'meta', 'link', 'img', 'br', 'hr', 'source', 'area', 'wbr', 'embed', 'param', 'col', 'base'}
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.stack, self.parts, self.title_parts = [], [], []
+        self.head_open = True
+        self.title_seen = False
         self.links = []
         self.locator = None
         self.candidate_seen = False
@@ -39,27 +57,41 @@ class MinimalHTML(HTMLParser):
     def handle_starttag(self, tag, attrs):
         a = {key: value or '' for key, value in attrs}
         cls_id = (a.get('class', '') + ' ' + a.get('id', '')).lower()
-        blocked = (tag in self.BLOCKED or 'hidden' in a or 'contenteditable' in a
+        blocked = ('hidden' in a or 'contenteditable' in a
                    or a.get('aria-hidden', '').strip().lower() == 'true'
                    or self.hidden_style(a.get('style', '')))
         blocked |= any(x in cls_id for x in ('private', 'profile', 'message', 'comment', 'chat'))
-        inherited = self.stack[-1][1] if self.stack else False
-        if tag in ('main', 'article') and not self.candidate_seen:
+        parent = self.stack[-1] if self.stack else None
+        inert = bool(parent and parent.inert)
+        if not inert and tag not in self.HEAD_TAGS:
+            self.head_open = False
+        blocked = blocked or bool(parent and parent.blocked)
+        metadata = (tag == 'title' and self.head_open and not self.title_seen and not blocked
+                    and (parent is None or parent.tag in ('html', 'head')))
+        if metadata:
+            self.title_seen = True
+        blocked = blocked or tag in self.BLOCKED
+        if not inert and tag in ('main', 'article') and not self.candidate_seen:
             self.candidate_seen = True
-            self.region_eligible = not (inherited or blocked)
+            self.region_eligible = not blocked
             if self.region_eligible:
                 self.locator = tag
                 self.region_depth = len(self.stack)
-        selected = self.region_depth is not None and not self.region_closed
-        if selected and not (inherited or blocked) and tag == 'a' and a.get('href'):
+        evidence = self.region_depth is not None and not self.region_closed and not blocked
+        if evidence and tag == 'a' and a.get('href'):
             self.links.append(a['href'])
         if tag not in self.VOID:
-            self.stack.append((tag, blocked or inherited, selected))
+            self.stack.append(_Frame(tag, blocked, inert or tag in self.INERT, evidence, metadata))
 
     def handle_endtag(self, tag):
         for i in range(len(self.stack) - 1, -1, -1):
-            if self.stack[i][0] == tag:
-                if self.stack[i][2] and not self.stack[i][1] and tag in ('p', 'div', 'li', 'section', 'article', 'main', 'tr'):
+            frame = self.stack[i]
+            if frame.tag == 'template' and tag != 'template':
+                break  # Stray closes in template content cannot pop active elements.
+            if frame.tag == tag:
+                if tag == 'head' and not frame.inert:
+                    self.head_open = False
+                if frame.evidence and tag in ('p', 'div', 'li', 'section', 'article', 'main', 'tr'):
                     self.parts.append('\n')
                 if self.region_depth is not None and i <= self.region_depth:
                     self.region_closed = True
@@ -68,10 +100,12 @@ class MinimalHTML(HTMLParser):
                 break
 
     def handle_data(self, data):
-        if (self.stack and self.stack[-1][0] == 'title'
-                and not any(frame[1] for frame in self.stack[:-1])):
-            self.title_parts.append(data)
-        if self.stack and self.stack[-1][2] and not self.stack[-1][1]:
+        frame = self.stack[-1] if self.stack else None
+        if self.head_open and data.strip() and not (frame and frame.inert):
+            self.head_open = False
+        if frame and frame.metadata:
+            self.title_parts.append(unescape(data))
+        if frame and frame.evidence:
             self.parts.append(data)
 
     def result(self, contacts=()):

@@ -12,6 +12,7 @@ FIXTURES = json.loads((Path(__file__).parent / 'fixtures/minimal_regions.json').
 
 class MinimalHTMLTests(unittest.TestCase):
     def test_shared_regions_whole_and_chunked(self):
+        self.assertEqual(len(FIXTURES), len({case["name"] for case in FIXTURES}))
         # Single-character input also splits tags, attributes and character references.
         for case in FIXTURES:
             for size in (len(case['html']), 1, 7):
@@ -20,6 +21,11 @@ class MinimalHTMLTests(unittest.TestCase):
                     for offset in range(0, len(case['html']), size):
                         parser.feed(case['html'][offset:offset + size])
                     parser.close()
+                    self.assertEqual(parser.candidate_seen, case.get('reason') != 'missing_minimal_region')
+                    self.assertEqual(parser.region_closed, parser.region_eligible)
+                    self.assertIsNone(parser.region_depth)
+                    for marker in case.get('excluded', []):
+                        self.assertNotIn(marker, ''.join(parser.parts + parser.links + parser.title_parts))
                     if 'reason' in case:
                         with self.assertRaisesRegex(Rejected, '^' + case['reason'] + '$'):
                             parser.result()
@@ -33,9 +39,31 @@ class MinimalHTMLTests(unittest.TestCase):
                         self.assertEqual(result['locator'], case['locator'])
                         self.assertEqual(result['title'], case['title'])
                         self.assertEqual(parser.links, case['links'])
-                        self.assertEqual(' '.join(''.join(parser.parts).split()), case['excerpt'])
+                        self.assertEqual(' '.join(''.join(parser.parts).split()), case.get('archive', case['excerpt']))
                         self.assertEqual(result['facts'], [])
                         self.assertIsNone(result['published_at'])
+
+    def test_inert_closes_cannot_pop_the_selected_region(self):
+        parser = MinimalHTML()
+        for chunk in ('<main>Pub<template><template></main>', '</template>Excluded</main>',
+                      '</template>lic</main><article>Later</article>'):
+            parser.feed(chunk)
+        parser.close()
+        self.assertEqual(parser.result()['excerpt'], 'Public')
+
+    def test_title_requires_eligible_explicit_or_implied_head(self):
+        for source, expected in [
+            ('<head hidden><title>Excluded</title></head>', ''),
+            ('<head class="UserPROFILE"><title>Excluded</title></head>', ''),
+            ('Outside<title>Excluded</title>', ''),
+            ('<title hidden>Excluded</title><title>Guide &amp; rules</title>', 'Guide & rules'),
+            ('<title></title><title>Excluded</title>', ''),
+        ]:
+            with self.subTest(source=source):
+                parser = MinimalHTML()
+                parser.feed(source + '<main>Public</main>')
+                parser.close()
+                self.assertEqual(parser.result()['title'], expected)
 
     def test_separators_never_escape_selected_unblocked_scope(self):
         parser = MinimalHTML()

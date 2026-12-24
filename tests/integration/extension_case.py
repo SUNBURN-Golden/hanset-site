@@ -20,6 +20,7 @@ from crawler.intake import handler
 from crawler.local_worker import Worker
 from crawler.rate_limiter import KST
 from crawler.store import Store
+from region_cases import BROWSER_CASES, REPLAY, check_clean, check_evidence
 
 
 def wait_for(probe, message, timeout=10):
@@ -36,8 +37,6 @@ def run(config_path, temp):
     source_origin = 'https://pubmed.ncbi.nlm.nih.gov'
     guide_base = source_origin + '/guides/'
     grant_key = 'grant:' + source_origin
-    cases = [case for case in json.loads((REPO / 'tests/fixtures/minimal_regions.json').read_text())
-             if not case.get('http_only')]
     state = Path(temp) / 'extension.sqlite3'
     control = {'drop_result': None, 'drop_begin': False, 'stop': False, 'clock_offset': 0}
     results, posts = [], []
@@ -188,9 +187,9 @@ def run(config_path, temp):
             return popup.evaluate('''async () => {
                 const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
                 const [injected] = await chrome.scripting.executeScript({target: {tabId: tab.id}, func: () => {
-                    const querySelector = Document.prototype.querySelector;
+                    const querySelector = Document.prototype.querySelectorAll;
                     globalThis.fixtureDOMReads = 0;
-                    Document.prototype.querySelector = function (selector) {
+                    Document.prototype.querySelectorAll = function (selector) {
                         if (selector === 'main, article') globalThis.fixtureDOMReads++;
                         return querySelector.call(this, selector);
                     };
@@ -244,7 +243,10 @@ def run(config_path, temp):
         ack = {'ack': reservation['id'], 'record_id': reservation['record_id']}
         assert results[start]['response'] == (200, ack)
         assert 'never-store' not in json.dumps(queue())
-        assert job['data']['excerpt'] == 'Independent public guide'
+        assert job['data']['excerpt'] == REPLAY['excerpt']
+        check_clean(REPLAY, queue(), results[start])
+        with closing(Store(state, readonly=True)) as store:
+            check_evidence(store, reservation, REPLAY)
         assert stats() == (1, 1)
         assert observed_reservations(reservation['record_id']) == [reservation['id']]
         stop_extension_worker()
@@ -348,40 +350,39 @@ def run(config_path, temp):
         assert submitted['ok']
         assert run_once()
         assert stats() == (before[0] + 1, before[1] + 1)
-        for index, case in enumerate(cases):
+        for index, case in enumerate(BROWSER_CASES):
             page.goto(guide_base + 'minimal/' + str(index))
             page.bring_to_front()
             before = stats()
+            watched = watch_dom(page)
+            with closing(Store(state, readonly=True)) as store:
+                urls = {row[0] for row in store.db.execute('SELECT url FROM records')}
+            start = len(posts)
             accepted = 'reason' not in case
             assert send('clip') == {'ok': True, 'state': 'acked' if accepted else 'uncertain'}, case['name']
             reservation, = reservations_for(page.url)
+            assert dom_reads(watched) == 1, case['name']
+            requests = [(path, body) for path, body in posts[start:] if path != '/consent']
+            assert [path for path, _ in requests] == ['/reserve', '/begin'] + (['/result'] if accepted else []), case['name']
+            jobs = queue()
+            check_clean(case, jobs, requests)
             if accepted:
-                assert reservation['clip_id'] not in queue(), case['name']
+                assert reservation['clip_id'] not in jobs, case['name']
+                data = requests[-1][1]['data']
+                assert ' '.join(data['excerpt'].split()) == case['excerpt'], case['name']
+                assert data == dict(title=case['title'], excerpt=data['excerpt'], locator=case['locator'],
+                                    facts=[], published_at=None, document_key=reservation['document_id'],
+                                    final_url=page.url), case['name']
             else:
-                job = queue()[reservation['clip_id']]
+                job = jobs[reservation['clip_id']]
                 assert job['state'] == 'uncertain' and 'data' not in job, case['name']
-            assert all(j['state'] not in ('acked', 'expired') for j in queue().values())
+            assert all(j['state'] not in ('acked', 'expired') for j in jobs.values())
             assert stats() == (before[0] + 1, before[1] + int(accepted)), case['name']
-            store = Store(state, readonly=True)
-            try:
-                saved = store.db.execute('SELECT data FROM observations WHERE reservation_id=?',
-                                         (reservation['id'],)).fetchone()
-                assert reservation['state'] == ('drained' if accepted else 'running'), case['name']
-                if accepted:
-                    data = json.loads(saved[0])
-                    assert data['title'] == case['title'], case['name']
-                    evidence = data['evidence_locator'][0]
-                    assert evidence['locator'] == case['locator'], case['name']
-                    assert ' '.join(evidence['quote'].split()) == case['excerpt'], case['name']
-                    assert [f['value'] for f in data['extracted_facts']] == (['30000'] if case['name'] == 'valid-main' else []), case['name']
-                else:
-                    assert saved is None, case['name']
-                    record = json.loads(store.db.execute('SELECT data FROM records WHERE id=?',
-                                                        (reservation['record_id'],)).fetchone()[0])
-                    assert record['extracted_facts'] == record['evidence_locator'] == [], case['name']
+            assert reservation['state'] == ('drained' if accepted else 'running'), case['name']
+            with closing(Store(state, readonly=True)) as store:
+                check_evidence(store, reservation, case)
+                assert {row[0] for row in store.db.execute('SELECT url FROM records')} == urls | {page.url}
                 assert store.db.execute('SELECT count(*) FROM archives').fetchone()[0] == 0
-            finally:
-                store.close()
             # Extraction failures are ambiguous jobs until explicit resumption revokes
             # them. Drain before trying the next document on this same origin.
             if not accepted:

@@ -37,17 +37,63 @@ EXTRACT = r'''pattern => {
   }
   if ([' ', ''].some(sep => wall.test(parts.join(sep).replace(/\s+/g,' ').trim()))) return {blocked:true};
 
-  const root = document.querySelector('main, article');
-  if (!root) throw new Error('missing_minimal_region');
-  const blocked = 'input,textarea,[contenteditable],form,iframe,script,style,template,nav,footer,header,[hidden],[aria-hidden="true"],[class*="private"],[class*="profile"],[class*="comment"],[class*="message"],[class*="chat"]';
-  if (root.closest(blocked) || !root.getClientRects().length || getComputedStyle(root).display === 'none' || getComputedStyle(root).visibility === 'hidden') throw new Error('private_region');
-  const copy = root.cloneNode(true);
-  const originals = [...root.querySelectorAll('*')], clones = [...copy.querySelectorAll('*')];
-  for (let i=0; i<originals.length; i++) {
-    const e=originals[i], style=getComputedStyle(e);
-    if(e.matches(blocked) || style.display === 'none' || style.visibility === 'hidden') clones[i].remove();
+  const inert = new Set(['template', 'noscript', 'script', 'style', 'textarea', 'title', 'iframe']);
+  const blocked = new Set([...inert, 'svg', 'nav', 'header', 'footer', 'form', 'input', 'select',
+    'option', 'optgroup', 'button', 'fieldset', 'legend', 'label', 'datalist', 'output']);
+  function hiddenStyle(css) {
+    // Match MinimalHTML even when a later declaration overrides the hiding rule.
+    return css.replace(/\/\*[\s\S]*?\*\//g, '').toLowerCase().split(';').some(rule => {
+      const colon = rule.indexOf(':');
+      if (colon < 0) return false;
+      const key = rule.slice(0, colon).trim();
+      const value = rule.slice(colon + 1).replace(/\s+/g, '').replace(/!important$/, '');
+      return (key === 'display' && value === 'none') ||
+        (key === 'visibility' && ['hidden', 'collapse'].includes(value));
+    });
   }
-  return {title:document.title.slice(0,240),excerpt:copy.textContent.slice(0,24000),locator:root.tagName.toLowerCase(),url:location.href};
+  function restricted(el) {
+    const attr = name => el.getAttribute(name) || '';
+    return el.hasAttribute('hidden') || el.hasAttribute('contenteditable') ||
+      attr('aria-hidden').trim().toLowerCase() === 'true' ||
+      /private|profile|message|comment|chat/i.test(attr('id') + ' ' + attr('class')) ||
+      hiddenStyle(attr('style'));
+  }
+  function excluded(el) {
+    if (blocked.has(el.localName) || restricted(el)) return true;
+    const style = getComputedStyle(el);
+    return style.display === 'none' || ['hidden', 'collapse'].includes(style.visibility);
+  }
+  function documentTitle() {
+    // Head metadata has no layout. Only explicit restrictions apply.
+    for (let el = document.head; el; el = el.parentElement) {
+      if (restricted(el)) return '';
+    }
+    for (const el of document.head?.children || []) {
+      if (el.localName === 'title' && !restricted(el)) return el.textContent;
+    }
+    return '';
+  }
+
+  const region = Array.from(document.querySelectorAll('main, article')).find(candidate => {
+    for (let el = candidate.parentElement; el; el = el.parentElement) {
+      if (inert.has(el.localName)) return false;
+    }
+    return true;
+  });
+  if (!region) throw Error('missing_minimal_region');
+  for (let el = region; el; el = el.parentElement) {
+    if (excluded(el)) throw Error('private_region');
+  }
+  if (!region.getClientRects().length) throw Error('private_region');
+
+  // Snapshot both lists before pruning. Only connected originals have computed styles.
+  const copy = region.cloneNode(true);
+  const originals = region.querySelectorAll('*');
+  const clones = copy.querySelectorAll('*');
+  for (let i = 0; i < originals.length; i++) {
+    if (excluded(originals[i])) clones[i].remove();
+  }
+  return {title:documentTitle().slice(0,240),excerpt:copy.textContent.slice(0,24000),locator:region.localName,url:location.href};
 }'''
 
 

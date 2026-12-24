@@ -1951,6 +1951,8 @@ class Pipeline(unittest.TestCase):
                 if 'reason' in case:
                     self.assertEqual(after_obs, before_obs)
                     self.assertEqual(after_urls, before_urls)
+                    self.assertEqual(ai_payload(record)['untrusted_data'],
+                                     {'title': '', 'extracted_facts': [], 'evidence_locator': []})
                     self.assertEqual(record['pipeline_stage'], STAGES[0])
                     self.assertEqual(record['extracted_facts'], [])
                     self.assertEqual(record['evidence_locator'], [])
@@ -1963,10 +1965,17 @@ class Pipeline(unittest.TestCase):
                     self.assertEqual(record['title'], case['title'])
                     evidence = record['evidence_locator'][0]
                     self.assertEqual(evidence['locator'], case['locator'])
-                    self.assertEqual(' '.join(evidence['quote'].split()), case['excerpt'])
-                    self.assertEqual(' '.join(archive[0].split()), case['excerpt'])
+                    self.assertEqual(' '.join(evidence['quote'].split()), case.get('quote', case['excerpt']))
+                    self.assertEqual(' '.join(archive[0].split()), case.get('archive', case['excerpt']))
                     self.assertNotIn('99000', archive[0])
-                    expected_rates = ['30000'] if case['name'] == 'valid-main' else []
+                    observation = json.loads(self.store.db.execute(
+                        'SELECT data FROM observations WHERE reservation_id=?', (res['id'],)).fetchone()[0])
+                    for field in ('title', 'extracted_facts', 'evidence_locator'):
+                        self.assertEqual(observation[field], record[field])
+                    serialized = json.dumps([record, observation, archive[0], ai_payload(record)], ensure_ascii=False)
+                    for marker in case.get('excluded', []):
+                        self.assertNotIn(marker, serialized)
+                    expected_rates = case.get('rates', [])
                     self.assertEqual([f['value'] for f in record['extracted_facts']], expected_rates)
                     for fact in record['extracted_facts']:
                         self.assertEqual(fact['locator'], case['locator'])

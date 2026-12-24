@@ -187,33 +187,39 @@ their source, representative ID and facts, including conflicting translations.
 ## Privacy and browser boundary
 
 HTTP original bytes remain bounded in memory. HTTP, browser and clipper extraction
-select the first literal `main` or `article` in document order. No generic root,
-`section`, class/ID container or `role="main"` establishes a region. A blocked or
-hidden first candidate is rejected rather than replaced by a later one. An
-eligible candidate contributes only its own unblocked subtree, including nested
-semantic elements; sibling regions and outside links/text never contribute.
-The locator is the selected element's `main` or `article` tag. HTTP text separators,
-discovered links and explicitly approved archives follow this same scope.
+select the first literal `main` or `article` in the active document. Generic
+containers, `section` and `role="main"` do not qualify. Markup inside templates,
+scripting-enabled `noscript`, scripts, styles, textareas, titles and iframe
+fallbacks cannot claim the first region. A real region inside a hidden container,
+form, navigation element or SVG still counts as the first candidate.
 
-No candidate yields `missing_minimal_region`; a hidden/blocked candidate or
-ancestor yields `private_region`; an eligible region without remaining text
-yields `empty_region`. Metadata never supplies body evidence, facts or archives.
-The sanitized document title remains a separate field and is never appended to
-the excerpt; title elements do not contribute HTTP body text.
+No candidate yields `missing_minimal_region`. An excluded candidate or ancestor
+yields `private_region`. An eligible candidate without permitted text yields
+`empty_region`. Neither failure permits fallback to a sibling. Contextual privacy
+screening still applies. Whole-document browser refusal checks run independently
+before extraction and never supply evidence.
 
-HTTP checks inherited HTML hiding attributes and inline `display:none` and
-`visibility:hidden` (including whitespace/case variations and `!important`), and
-conservatively excludes `visibility:collapse`. It cannot evaluate stylesheet
-visibility or browser layout. Browser and clipper retain additional computed-style
-and layout checks. Shared HTML/inline-style fixtures verify the same semantic
-boundary and acceptance/evidence outcomes, rather than identical browser IPC
-error strings or parity for CSS/layout and HTML parser repair differences.
-Fixtures marked `http_only` cover HTTP-specific conservative filtering and parser
-bookkeeping separately.
+All channels exclude entire branches marked by `hidden`, trimmed case-insensitive
+`aria-hidden="true"`, any `contenteditable` value, or the substrings `private`,
+`profile`, `message`, `comment` or `chat` anywhere in an ID or class, ignoring case.
+Forms and controls, SVG, headers, footers, navigation and the inert content above
+are excluded. Any inline `display:none`, `visibility:hidden` or
+`visibility:collapse` declaration excludes the branch even if overridden.
+HTTP cannot resolve stylesheets or layout. Both browser paths additionally check
+computed styles on connected elements and require layout boxes for the candidate.
 
-Forms, editable/hidden areas, private
-conversations, frames, scripts and media are excluded. Text, titles, URLs, nested
-fields and quotes are filtered again before DB acceptance and AI export.
+Permitted nested regions contribute to the outer locator. The filtered content
+supplies the 2,000-character excerpt, worker facts and 400-character evidence
+quote. HTTP uses the same scope for discovered links and approved full-text
+archives before excerpt truncation. Only the first eligible head title supplies
+metadata (up to 240 characters). Explicit restrictions apply to the title and
+its ancestors without requiring rendered layout. Body titles never contribute.
+
+Shared fixtures cover structural behavior across HTTP, Node and Chromium.
+`http_only` cases isolate parser repair and streaming bookkeeping differences.
+
+Text, titles, URLs, nested fields and quotes are filtered again before DB
+acceptance and AI export.
 Public restrictions such as `투숙객·회원 전용` or `members only` are facility facts;
 member-only conversations are private context and remain rejected. URL checks use
 decoded text, while stored/request URLs use percent-encoded paths and IDNA hosts.
@@ -298,7 +304,8 @@ python3 -m pytest -q tests/test_collector_pipeline.py tests/test_minimal_html.py
 
 ### Node clipper tests
 
-Use Node.js with its built-in test runner.
+Use Node.js with its built-in test runner and Python 3 on PATH for the
+standard-library HTML fixture adapter.
 
 ```bash
 node --test tools/chrome-clipper/tests/*.test.mjs
