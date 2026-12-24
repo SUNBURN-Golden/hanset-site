@@ -13,11 +13,30 @@ import subprocess
 import sys
 import tempfile
 from .config import Rejected
+from .network_gate import WALL, REDIRECT_STATUSES
 from .privacy_filter import text
 
 PHASE = 'isolation'
 
-EXTRACT = r'''() => {
+EXTRACT = r'''pattern => {
+  // Inspect the same DOM snapshot as extraction. No control values or wall text leave the page.
+  const wall = new RegExp(pattern, 'i');
+  const parts = [document.title];
+  let size = document.title.length, nodes = 0;
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+  for (let node; (node = walker.nextNode());) {
+    if (++nodes > 100000) throw new Error('screen_limit');
+    const isText = node.nodeType === Node.TEXT_NODE;
+    if (!isText && !node.matches('input[type=password]')) continue;
+    const el = isText ? node.parentElement : node;
+    if (el.closest('script,style,template,noscript,iframe,textarea,[hidden],[aria-hidden="true" i]')) continue;
+    if (!el.checkVisibility({visibilityProperty:true,opacityProperty:true})) continue;
+    if (!isText) return {blocked:true};
+    if ((size += node.length) > 2000000) throw new Error('screen_limit');
+    parts.push(node.data);
+  }
+  if ([' ', ''].some(sep => wall.test(parts.join(sep).replace(/\s+/g,' ').trim()))) return {blocked:true};
+
   const root = document.querySelector('main, article');
   if (!root) throw new Error('missing_minimal_region');
   const blocked = 'input,textarea,[contenteditable],form,iframe,script,style,template,nav,footer,header,[hidden],[aria-hidden="true"],[class*="private"],[class*="profile"],[class*="comment"],[class*="message"],[class*="chat"]';
@@ -83,36 +102,84 @@ async def extract(config):
         await context.route_web_socket('**/*', close_websocket)
         page = await context.new_page()
         blocked_navigation = False
-        async def route_request(route):
+        sequence = 0
+        latest = finished = None
+
+        def on_finished(request):
+            nonlocal finished
+            if request == latest:
+                finished = request
+
+        def on_failed(request):
             nonlocal blocked_navigation
+            if request == latest:
+                blocked_navigation = True
+
+        page.on('requestfinished', on_finished)
+        page.on('requestfailed', on_failed)
+
+        async def route_request(route):
+            nonlocal blocked_navigation, sequence, latest
             request = route.request
+            navigation = request.is_navigation_request()
             try:
                 if request.frame.page != page or request.frame != page.main_frame:
                     await route.abort()
                     return
+                if navigation != (request.resource_type == 'document'):
+                    raise Rejected('invalid_navigation')
+                if navigation:
+                    sequence += 1
+                    latest = request
+                identifier = sequence if navigation else None
                 async with ipc_lock:
                     send({'type': 'request', 'url': request.url, 'method': request.method,
-                          'resource_type': request.resource_type})
+                          'resource_type': request.resource_type, 'navigation': identifier})
                     response = await asyncio.to_thread(receive)
-                if response.get('type') != 'response':
-                    if request.is_navigation_request():
+                if response.get('type') != 'response' or response.get('navigation') != identifier:
+                    if navigation:
                         blocked_navigation = True
                     await route.abort()
                     return
+                if navigation and response['status'] in REDIRECT_STATUSES:
+                    # Chromium can follow a fulfilled 3xx without another route event.
+                    # Start a fresh intercepted navigation with no source content.
+                    target = json.dumps(response['headers']['location']).replace('<', r'\u003c')
+                    await route.fulfill(content_type='text/html', body=f'<script>location.replace({target})</script>')
+                    return
+                if navigation and response['status'] != 200:
+                    raise Rejected('http_status')
                 await route.fulfill(status=response['status'], headers=response['headers'],
                                     body=base64.b64decode(response['body']))
             except Exception:
+                if navigation:
+                    blocked_navigation = True
                 try: await route.abort()
                 except Exception: pass
-        await context.route('**/*', route_request)
+        # Popup requests may have no frame yet. Abort them at context scope,
+        # keeping their failures separate from the tracked page's navigations.
+        await context.route('**/*', lambda route: route.abort())
+        await page.route('**/*', route_request)
         page.on('dialog', lambda dialog: asyncio.create_task(dialog.dismiss()))
         PHASE = 'navigation'
-        await page.goto(config['url'], wait_until='domcontentloaded', timeout=45000)
-        await page.wait_for_timeout(config.get('settle_ms', 500))
-        if blocked_navigation:
+        initial = await page.goto(config['url'], wait_until='commit', timeout=45000)
+        if initial is None or initial.status != 200:
+            raise Rejected('navigation_failed')
+        while True:
+            snapshot = sequence
+            await page.wait_for_load_state('domcontentloaded')
+            await page.wait_for_timeout(config.get('settle_ms', 500))
+            if snapshot == sequence:
+                break
+        if blocked_navigation or latest is None or finished != latest:
             raise Rejected('navigation_denied')
         PHASE = 'extraction'
-        raw = await page.evaluate(EXTRACT)
+        raw = await page.evaluate(EXTRACT, WALL.pattern)
+        if blocked_navigation or snapshot != sequence:
+            raise Rejected('navigation_failed')
+        if raw.get('blocked'):
+            send({'type': 'refusal', 'reason': 'blocked_page', 'navigation': snapshot})
+            raise Rejected('blocked_page')
         result = {'title': text(raw['title'])[:240], 'excerpt': text(raw['excerpt'])[:2000],
                   'locator': raw['locator'], 'facts': [], 'published_at': None,
                   'document_key': config['document_id'], 'final_url': raw['url']}
@@ -120,7 +187,9 @@ async def extract(config):
             raise Rejected('empty_region')
         await context.close()
         await browser.close()
-    return result
+        if blocked_navigation or snapshot != sequence:
+            raise Rejected('navigation_failed')
+    return result, snapshot
 
 
 def main():
@@ -133,8 +202,8 @@ def main():
         for key in ('HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME'):
             Path(os.environ[key]).mkdir(mode=0o700, parents=True, exist_ok=True)
         import asyncio
-        result = asyncio.run(extract(receive()))
-        send({'type': 'result', 'data': result})
+        result, sequence = asyncio.run(extract(receive()))
+        send({'type': 'result', 'data': result, 'navigation': sequence})
     except BaseException as exc:
         send({'type': 'error', 'reason': 'browser_extraction_failed', 'error_type': type(exc).__name__, 'phase': PHASE})
         return 1

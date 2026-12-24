@@ -99,10 +99,25 @@ per KST day. Requests use the fixed
 serialized by exact hostname. News requests have a five-second minimum interval
 or the longer applicable Crawl-delay.
 Redirects, resources, bytes and job duration are also bounded. Volatile rates,
-hours and closures are rechecked before new discovery. 429 honors Retry-After,
-403/block screens stop the domain, and three consecutive 5xx require operator
-intervention. A successful response resets the failure streak. Embedded CAPTCHA
-scripts/contact forms do not by themselves count as a blocking challenge.
+hours and closures are rechecked before new discovery.
+
+HTTP and browser jobs stop on 202, 401, 402, 403, 407 or 451 and hold the exact
+responding hostname for 24 hours. Visible access denials, login or subscription
+walls, password fields and challenge instructions (including inside forms) cause
+the same hold. Passive CAPTCHA widgets, hidden templates and ordinary contact
+forms alone do not trigger a hold. A refusal ends the job without another route
+or account. The audit stores a fixed reason code. Existing longer holds survive.
+429 and 503 honor Retry-After with one-hour and five-minute defaults respectively.
+Other 5xx responses back off for five minutes. Three consecutive server failures
+require operator intervention. A successful response resets the failure streak.
+
+Browser evidence requires a completed main-frame HTTP 200 HTML or XHTML document.
+Each redirect and subsequent navigation goes through the gate and invalidates
+the previous document. The final URL and navigation number must match the latest
+approved response. Subresources cannot establish eligibility. After settling,
+the renderer checks for visible walls across the document, including overlays
+outside the evidence region. Form contents stay out of evidence and diagnostics.
+
 Disallowed discovered links are skipped individually; a full candidate budget
 pauses discovery and saves progress without discarding the fetched parent page.
 
