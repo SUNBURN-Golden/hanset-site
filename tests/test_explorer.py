@@ -8,12 +8,13 @@ import shutil
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'site'))
 import build_site as B
-from test_detail_evidence import sunday_fixture_cases, sunday_fixture_pages
+from test_detail_evidence import PARK_NOVEMBER, sunday_fixture_cases, sunday_fixture_pages
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -32,6 +33,9 @@ class Explorer(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.today = dt.date(2026, 10, 23)
+        cls.enterClassContext(patch.dict(B.CLOSED_ALL, {
+            'signiel-seoul': B.CLOSED_ALL['signiel-seoul'] | {'checked': '2026-10-18'},
+        }))
         cls.venues, events, *_ = B.load(cls.today)
         cls.by_slug = {v['slug']: v for v in cls.venues}
         cls.site = B.Site(cls.today, True)
@@ -336,6 +340,7 @@ class Explorer(unittest.TestCase):
                     for output in outputs:
                         self.assertIn(f'<strong>{B.E(label)}:</strong> {B.E(rendered)}', output)
 
+    @patch.dict(B.CLOSED_ALL, {'park-hyatt-seoul': PARK_NOVEMBER})
     def test_closed_days_expire(self):
         import datetime as _dt
         before = B.active_closed(_dt.date(2026, 10, 28))

@@ -515,6 +515,12 @@
   "CrossFit Zest": {
     "csv": "boxes",
     "slug": "crossfit-zest",
+    "sunday_evidence": {
+      "status": "no",
+      "source_kind": "official_page",
+      "source_url": "https://crossfitzest.cafe24.com/contact-us",
+      "checked_on": "2026-12-24"
+    },
     "kind": "크로스핏 박스",
     "title": "크로스핏 제스트",
     "location": "서울 서초구 (양재 본점)",
@@ -990,7 +996,7 @@
       ],
       [
         "휴관",
-        "2026년 점검 휴관: 사우나·스파 11월 12일(목)"
+        "2027년 3월 11일, 6월 10일, 9월 9일, 12월 9일 사우나·스파 점검 휴무"
       ],
       [
         "이용 대상",
