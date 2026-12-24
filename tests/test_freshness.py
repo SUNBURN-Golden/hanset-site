@@ -197,7 +197,7 @@ def test_venue_cards_detail_groups_and_checklists(inventory, age):
     for path in ('/finder/', '/sauna/', '/hyrox-seoul/'):
         card = article(pages[path], '/finder/freshness-sauna/')
         assert_evidence(card, B.dot(checked), age, 'https://example.org/venue')
-        assert 'card-evidence' in card
+        assert 'card-evidence' in card and 'price-evidence' not in card
         assert card.index('card-evidence') > card.index('</p>', card.index('card-meta'))
         assert ('₩24,000' in card) == (age >= 0)
         assert 'Dry sauna' in card
@@ -390,3 +390,24 @@ def test_missing_or_ambiguous_closure_and_affiliation_dates_are_unconfirmed(inve
         assert 'https://example.org/' in markup
         if raw: assert raw in markup
         assert B.dot(v['last_verified']) not in markup
+
+
+@pytest.mark.parametrize('venue_age,price_age', [(1, 90), (1, 91), (91, 1), (100, 120), (5, 60)])
+def test_card_price_age_is_independent_of_venue_age(inventory, venue_age, price_age):
+    v = inventory[0][0]
+    v['last_verified'] = TODAY - dt.timedelta(days=venue_age)
+    checked = TODAY - dt.timedelta(days=price_age)
+    v['c']['price_hours_evidence'] = {
+        'Price': dict(value=v['price_term'], source_kind='official_page',
+                      source_url=v['source'], checked_on=checked.isoformat())
+    }
+    pages = render(inventory)
+    for path in ('/finder/', '/sauna/', '/hyrox-seoul/'):
+        card = article(pages[path], '/finder/freshness-sauna/')
+        price = re.search(r'<p class="price-evidence">(.*?)</p>', card).group(1)
+        venue = re.search(r'<p class="card-evidence">(.*?)</p>', card).group(1)
+        assert_evidence(price, B.dot(checked), price_age, v['source'])
+        assert_evidence(venue, B.dot(v['last_verified']), venue_age, v['source'])
+        if path == '/finder/':
+            assert 'data-price="1"' in card
+            assert f'data-date="{v["last_verified"]}"' in card

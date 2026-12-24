@@ -29,7 +29,7 @@ def local_asset(dist, url):
 def inspect(page, errors):
     page.evaluate('async () => { await document.fonts.ready; }')
     if page.evaluate('''() => document.documentElement.scrollWidth > innerWidth ||
-        [...document.querySelectorAll('h1, .card-body h3, .home-ill-link, .search-records a, summary')]
+        [...document.querySelectorAll('h1, .venue-card, .card-body h3, .price-evidence, .home-ill-link, .search-records a, summary')]
           .some(el => {
           if (!el.clientWidth) return false;
           const css = getComputedStyle(el);

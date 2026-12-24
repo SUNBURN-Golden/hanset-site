@@ -306,6 +306,9 @@ table.t th{background:var(--surface-2);font-size:.82rem}
 .fact-source{display:block;font-size:.72rem;color:var(--muted);font-weight:400}
 .fact-source a{color:inherit}
 .card-evidence{margin:8px 0 0}
+.price-evidence{margin:4px 0;font-size:.72rem;color:var(--muted);overflow-wrap:anywhere}
+.price-evidence .fact-source{display:inline}
+.price-evidence a{text-decoration:underline}
 .card-evidence,.fact-source,.vmeta,.off{white-space:normal;overflow-wrap:anywhere}
 .fact-source .badge-old,.vmeta .badge-old{white-space:normal}
 .fact-extra{margin-top:4px}
@@ -397,6 +400,8 @@ body{padding-bottom:calc(64px + env(safe-area-inset-bottom))}
 .venue-card{display:grid;grid-template-columns:96px minmax(0,1fr);padding:0;border-radius:20px;overflow:hidden;box-shadow:none;background:var(--surface)}
 .card-image{display:block;width:100%;height:100%;min-height:112px;object-fit:cover;background:var(--surface-2);aspect-ratio:auto}
 .card-placeholder{min-height:112px;background:linear-gradient(160deg,var(--surface-2),var(--paper))}
+.grid.mini-venues{grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr))}
+.mini-venues .venue-card{grid-template-columns:96px minmax(0,1fr)}
 .card-body{padding:14px 14px 12px;min-width:0}
 .venue-card h3{font-size:1.05rem;line-height:1.3;margin:0 0 4px;letter-spacing:-.02em}
 .venue-card h3 a{display:inline-flex;align-items:center;min-height:var(--tap)}

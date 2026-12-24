@@ -610,7 +610,8 @@ def save_button(v):
 
 
 def fact_strip(v, today):
-    price = price_short(v) if headline_publication(v, today) else E(shown("Pending"))
+    price, evidence = compact_price(v, today)
+    price = price or E(shown("Pending"))
     dropin = ((FOREIGNER.get(v["slug"]) or {}).get("dropin") or "").strip()
     if confirmed_dropin(v):
         visitor = shown("Open to visitors")
@@ -627,7 +628,7 @@ def fact_strip(v, today):
              (shown("Cold plunge"), E(cold)), (shown("Source"), E(source)))
     items = "".join(f'<li><span>{label}</span><b>{value}</b></li>' for label, value in cells)
     aria = "확인된 사실" if LC.is_ko() else "Checked facts"
-    return f'<ul class="fact-strip spec-grid" aria-label="{aria}">{items}</ul>'
+    return f'<ul class="fact-strip spec-grid" aria-label="{aria}">{items}</ul>{evidence}'
 
 
 def venue_image_path(v):
@@ -1610,6 +1611,23 @@ def price_short(v):
     return (f'<span class="price-short" title="{E(full)}"><span aria-hidden="true">{E(short)}</span>'
             f'<span class="vh">{E(full)}</span></span>')
 
+
+_PRICE_UNSET = object()
+
+
+def compact_price(v, today, claim=_PRICE_UNSET):
+    """Return the short amount and any evidence distinct from the venue's."""
+    if claim is _PRICE_UNSET:
+        claim = headline_publication(v, today)
+    if claim is None:
+        return "", ""
+    evidence = ""
+    if claim.source_url != v["source"] or claim.checked_on != v["last_verified"]:
+        provenance = fact_provenance(v, claim.value, today, publication=claim)
+        evidence = f'<p class="price-evidence"><b>{shown("Price")}</b> {provenance}</p>'
+    return price_short(v), evidence
+
+
 def venue_facts(v, today):
     groups = []
     for label, rows in fact_groups(v):
@@ -1745,7 +1763,8 @@ def venue_sketch(v, cls="venue-sketch", lazy=True):
                     f'{loading_attr} decoding="async" alt="{("손그림: " + E(v["title"])) if LC.is_ko() else ("Hand-drawn illustration of " + E(v["title"]))}">')
     return ""
 
-def venue_contents(v, today, *, show_sunday=False):
+def venue_contents(v, today, *, show_sunday=False, price_claim=_PRICE_UNSET):
+    price, evidence = compact_price(v, today, price_claim)
     sunday = ""
     if show_sunday:
         checked = v["sunday_evidence"].checked_on if v["sunday"] != "unk" else None
@@ -1759,7 +1778,7 @@ def venue_contents(v, today, *, show_sunday=False):
     return (f'<a class="card-media" href="{href}" tabindex="-1" aria-hidden="true">{venue_media(v)}</a>'
             f'<div class="card-body"><h3><a href="{href}">{E(v["title"])}</a></h3>'
             f'<p class="card-type">{E(v["kind"])}</p><p class="card-meta">{E(place)}'
-            f'{(" · " + price_short(v)) if headline_publication(v, today) else ""}</p>'
+            f'{(" · " + price) if price else ""}</p>{evidence}'
             f'<p class="card-status"><span><b>{shown("Checked")}</b> {checked_txt}</span>'
             f'<span><b>{shown("Visitors")}</b> {visitors}</span>'
             f'<span><b>{shown("Cold plunge")}</b> {cold}</span></p>'
@@ -1771,12 +1790,13 @@ def venue_place(v):
     return (v.get("area") or v.get("location_en") or v.get("location") or v.get("city") or "").strip()
 
 def venue_card(v, today, *, preview=False):
+    price_claim = headline_publication(v, today)
     checked = v["last_verified"].isoformat() if v["last_verified"] else ""
-    attrs = (f'data-slug="{v["slug"]}" data-city="{v["city_key"]}" data-type="{v["kind_key"]}" data-sunday="{v["sunday"]}" data-price="{int(headline_publication(v, today) is not None)}" data-cf="{1 if v["off"]["cf"] else 0}" data-hyrox="{1 if v["off"]["hyrox"] else 0}" data-sub="{v["sub"]}" data-order="{v["order"]}" data-date="{checked}" data-title="{E(v["title"])}" '
+    attrs = (f'data-slug="{v["slug"]}" data-city="{v["city_key"]}" data-type="{v["kind_key"]}" data-sunday="{v["sunday"]}" data-price="{int(price_claim is not None)}" data-cf="{1 if v["off"]["cf"] else 0}" data-hyrox="{1 if v["off"]["hyrox"] else 0}" data-sub="{v["sub"]}" data-order="{v["order"]}" data-date="{checked}" data-title="{E(v["title"])}" '
              f'data-dropin="{1 if confirmed_dropin(v) else 0}" data-cold="{1 if confirmed_cold(v) else 0}" data-visitor="{1 if confirmed_visitor(v) else 0}" '
              f'data-place="{E(venue_place(v))}" data-name="{E(search_text(v))}"')
     extra = (f'<button type="button" class="preview-btn" data-preview="{E(v["slug"])}">{shown("Preview")}</button>' if preview else "")
-    body = venue_contents(v, today, show_sunday=True)
+    body = venue_contents(v, today, show_sunday=True, price_claim=price_claim)
     if extra:
         body = body.replace('<div class="card-tools">', f'<div class="card-tools">{extra}', 1)
     return f'<article class="card venue-card" {attrs}>{body}</article>'
@@ -1855,7 +1875,7 @@ def feature_body(feat, venues, today):
 <ul><li>Open / Pro (개인)</li><li>Doubles / Doubles Pro (2인)</li><li>Relay: 4인 팀, 각자 2×1km와 스테이션 하나</li></ul>
 <div class="note">종목·성별 무게는 공식 페이지에 있어요. 시즌마다 기준이 바뀔 수 있으니 <a href="https://hyrox.com/the-fitness-race/" rel="noopener noreferrer">HYROX 공식 가이드</a>를 봐 주세요. 접수 상태와 참가비는 공식 페이지 본문에서 확인하지 못해 싣지 않았어요.</div>
 <h2>HYROX 훈련 참고</h2><p>공식 페이지에서 HYROX 수업이나 드롭인이 확인된 곳이에요. 가격은 확인된 곳만 보여 드려요.</p></div>
-<div class="grid g3">{hv}</div>
+<div class="grid mini-venues">{hv}</div>
 <div class="page"><p class="muted">확인된 사우나와 박스는 <a href="{U("/finder/")}">찾기</a>에서 볼 수 있어요.</p>
 <p class="muted">{safety_text()}</p><p class="muted">확인 {dot(feat["last_verified"])} {freshness(feat["last_verified"], today)} · 출처 <a href="{E(feat["url"])}" rel="noopener noreferrer">{E(feat["source_label"])}</a> · <a href="https://hyrox.com/the-fitness-race/" rel="noopener noreferrer">HYROX 공식</a></p></div>'''
     return f'''<section class="hero" data-event-page {event_attrs(feat, today)} {metadata}>
@@ -1874,7 +1894,7 @@ def feature_body(feat, venues, today):
 <ul><li>Open / Pro (solo)</li><li>Doubles / Doubles Pro (pairs)</li><li>Relay: teams of 4, each runs 2×1km and one station</li></ul>
 <div class="note">Weights by division and gender are on the official page. Standards can change by season; see the <a href="https://hyrox.com/the-fitness-race/" rel="noopener noreferrer">official HYROX guide</a>. Registration status and fees weren’t in the official page text, so they're not listed.</div>
 <h2>HYROX training reference</h2><p>Places with HYROX classes or drop-ins confirmed on their official pages. Prices only when verified.</p></div>
-<div class="grid g3">{hv}</div>
+<div class="grid mini-venues">{hv}</div>
 <div class="page"><p class="muted">Find verified saunas and boxes in the <a href="/finder/">Finder</a>.</p>
 <p class="muted">{SAFETY}</p><p class="muted">Checked {dot(feat["last_verified"])} {freshness(feat["last_verified"], today)} · Source <a href="{E(feat["url"])}" rel="noopener noreferrer">{E(feat["source_label"])}</a> · <a href="https://hyrox.com/the-fitness-race/" rel="noopener noreferrer">HYROX official</a></p></div>'''
 
@@ -1972,7 +1992,8 @@ def korea_map():
 def place_sheet(venues, today):
     panels = []
     for v in venues:
-        price = price_short(v) if headline_publication(v, today) else shown("Pending")
+        price, evidence = compact_price(v, today)
+        price = price or E(shown("Pending"))
         visitor = shown("Open to visitors") if confirmed_dropin(v) else shown("Pending")
         cold = shown("Yes") if confirmed_cold(v) else shown("Pending")
         checked = dot(v["last_verified"]) if v["last_verified"] else shown("date not confirmed")
@@ -1986,7 +2007,7 @@ def place_sheet(venues, today):
             f'<p class="sheet-place">{E(place)}</p>'
             f'<ul class="sheet-facts"><li><span>{shown("Checked")}</span><b>{E(checked)}</b></li>'
             f'<li><span>{shown("Price")}</span><b>{price}</b></li><li><span>{shown("Visitors")}</span><b>{E(visitor)}</b></li>'
-            f'<li><span>{shown("Cold plunge")}</span><b>{E(cold)}</b></li><li><span>{shown("Source")}</span><b>{E(source)}</b></li></ul>'
+            f'<li><span>{shown("Cold plunge")}</span><b>{E(cold)}</b></li><li><span>{shown("Source")}</span><b>{E(source)}</b></li></ul>{evidence}'
             f'<div class="sheet-actions"><a class="btn btn-d" href="{U("/finder/" + v["slug"] + "/")}">{shown("See details")}</a>'
             f'<a class="btn btn-o" href="{E(map_url(v))}" rel="noopener noreferrer">{shown("Directions")}</a>'
             f'{save_button(v)}</div></article>')
