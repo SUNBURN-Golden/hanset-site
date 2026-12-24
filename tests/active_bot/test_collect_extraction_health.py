@@ -1,5 +1,6 @@
 """Isolated DeepSeek-only completion, evidence, retry and reporting fixtures."""
 from contextlib import closing
+from dataclasses import replace
 from datetime import timedelta
 import json
 import sqlite3
@@ -20,6 +21,8 @@ def only(monkeypatch):
     monkeypatch.setenv('DEEPSEEK_API_KEY', KEY)
     monkeypatch.setattr(deepseek, 'eligible_qwen_key', lambda _: pytest.fail('other provider'))
     monkeypatch.setattr(deepseek.codex_exec.CodexExec, 'complete', lambda *a: pytest.fail('other provider'))
+    # Finish recovery before offline reports check the ledger and its WAL sidecars.
+    monkeypatch.setattr(service.codex_exec, 'schedule_recovery', service.codex_exec.recover)
 
 
 def envelope(content, stop='stop'):
@@ -71,6 +74,26 @@ def test_fenced_batch_never_commits_bad_document(tmp_path, monkeypatch, claim, r
     assert report['totals']['fence_recovered'] == report['totals']['isolated_items'] == 1
     assert report['new_model_claims'] == 5 and report['channels'] == {'extraction': 1}
     assert not report['split_outcomes'] and KEY not in json.dumps(report)
+
+
+def test_extra_wrapper_key_rejects_even_grounded_items(tmp_path, monkeypatch):
+    settings, path, _, _, _ = _fake_workset(tmp_path, monkeypatch, 1)
+
+    def respond(items, _):
+        answer = json.loads(json.loads(_hours_answer(items)._body)['choices'][0]['message']['content'])
+        return _envelope(dict(answer, extra='fixture-only'))
+
+    model = WebModel(respond)
+    model.probe = healthy()
+    result = service.run_web(settings, targets_path=path, clock=FakeClock(), session=model, testing=True)
+    assert result['reason'] == 'model_invalid' and len(model.calls) == 1
+    report = model_report.usage(settings)
+    assert report['invalid_reasons'] == {'batch_schema': 1}
+    assert report['outcomes']['model_invalid'] == 1
+    assert 'fixture-only' not in json.dumps(report)
+    with ledger(settings.data_dir / 'collector.sqlite3') as db:
+        assert not db.execute('SELECT 1 FROM receipts').fetchone()
+        assert not db.execute('SELECT 1 FROM claims').fetchone()
 
 
 def test_metrics_conserve_invalid_calls_and_count_split_children(tmp_path, monkeypatch):
@@ -165,6 +188,63 @@ def test_legacy_ledger_pending_markers_and_alternating_errors(tmp_path, monkeypa
         runtime.complete_web(db, '2026-01-01', row['url'], 'applied', venue=('other', 'v'))
         runtime.complete_web(db, '2026-01-01', row['url'], 'blocked')
         assert runtime.retry_hold(db, dict(row, content_hash='b'*64), clock) == 'review'
+
+
+@pytest.mark.parametrize('suffix', ['', '/'], ids=['add-slash', 'remove-slash'])
+@pytest.mark.parametrize('changed_final', [
+    'https://spa-0.example.test/other',
+    'https://other.example.test/visit',
+    'https://spa-0.example.test/visit?branch=other',
+], ids=['path', 'host', 'query'])
+def test_final_url_slash_preserves_only_the_original_binding(tmp_path, monkeypatch, changed_final, suffix):
+    settings, path, (canonical,), pages, fetched = _fake_workset(tmp_path, monkeypatch, 1)
+    requested = canonical + suffix
+    if suffix:
+        targets = json.loads(path.read_text())
+        targets['targets'][0]['official_urls'] = [requested]
+        path.write_text(json.dumps(targets))
+        pages[requested] = pages.pop(canonical)
+    clock = FakeClock()
+    model = WebModel(lambda items, _: _hours_answer(items))
+    model.probe = healthy()
+    fetch = service.Fetcher.fetch
+
+    def visit(final):
+        def redirect(self, url, **kwargs):
+            assert kwargs['url_allowed'](final)
+            return replace(fetch(self, url, **kwargs), url=final)
+
+        monkeypatch.setattr(service.Fetcher, 'fetch', redirect)
+        fetched.clear()
+        result = service.run_web(settings, targets_path=path, clock=clock, session=model, testing=True)
+        assert fetched == [requested]
+        assert len(model.calls) == len(model.probes) == 1
+        clock.sleep(86400)
+        return result['counts']
+
+    assert visit(requested)['committed'] == 1
+    opposite = canonical if suffix else canonical + '/'
+    for final in (opposite, requested):
+        assert visit(final)['unchanged'] == 1
+        with ledger(settings.data_dir / 'collector.sqlite3') as db:
+            receipt, = db.execute('SELECT requested_url,final_url,binding_current,authorization_json FROM receipts')
+            assert receipt[:3] == (canonical, canonical, 1)
+            assert json.loads(receipt['authorization_json'])['final_url'] == canonical
+            assert db.execute('SELECT COUNT(*) FROM claims').fetchone()[0] == 1
+        with ledger(settings.active_dir / 'collect-runtime.sqlite3') as db:
+            assert not db.execute('SELECT 1 FROM extraction_retries').fetchone()
+
+    assert visit(changed_final)['binding_review'] == 1
+    pages[requested] += ' changed'
+    assert visit(changed_final)['binding_review'] == 1
+    with ledger(settings.data_dir / 'collector.sqlite3') as db:
+        receipt, = db.execute('SELECT final_url,binding_current FROM receipts')
+        assert tuple(receipt) == (canonical, 0)
+        assert db.execute('SELECT COUNT(*) FROM claims').fetchone()[0] == 1
+        assert not db.execute('SELECT 1 FROM fact_candidates').fetchone()
+    with ledger(settings.active_dir / 'collect-runtime.sqlite3') as db:
+        retry, = db.execute('SELECT reason,retry_state FROM extraction_retries')
+        assert tuple(retry) == ('source_binding_changed', 'review')
 
 
 def test_rules_binding_review_is_sticky_until_original_grant_returns(tmp_path, monkeypatch):
