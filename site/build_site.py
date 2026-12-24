@@ -3213,9 +3213,10 @@ def main(*, release_date=None):
     if a.verified_examples and a.release: sys.exit("ERROR: --verified-examples is preview-only; never with --release")
     if a.verified_examples:
         vevents = VF.load_events(VERIFIED / "examples/events.example.json", today, allow_example=True)
-        creators = VF.load_creators(VERIFIED / "examples/creators.example.json", allow_example=True)
+        creators = VF.load_creators(VERIFIED / "examples/creators.example.json", today, allow_example=True)
     else:
-        vevents = VF.load_events(VERIFIED / "events.json", today); creators = VF.load_creators(VERIFIED / "creators.json")
+        vevents = VF.load_events(VERIFIED / "events.json", today)
+        creators = VF.load_creators(VERIFIED / "creators.json", today)
     inventory = reconcile_events(events, vevents, today)
     for warning in inventory.warnings:
         print(f"WARN: {warning}", file=sys.stderr)

@@ -265,3 +265,12 @@ def test_mobile_finder_matches_exact_url_and_all_restored_cards():
         assert not check_mobile.finder_matches(changed, *args, ['alpha', 'beta'])
     assert check_mobile.finder_matches(check_mobile.ORIGIN + '/finder/?q=Seoul++sauna',
                                        {'q': check_mobile.QUERY}, ['alpha'], ['alpha'])
+
+
+def test_creator_verification_date_in_report():
+    creator = dict(id='runner', display_name='Runner', handle='@runner', platform='other',
+                   focus=['run'], profile_url='https://example.org/runner', verified_on=str(TODAY))
+    future = dict(creator, id='future', verified_on=str(TODAY + dt.timedelta(days=1)))
+    report = Q.content_report(TODAY, [], [], closures={}, month={}, feed=[],
+                              creators=[creator, future], articles=[])
+    assert report['issues'] == [{'kind': 'creator', 'slug': None, 'reason': 'invalid_record'}]

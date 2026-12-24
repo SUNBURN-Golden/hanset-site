@@ -158,6 +158,44 @@ def test_curated_schedule_conflict(inventory, field):
         assert past.warnings and not past.calendar and past.published[0]['feature']
 
 
+@pytest.mark.parametrize('include_creator', [True, False])
+def test_verified_feeds_release(tmp_path, monkeypatch, capsys, include_creator):
+    tomorrow = BEFORE + dt.timedelta(days=1)
+    event = feed_event(start=tomorrow, end=tomorrow)
+    events = [event, dict(event, id='bad-url', title='RejectedFixture', source_url='https://['),
+              dict(event, id='future', title='RejectedFixture', verified_on=tomorrow),
+              dict(event, id='second', title='Second verified race')]
+    creator = dict(id='runner', display_name='Fixture Runner', handle='@runner', platform='other',
+                   profile_url='https://example.org/runner', focus=['run'], verified_on=BEFORE)
+    creators = [dict(creator, display_name='RejectedFixture', verified_on=tomorrow),
+                dict(creator, display_name='RejectedFixture', profile_url='https://example.org:65536')]
+    if include_creator:
+        creators.append(creator)
+    for key, rows in [('events', events), ('creators', creators)]:
+        (tmp_path / (key + '.json')).write_text(json.dumps({'version': 1, key: rows}, default=str))
+
+    out = tmp_path / 'release'
+    monkeypatch.setattr(B, 'VERIFIED', tmp_path)
+    monkeypatch.setattr(sys, 'argv', ['build_site.py', '--release', '--today', str(BEFORE), '--out', str(out)])
+    B.main()
+    log = capsys.readouterr()
+    assert 'leak check OK' in log.out and 'RejectedFixture' not in log.out + log.err
+    calendar = (out / 'events.ics').read_text()
+    sitemap = (out / 'sitemap.xml').read_text()
+    for prefix in ('', 'ko'):
+        page = (out / prefix / 'events/index.html').read_text()
+        for text in (page, calendar):
+            assert event['title'] in text and 'Second verified race' in text
+            assert 'RejectedFixture' not in text
+        profiles = out / prefix / 'creators/index.html'
+        assert profiles.exists() == include_creator
+        assert ('/creators/' in page) == include_creator
+        assert ('/creators/' in sitemap) == include_creator
+        if include_creator:
+            markup = profiles.read_text()
+            assert creator['display_name'] in markup and 'RejectedFixture' not in markup
+
+
 def test_mixed_incheon_release(inventory, tmp_path, capsys):
     venues, feature = inventory
     today = dt.date(2026, 12, 24)

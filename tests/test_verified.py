@@ -1,5 +1,7 @@
 """Validator tests for data/verified feeds. Run: python -m unittest discover -s tests"""
 import datetime as dt, json, sys, tempfile, unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "site"))
 import verified as VF
@@ -43,15 +45,87 @@ class EventValidation(unittest.TestCase):
         self.assertEqual(VF.validate_event(ev(example=True), TODAY)[1], "example")
 
 class CreatorValidation(unittest.TestCase):
-    def test_valid(self): self.assertIsNotNone(VF.validate_creator(cr())[0])
+    def test_valid(self): self.assertIsNotNone(VF.validate_creator(cr(), TODAY)[0])
     def test_rules(self):
-        self.assertIsNone(VF.validate_creator(cr(handle="no-at"))[0])
-        self.assertIsNone(VF.validate_creator(cr(platform="tiktok"))[0])
-        self.assertIsNone(VF.validate_creator(cr(profile_url="http://x.com/a"))[0])
-        self.assertIsNone(VF.validate_creator(cr(focus=[]))[0])
-        self.assertIsNone(VF.validate_creator(cr(city=FAKE_PHONE.replace("-", " ")))[0])
+        self.assertIsNone(VF.validate_creator(cr(handle="no-at"), TODAY)[0])
+        self.assertIsNone(VF.validate_creator(cr(platform="tiktok"), TODAY)[0])
+        self.assertIsNone(VF.validate_creator(cr(profile_url="http://x.com/a"), TODAY)[0])
+        self.assertIsNone(VF.validate_creator(cr(focus=[]), TODAY)[0])
+        self.assertIsNone(VF.validate_creator(cr(city=FAKE_PHONE.replace("-", " ")), TODAY)[0])
+
+class SharedValidation(unittest.TestCase):
+    feeds = ((ev, VF.validate_event), (cr, VF.validate_creator))
+
+    def test_evidence_date(self):
+        for make, validate in self.feeds:
+            for age in (0, 1, 91):
+                checked = TODAY - dt.timedelta(days=age)
+                item, reason = validate(make(verified_on=str(checked)), TODAY)
+                self.assertIsNone(reason)
+                self.assertEqual(item["verified_on"], checked)
+            missing = make()
+            del missing["verified_on"]
+            self.assertEqual(validate(missing, TODAY), (None, "bad verified_on"))
+            for value in ("2026-10-22", "2026-02-29", "2026-10-21T00:00", "20261021",
+                          "2026-10-21\n", None, [], 1):
+                self.assertEqual(validate(make(verified_on=value), TODAY), (None, "bad verified_on"))
+
+    def test_complete_tokens(self):
+        for make, validate in self.feeds:
+            for value in ("", "x"*65, "UPPER", "a b", "a\n", "a\x00", "<x>", {}, [], 5):
+                self.assertEqual(validate(make(id=value), TODAY), (None, "bad id"))
+        for key, value in (("focus", ["run\n"]), ("handle", "@runner\n")):
+            self.assertEqual(VF.validate_creator(cr(**{key: value}), TODAY), (None, "bad " + key))
+
+    def test_destinations(self):
+        invalid = [
+            "[", "[::1", "[broken]", "[::1]extra", "prefix[::1]", "[v1.xyz]", ":443",
+            "bad..org", "-bad.org", "bad-.org", "bad_host.org", "x"*64 + ".org",
+            "xn--a.org", "example.org／hidden", "example.org%2fother", "example.org\\other", "example.org/\n",
+            "example.org/\x00", "example.org/<bad>", "example.org/%xx", "example.org/" + FAKE_MAIL,
+            "@example.org", "user" + chr(64) + "example.org", "user:pass" + chr(64) + "example.org",
+            "localhost", "server", "app.localhost", "name.local", "host.internal", "host.home.arpa",
+            "127.1", "0177.0.0.1", "0x7f000001", str((127 << 24) + 1), "999.0.0.1",
+            "127.0.0.1", "10.0.0.1", "169.254.1.1", "100.64.0.1", "224.0.0.1", "240.0.0.1",
+            "[::]", "[::1]", "[::ffff:127.0.0.1]", "[fe80::1]", "[fc00::1]", "[ff02::1]",
+            "[2001:db8::1]", "[2606:4700:4700::1111%eth0]",
+        ] + ["example.org:" + port for port in ("", "abc", "-1", "0", "65536", "443:443")]
+        for make, validate, key in ((ev, VF.validate_event, "official_url"),
+                                    (ev, VF.validate_event, "source_url"),
+                                    (cr, VF.validate_creator, "profile_url")):
+            for suffix in invalid:
+                with self.subTest(field=key, suffix=suffix):
+                    row = make(**{key: "https://" + suffix})
+                    self.assertEqual(validate(row, TODAY), (None, "bad " + key))
+            for url in ("https://sub.example.org:443/서울?q=a%20b&n=3#place",
+                        "https://한글.kr/", "https://8.8.8.8:1", "https://[2606:4700:4700::1111]:65535/"):
+                item, reason = validate(make(**{key: url}), TODAY)
+                self.assertIsNone(reason)
+                self.assertEqual(item[key], url)
+
 
 class Loading(unittest.TestCase):
+    def test_mixed_feeds_and_safe_warnings(self):
+        rows = {
+            "events": [ev(id="later"), ev(id="marker\nWARN", title="Marker"),
+                       ev(id="marker", official_url="https://[marker"), ev(example=True),
+                       ev(start="2026-01-01", end=None), ev(id="first", start=str(TODAY))],
+            "creators": [cr(id="zed", display_name="Zed"), cr(id={"Marker": ["Marker"]}),
+                         cr(id="alpha", display_name="Marker", verified_on="2026-10-22"),
+                         cr(id="alpha", display_name="Alpha"), cr(id="alpha"), cr(example=True)],
+        }
+        with tempfile.TemporaryDirectory() as d, redirect_stdout(StringIO()) as warnings:
+            path = Path(d) / "feed.json"
+            path.write_text(json.dumps(dict(version=1, **rows)))
+            self.assertEqual([e["id"] for e in VF.load_events(path, TODAY)], ["first", "later"])
+            self.assertEqual([c["display_name"] for c in VF.load_creators(path, TODAY)], ["Alpha", "Zed"])
+        self.assertEqual(warnings.getvalue().splitlines(), [
+            "WARN: verified event dropped (row 2, bad id)",
+            "WARN: verified event dropped (row 3, bad official_url)",
+            "WARN: verified creator dropped (row 2, bad id)",
+            "WARN: verified creator dropped (row 3, bad verified_on)",
+        ])
+
     def test_missing_empty_broken_files_hide_section(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "events.json"
