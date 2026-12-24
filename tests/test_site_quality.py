@@ -1,4 +1,4 @@
-"""Synthetic release pages and browser-free search checks. No live files or requests."""
+"""Offline release, input review and browser-free search checks."""
 import datetime as dt
 import json
 from pathlib import Path
@@ -116,6 +116,12 @@ def test_release_metadata_and_mutations(rendered, tmp_path):
     sitemap = tmp_path / 'sitemap.xml'
     sitemap.write_text('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + entries + '</urlset>')
     assert Q.release_report(tmp_path) == {'pages': len(urls), 'errors': {}}
+    emitted = tmp_path / 'venues.json'
+    emitted.write_text(json.dumps({'_readme': '광고', '@type': 'Person',
+                                   'text': 'fixture' + chr(64) + 'example.invalid'}))
+    assert Q.release_report(tmp_path)['errors'] == {
+        'wording.advertising': 1, 'privacy.personal': 1, 'contact.email': 1}
+    emitted.unlink()
     assert rendered.modified['/finder/alpha/'] == TODAY - dt.timedelta(days=90)
     assert rendered.modified['/magazine/story/'] == dt.date(2026, 10, 12)
     assert rendered.modified['/'] is None
@@ -233,6 +239,123 @@ def test_offline_browser_asset_guard(tmp_path):
     for url in ['https://other.test/', 'https://release.test/../index.html',
                 'https://release.test/%2e%2e/index.html', 'https://release.test/test.env']:
         assert check_mobile.local_asset(tmp_path, url) is None
+
+
+@pytest.fixture
+def inputs(tmp_path):
+    content = tmp_path / 'site/content'
+    content.mkdir(parents=True)
+    for name in ('events', 'venues'):
+        (content / f'{name}.json').write_text('{}')
+    for name in Q.manifest.CSV_FIELDS:
+        (tmp_path / name).write_text('name\n')
+    return content
+
+
+@pytest.mark.parametrize('record', [
+    {'facts': [['광'], ['고']]},
+    {'price_label': 'per person'},
+    {'price_label': 'per person', 'other': 'neutral'},
+    {'contact': "hanset@soulbound.co.kr"},
+])
+def test_json_input_boundaries(inputs, tmp_path, record):
+    (inputs / 'venues.json').write_text(json.dumps({'_readme': '광고'}))
+    (inputs / 'venues_en.json').write_text(json.dumps(record, ensure_ascii=False))
+    assert Q.public_input_review(tmp_path) == {}
+
+
+@pytest.mark.parametrize('raw,rule', [
+    ('{"price_label":"per person","text":"광고"}', 'wording.advertising'),
+    (r'{"text":"\uad11\uace0"}', 'wording.advertising'),
+    ('{"@type":"Person"}', 'privacy.personal'),
+    (r'{"@type":["Place","p\u0045rson"]}', 'privacy.personal'),
+    ('{"birthDate":"neutral"}', 'privacy.personal'),
+    ('{"homeAddress":"neutral"}', 'privacy.personal'),
+    (r'{"national\u0049d":"neutral"}', 'privacy.personal'),
+    ('{"text":"personal contact: neutral"}', 'privacy.personal'),
+    ('{"text":"boost immunity"}', 'wording.health'),
+    ('{"text":"google-analytics"}', 'resource.tracker'),
+    ('{"text":"runport"}', 'wording.forbidden'),
+])
+def test_nested_input_rules(inputs, tmp_path, raw, rule):
+    (inputs / 'venues.json').write_text(
+        '{"_readme":"neutral","Sample":{"csv":"boxes","facts":[' + raw + ']}}')
+    assert Q.public_input_review(tmp_path) == {rule: 1}
+
+
+def test_input_rule_counts(inputs, tmp_path):
+    (inputs / 'venues.json').write_text(json.dumps({
+        '_readme': '광고', 'Sample': {'csv': 'boxes', '_readme': '광고',
+                                             'facts': ['광고', {'birthDate': 'neutral'}]}}))
+    (inputs / 'venues_en.json').write_text(json.dumps({'_readme': '광고'}))
+    assert Q.public_input_review(tmp_path) == {'wording.advertising': 2, 'privacy.personal': 1}
+
+
+@pytest.fixture
+def quality_cli(inputs, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(B, 'DATA', tmp_path)
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    monkeypatch.setattr(B, 'load', lambda today: ([], []))
+    monkeypatch.setattr(B, 'CLOSED_ALL', {})
+    monkeypatch.setattr(B, 'CLOSED_MONTH', {})
+    monkeypatch.setattr(B, 'published_articles', lambda: [])
+    monkeypatch.setattr(Q, 'feed_rows', lambda name: [])
+
+    def run(status, *args):
+        monkeypatch.setattr(sys, 'argv', ['check_quality.py', '--today', str(TODAY), *args])
+        assert Q.main() == status
+        output = capsys.readouterr()
+        assert not output.err
+        return json.loads(output.out)
+    return run
+
+
+@pytest.mark.parametrize('kind', ['email', 'phone'])
+@pytest.mark.parametrize('escaped', [False, True])
+def test_input_contact_advisory(inputs, quality_cli, kind, escaped):
+    if kind == 'email':
+        value = 'fixture' + chr(64) + 'example.invalid'
+        char = chr(64)
+    else:
+        value = '010-' + '2' * 4 + '-' + '3' * 4
+        char = '2'
+    raw = json.dumps({'nested': [{'text': value}]})
+    if escaped:
+        raw = raw.replace(char, r'\u%04x' % ord(char))
+    (inputs / 'venues_en.json').write_text(raw)
+    assert quality_cli(0) == {'as_of': str(TODAY), 'input_review': {'contact.' + kind: 1},
+                              'content': {'counts': {}, 'issues': []}}
+
+
+@pytest.mark.parametrize('raw', [
+    b'{"fixture": broken}', b'{"fixture":1,"fixture":2}',
+    b'[{"fixture":1,"fixture":2}]', b'"\xff"',
+])
+def test_invalid_json_is_redacted(inputs, quality_cli, raw):
+    (inputs / 'venues_en.json').write_bytes(raw)
+    assert quality_cli(1) == {'as_of': str(TODAY), 'invalid_inputs': True}
+
+
+def test_quality_cli_editorial_and_release_status(quality_cli, monkeypatch, tmp_path):
+    monkeypatch.setattr(B, 'CLOSED_MONTH', {'month': '2020-01', 'items': [{}]})
+    report = quality_cli(0)
+    assert report['content']['counts'] == {'refresh_calendar': 1}
+    assert report['input_review'] == {} and 'release' not in report
+    assert quality_cli(1, '--dist', str(tmp_path))['release']['errors'] == {'invalid_release': 1}
+
+
+def test_quality_without_site_packages():
+    result = subprocess.run([sys.executable, '-E', '-S', 'site/check_quality.py'],
+                            cwd=Path(__file__).resolve().parents[1], capture_output=True, check=True)
+    report = json.loads(result.stdout)
+    assert report['content'] and 'invalid_inputs' not in report and 'release' not in report
+
+
+def test_missing_playwright(monkeypatch, capsys, tmp_path):
+    monkeypatch.setitem(sys.modules, 'playwright.sync_api', None)
+    monkeypatch.setattr(sys, 'argv', ['check_mobile.py', '--dist', str(tmp_path)])
+    assert check_mobile.main() == 2
+    assert json.loads(capsys.readouterr().out) == {'error': 'playwright_unavailable'}
 
 
 def test_public_input_review_scans_only_projected_csv_data(tmp_path):

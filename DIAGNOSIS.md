@@ -1,3 +1,5 @@
+> **Historical diagnosis — 2026-11-03.** This document describes the former schematic SVG venue map, removed in #78. Finder subsequently received a different map implementation in #181. The helper names, test target and screenshot paths below belong to the retired implementation and should not be used for current verification.
+
 # Map visibility diagnosis (2026-11-03 KST)
 Live check of / and /finder/ at 1280 and 390, light and dark (before: /workspace/map-1103/before/*.png).
 - No technical failure: the map is an inline SVG with no tiles or API. It has a non-zero height (561px at desktop, 429px at mobile) and all 49 pins render. The only console error is the Cloudflare Insights beacon being blocked by CSP, which is unrelated.

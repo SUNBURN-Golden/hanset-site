@@ -31,8 +31,25 @@ python3 -m pytest -q \
   tests/test_drawing_disclaimer.py tests/test_drawing_hangul.py \
   tests/test_explorer.py tests/test_featured_events.py \
   tests/test_freshness.py tests/test_leak_check.py \
-  tests/test_redesign.py tests/test_verified.py tests/test_view_words.py
+  tests/test_redesign.py tests/test_site_quality.py \
+  tests/test_verified.py tests/test_view_words.py
 ```
+
+### Offline verification
+
+Follow the [offline verification steps](site/README.md#offline-verification)
+from the repository root. Build a fresh release with Python 3.11+, FontTools
+and Brotli from [site/requirements.txt](site/requirements.txt). After a
+successful build, check the same output directory with both scripts.
+
+- `python3 site/check_quality.py --dist "$verify_dir/release"` uses Python
+  3.11+, repository modules and Asia/Seoul timezone data. Advisory input and
+  editorial findings allow exit 0. Invalid inputs or release errors give exit 1.
+  The builder itself exits 2 on emitted-output leak failures.
+- `"$verify_dir/browser/bin/python" site/check_mobile.py --dist "$verify_dir/release"`
+  uses a separate Playwright environment with Chromium and its system libraries.
+  Exit 0 means all viewports passed, 1 means checks failed and 2 means browser
+  verification was unavailable. Both scripts also exit 2 for invalid arguments.
 
 ### Release build verification
 
