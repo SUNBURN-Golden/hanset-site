@@ -263,10 +263,10 @@ def content_report(today, venues, events, *, closures, month, feed, creators, ar
         else:
             age('event', key, event['last_verified'])
             review('event', key, event['url'])
-    for kind, entries, validator in [('feed', feed, lambda x: site.VF.validate_event(x, today)),
+    for kind, entries, validator in [('feed', feed, site.VF.validate_event),
                                      ('creator', creators, site.VF.validate_creator)]:
         for row in entries:
-            item, error = validator(row)
+            item, error = validator(row, today)
             if error:
                 flag(kind, None, 'ended' if error == 'past' else 'invalid_record')
             else:
