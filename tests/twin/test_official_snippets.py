@@ -160,6 +160,8 @@ def test_snippet_source_classification(env, tmp_path, monkeypatch, website, sour
 
 
 @pytest.mark.parametrize('host', [
+    'feverup.com', 'hotelincn.com', 'ticket.interpark.com', 'tripadvisor.co.kr',
+    'kkday.com', 'yeogi.com', 'kko.to', 'wemakeprice.com', 'tmon.co.kr',
     'veltra.com', 'www.booking.com', 'kr.agoda.com', 'klook.com', 'kr.trip.com', 'booking.naver.com',
 ])
 def test_marketplace_website_never_grants_ownership(env, tmp_path, host):

@@ -7,7 +7,7 @@ import pytest
 from hanset_active.collect import CollectError, ground, store
 from hanset_active.collect.official_review import OfficialReview
 from hanset_active.collect.policy_audit import diagnose
-from hanset_active.collect.promotion_ops import run_policy_propose
+from hanset_active.collect.promotion_ops import _proposal_rows, run_policy_propose
 from hanset_active.collect.promotion_policy import load_policy
 from hanset_active.collect.targets import source_authorization
 from hanset_active.db import connect
@@ -28,7 +28,17 @@ def inventory(website, *urls, **overrides):
 
 
 @pytest.mark.parametrize('host', [
-    'www.airbnb.co.kr', 'travelmyth.com', 'hotels.example', 'booking.com',
+    'feverup.com', 'www.feverup.com', 'm.feverup.com', 'hotelincn.com', 'interpark.com',
+    'interparktriple.com', 'ticket.interpark.com', 'tickets.interpark.com', 'booking.com',
+    'agoda.com', 'trip.com', 'klook.com', 'kkday.com', 'expedia.com', 'expedia.co.kr',
+    'hotels.com', 'yanolja.com', 'yanolja.co.kr', 'goodchoice.kr', 'yeogi.com', 'tmon.co.kr',
+    'wemakeprice.com', 'tripadvisor.com', 'tripadvisor.co.kr', 'www.tripadvisor.co.kr',
+    'tripadvisor.co.uk', 'www.tripadvisor.co.uk', 'travelmyth.com', 'yelp.com', 'trivago.com',
+    'kayak.com', 'airbnb.com', 'airbnb.co.kr', 'booking.naver.com', 'BOOKING.NAVER.COM.',
+    'place.naver.com', 'm.place.naver.com', 'map.naver.com', 'naver.me', 'map.kakao.com',
+    'place.map.kakao.com', 'kko.to', 'maps.google.com', 'maps.google.co.kr', 'google.com',
+    'google.co.kr', 'goo.gl', 'maps.app.goo.gl', 'g.page', 'openstreetmap.org', 'FEVERUP.COM.',
+    'www.airbnb.co.kr', 'hotels.example',
     'obud.co', 'saunaasia.com', 'findmynextrace.com', 'hyresult.com',
     'hyroxbenelux.com', 'roxskin.example', 'daangn.com', 'marketplace.example',
     'blog.sample.test', 'news.sample.test', 'spa.chosun.com', 'portal.sample.test',
@@ -37,6 +47,8 @@ def inventory(website, *urls, **overrides):
     'listing.example', 'medium.com', 'sample.tistory.com', 'pstatic.net',
 ])
 def test_platform_cannot_become_official_by_being_recorded(host):
+    from hanset_active.collect.shared_hosts import excluded_host
+    assert excluded_host(host)
     url = f'https://{host}/sample'
     data, target = inventory(url, url)
     assert OfficialReview(data).reason(target, url) is None
@@ -103,6 +115,20 @@ def test_unregistered_manual_targets_never_produce_drafts(setup, name, domains):
     output = settings.data_dir.parent / 'draft.json'
     result = run_policy_propose(settings, out=output, clock=clock)
     assert result['proposed_approvals'] == 0 and not output.exists()
+
+
+def test_registered_manual_binding_has_one_indexed_review_for_duplicate_urls(monkeypatch):
+    url = 'https://sample.test/hours'
+    data, target = inventory(url, url, url)
+    review = OfficialReview(data, proposal=True)
+    # Manual bindings currently arise only in audits. Exercise the decision
+    # contract independently of the registration gate above.
+    monkeypatch.setattr(review, '_binding', lambda target, url: 'manual')
+    approvals, reviews = _proposal_rows(review, [target])
+    assert len(approvals) == 1 and approvals[0]['source_url'] == url
+    row, = reviews
+    assert row['decision'] == 'proposed' and row['approval_index'] == 0
+    assert row['reason_code'] == 'official_manual' and row['reason']
 
 
 def _record(settings, url, target, *, seen=SEEN, disposition='applied', tag='test', final=None):
@@ -309,3 +335,131 @@ def test_official_review_shared_platforms():
     for host in ('media.gwangjunewsgic.com', 'example-ota.com', 'www.airbnb.com.br', 'cdn.example.org'):
         assert excluded_host(host)
     assert not excluded_host('spa.example.co.kr')
+
+
+@pytest.mark.parametrize('host', ['booking.sample.test', 'myfeverup.test', 'tripadvisorstudio.test'])
+def test_platform_label_boundary(host):
+    from hanset_active.collect.shared_hosts import excluded_host
+    assert not excluded_host(host)
+    url = f'https://{host}/reserve'
+    data, target = inventory(url, url)
+    assert OfficialReview(data).proposal(target, url).code == 'official_booking'
+
+
+@pytest.mark.parametrize('name,host,owned', [
+    ('Sample Spa', 'samplespa.test', True), ('Sample Spa', 'sample.test/', True),
+    ('Sample Spa', 'www.sample.co.kr', True), ('Sample Spa', 'spa.test', False),
+    ('Sample Pool', 'pool.test', False), ('Sample Bath', 'bath.test', False),
+    ('Sample Wellness', 'wellness.test', False), ('Sample Fitness', 'fitness.test', False),
+    ('Wellness Pool', 'wellnesspool.test', False),
+    ('Sample Hotel', 'hotel.test', False), ('Sample Sauna', 'sauna.test', False),
+    ('Sample Pension', 'pension.test', False), ('Seoul Sample Spa', 'seoul.test', False),
+    ('Seoul Spa', 'seoulspa.test', False), ('SeoulSpa', 'seoulspa.test', False),
+    ('Example Spa', 'ample.test', False), ('Example Spa', 'unrelated.test', False),
+    ('ABC Spa', 'abc.test', False), ('12345 Spa', '12345.test', False),
+    ('Sample Spa', 'sam.test', False), ('Sample Spa', 'samplehouse.test', False),
+    ('Sample Spa', 'samplecity.test', False), ('SampleCity Spa', 'samplecity.test', False),
+    ('샘플 사우나', '샘플.test', True), ('서울스파', '서울스파.test', False),
+])
+def test_registered_root_needs_distinctive_name(name, host, owned):
+    url = 'https://' + host
+    data, target = inventory(url, url, name=name, city='SampleCity')
+    target['domains'] = {registrable_domain(host.rstrip('/').encode('idna').decode())}
+    decision = OfficialReview(data).proposal(target, url)
+    assert decision.code == ('official_homepage' if owned else 'unverified_root')
+
+
+@pytest.mark.parametrize('name', [
+    'Goon Sauna Tickets Yongin', 'Nami Island Pig Dream Spa Pension Meeting Room Reserve',
+    'Example Spa Ticket', 'Example Spa Ticketing', 'Example Spa Reservations',
+    'Example Meeting Room Booking', 'Example Meeting Room Rental', 'Example Meeting Room Package',
+    'Example Meeting Rooms Booking', 'Example Meeting Rooms Rental', 'Example Meeting Rooms Package',
+    'Example Pension Packages', 'Example Pension Package', 'Example Meeting Room Reserve',
+    '예시사우나입장권', '예시펜션회의실예약', '예시회의실대관', '예시펜션패키지', '예시사우나이용권',
+    '예시스파예매', '예시티켓', 'Ｅｘａｍｐｌｅ Ｔｉｃｋｅｔｓ',
+])
+@pytest.mark.parametrize('field', ['venue_key', 'display', 'name_ko'])
+def test_listing_identity_before_platform(name, field):
+    url = 'https://feverup.com/m/637976/en'
+    data, target = inventory(url, url)
+    venue = data['recorded_venues'][0]
+    if field == 'venue_key':
+        target[field] = venue[field] = name.replace(' ', '').lower() + '::'
+    elif field == 'display':
+        target['name'] = name
+    else:
+        venue[field] = name
+    assert OfficialReview(data).proposal(target, url).code == 'listing_venue_key'
+
+
+@pytest.mark.parametrize('name', ['Example Pension', 'Example Spa', '예시펜션', '예시호텔사우나'])
+def test_facility_type_alone_is_not_listing(name):
+    data, target = inventory(A, A, name=name)
+    assert OfficialReview(data).proposal(target, A).code == 'official_website'
+
+
+@pytest.mark.parametrize('case', [
+    'fresh', 'stale', 'future', 'redirect', 'revoked', 'unauthorized', 'other_venue',
+    'bad_grounding', 'wrong_authorization', 'unverified_root', 'unrelated_claim',
+])
+def test_concrete_page_preference_requires_current_binding(setup, case):
+    settings, clock = setup
+    root = 'https://unrelated.test' if case == 'unverified_root' else 'https://fixture.test'
+    hours, fees = root + '/hours', root + '/fees'
+    urls = [root, fees, hours] if case != 'unauthorized' else [root]
+    target = _setup_target(settings, root, *urls)
+    if case == 'unauthorized':
+        target['official_urls'] = [root, hours]
+    seen = {'stale': '2026-01-01T00:00:00+09:00', 'future': '2027-01-01T00:00:00+09:00'}.get(case, SEEN)
+    _record(settings, hours, target, seen=seen, final=fees if case == 'redirect' else None)
+    _record(settings, root, target, tag='homepage')
+    updates = {
+        'revoked': 'UPDATE receipts SET binding_current=0',
+        'wrong_authorization': "UPDATE receipts SET authorization_json='{}'",
+        'other_venue': "UPDATE claims SET venue_id='other'",
+        'bad_grounding': "UPDATE claims SET locator_json='{}'",
+        'unrelated_claim': "UPDATE claims SET venue_key='other'",
+    }
+    if case in updates:
+        with closing(store.connect(settings.data_dir)) as db, db:
+            db.execute(updates[case])
+
+    def snapshot():
+        return {p: (p.read_bytes(), p.stat().st_mtime_ns) for folder in (settings.data_dir, settings.active_dir)
+                for p in folder.iterdir() if p.is_file()}
+
+    before = snapshot()
+    output = settings.data_dir.parent / 'draft.json'
+    result = run_policy_propose(settings, out=output, clock=clock)
+    assert result['state'] == 'ok'
+    assert before == snapshot()
+    data = json.loads(output.read_text())
+    assert 'Weekday' not in output.read_text()
+    expected = sorted(urls)
+    if case in ('fresh', 'unverified_root'):
+        expected.remove(root)
+        assert [row['reason_code'] for row in data['reviews']] == [
+            'official_website', 'direct_claim_page',
+            'prefer_claim_page' if case == 'fresh' else 'unverified_root']
+    assert [row['source_url'] for row in data['approvals']] == expected
+    assert [r['approval_index'] for r in data['reviews'] if r['decision'] == 'proposed'] == list(range(len(expected)))
+
+
+def test_claim_order_and_multiple_concrete_pages(setup, monkeypatch):
+    settings, clock = setup
+    root = 'https://fixture.test'
+    hours, booking = root + '/hours', root + '/reserve'
+    target = _setup_target(settings, root, root, hours, booking)
+    for url in (hours, booking):
+        _record(settings, url, target, tag=url)
+    first = settings.data_dir.parent / 'draft.json'
+    second = first.with_name('reordered.json')
+    assert run_policy_propose(settings, out=first, clock=clock)['proposed_approvals'] == 2
+    read = store.read_claims
+    monkeypatch.setattr(store, 'read_claims', lambda db: read(db)[::-1])
+    assert run_policy_propose(settings, out=second, clock=clock)['proposed_approvals'] == 2
+    assert first.read_bytes() == second.read_bytes()
+    data = json.loads(first.read_text())
+    assert [r['source_url'] for r in data['approvals']] == [hours, booking]
+    assert [r['reason_code'] for r in data['reviews']] == [
+        'direct_claim_page', 'direct_claim_page', 'prefer_claim_page']

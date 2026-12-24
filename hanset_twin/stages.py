@@ -9,6 +9,7 @@ from pathlib import Path
 from posixpath import normpath
 from urllib.parse import unquote, urlsplit
 from hanset_active.collect.config import official_site
+from hanset_active.collect.shared_hosts import excluded_host
 from hanset_active.config import load_profile
 from hanset_active.crawl_policy import is_korean_news, is_naver
 from hanset_active.extract import html as html_rules
@@ -119,7 +120,8 @@ def _snippet_branches(ctx):
     profile = load_profile()
 
     def register_website(name, website):
-        if website and _own_site(website) and official_site(website, profile=profile):
+        if (website and _own_site(website) and official_site(website, profile=profile)
+                and not excluded_host(_snippet_hostname(website), profile=profile)):
             owners[_snippet_hostname(website)].add((_branch_path(website), name))
 
     for _, row in _read_csv_rows(ctx.csv_path):

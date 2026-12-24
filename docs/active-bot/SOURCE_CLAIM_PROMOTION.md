@@ -237,12 +237,20 @@ Draft an operator policy from the complete local first-party inventory:
 python3 -m hanset_active collect policy propose --out /tmp/hanset-policy-draft.json
 ```
 
-The command creates a private file at a new external path when there are
-eligible URLs. It skips ambiguity, discovery-only URLs, Naver, Korean news,
-and Instagram. The draft provides suggested domain boundaries and document
-origins, with review off and approval dates blank. Review each row before
-installing policy through the normal operator process. The command refuses
-the live policy paths, their aliases, symlinks, and existing files.
+The offline proposer writes a private `0600` draft at a new external path
+when it finds eligible URLs or reportable exclusions. It refuses live policy
+paths, aliases, symlinks and existing files. Size limits cover the entire draft.
+A review-only draft has empty `approvals` and skipped rows in `reviews`.
+Empty, discovery-only, unregistered, unsafe or ambiguous inventories create
+no file. Ordinary ownership failures and public facilities lacking a matching
+path or current direct evidence also produce no rows.
+
+Each proposed review references an exact version-one approval by zero-based
+index. Skips have a null index. See [review reasons and precedence](POLICY_AUDIT.md).
+The loader rejects drafts even after dates are filled. An authorized operator
+must separately verify ownership, domain boundaries, document origins and
+evidence, then install a reviewed policy without draft metadata. Until then
+`promotion_policy_absent` can persist. Proposing never grants approval.
 
 Estimate the effect of automatic promotion on the current committed claims:
 

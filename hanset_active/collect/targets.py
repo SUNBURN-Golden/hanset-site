@@ -146,8 +146,13 @@ def parse_targets(path, *, testing, disabled=None):
         })
         # Only offline policy review needs to distinguish explicit domain
         # records from inferred ones. Never change a scheduled target.
-        if in_offline_diagnostics() and entry.get('official_domains'):
-            targets[-1]['declared_domains'] = set(domains)
+        if in_offline_diagnostics():
+            if entry.get('official_domains'):
+                targets[-1]['declared_domains'] = set(domains)
+            targets[-1]['review_inputs'] = {}
+            for raw in entry.get('official_urls', ()):
+                source = canonical_requested_url(raw, testing=testing)
+                targets[-1]['review_inputs'].setdefault(source, set()).add((entry['name'], raw))
     return targets
 
 
@@ -363,6 +368,9 @@ def merge_targets(manual, derived, disabled, ownership, notes, *, seeds=(), prom
                 base['tavily_specs'].append(grant)
         for url in target['urls']:
             canonical = canonical_requested_url(url, testing=testing)
+            # Offline review must check every alias even after grants are merged.
+            if 'review_inputs' in target:
+                base['review_inputs'].setdefault(canonical, set()).update(target['review_inputs'][canonical])
             if canonical not in manual_urls[key] and domain_allowed(url, base['domains']):
                 base['urls'].append(url)
                 base['official_urls'].append(url)
