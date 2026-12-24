@@ -21,43 +21,68 @@ ROBOTS_TTL = 86400
 REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 ROBOTS_DIRECTIVE = re.compile(r'^\s*(?:user-agent|allow|disallow|crawl-delay)\s*:', re.I)
 
-ALLOWED_TYPES = ('text/html', 'application/xhtml+xml', 'application/json', 'application/xml',
+HTML_TYPES = ('text/html', 'application/xhtml+xml')
+ALLOWED_TYPES = (*HTML_TYPES, 'application/json', 'application/xml',
                  'text/xml', 'application/rss+xml', 'application/atom+xml', 'text/plain',
                  'application/javascript', 'text/javascript', 'text/css')
 TRANSITION_NETWORKS = tuple(ipaddress.ip_network(n) for n in
                             ('64:ff9b::/96', '2002::/16', '2001::/32'))
 
+REFUSAL_STATUSES = (202, 401, 402, 403, 407, 429, 451)
+# Also used by the isolated renderer. Keep the expression compatible with JS.
+WALL = re.compile(
+    r'access (?:(?:is|has been) )?(?:denied|restricted|blocked)|restricted access|request (?:blocked|denied)|'
+    r'you (?:have been|are) blocked|you do not have permission to access|'
+    r'(?:sign[ -]in|log ?in) (?:is )?(?:required|to (?:continue|view|read|access))|'
+    r'(?:please|must|need to) (?:sign in|log ?in)|authentication required|'
+    r'paywall|subscribers?[ -]only|only (?:available )?to subscribers|'
+    r'(?:paid |active )?subscription (?:is )?required|subscribe (?:now )?to (?:read|continue|access|view|unlock)|'
+    r'(?:verify|confirm|prove) (?:that )?you(?: are|[’\x27]re) (?:a human|human|not a (?:robot|bot))|'
+    r'human verification|(?:complete|solve|enter|pass) (?:the |this |a )?(?:re)?captcha|'
+    r'captcha (?:is )?required|checking (?:your|the) browser|browser check|security check|^captcha$|'
+    r'^just a moment(?:[. …]|$)|select all (?:squares|images) (?:with|containing)|bot challenge|'
+    r'(?:접근|접속)\s*(?:이|을)?\s*(?:차단|제한|거부)|'
+    r'로그인\s*(?:이\s*필요|필요|필수|후\s*(?:이용|열람|확인|접속|계속)|해\s*주세요|하세요)|'
+    r'(?:보안\s*(?:문자|코드)|자동\s*입력\s*방지|캡차).{0,24}입력|'
+    r'로봇이\s*아(?:님|닌).{0,24}확인|사람인지\s*확인|브라우저를?\s*확인\s*중|'
+    r'구독하시면.{0,24}(?:읽|볼 수)|구독\s*(?:자\s*(?:전용|만)|이\s*필요|후\s*(?:열람|이용))|유료\s*(?:회원|구독자)\s*전용', re.I)
+
 
 class BlockScreen(HTMLParser):
-    """Visible challenge instructions, not embedded contact-form CAPTCHA scripts."""
+    """Scan instructions, including form labels, without reading control values."""
     def __init__(self):
         super().__init__()
-        self.hidden = []
+        # MinimalHTML imports this gate for collect(). Reuse its inline visibility rules.
+        from .fetcher import MinimalHTML
+        self.visibility = MinimalHTML
+        self.stack = []
         self.parts = []
         self.password_input = False
 
     def handle_starttag(self, tag, attrs):
-        if tag == 'input' and (dict(attrs).get('type') or '').casefold() == 'password':
+        a = {k: v or '' for k, v in attrs if k in ('hidden', 'aria-hidden', 'style', 'type')}
+        hidden = (bool(self.stack and self.stack[-1][1])
+                  or tag in ('script', 'style', 'template', 'noscript', 'iframe', 'textarea')
+                  or 'hidden' in a or a.get('aria-hidden', '').strip().lower() == 'true'
+                  or self.visibility.hidden_style(a.get('style', '')))
+        if not hidden and tag == 'input' and a.get('type', '').lower() == 'password':
             self.password_input = True
-        if tag in ('script', 'style', 'template', 'noscript', 'form', 'iframe'):
-            self.hidden.append(tag)
+        if tag not in self.visibility.VOID:
+            self.stack.append((tag, hidden))
 
     def handle_endtag(self, tag):
-        if self.hidden and self.hidden[-1] == tag:
-            self.hidden.pop()
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i][0] == tag:
+                del self.stack[i:]
+                break
 
     def handle_data(self, data):
-        if not self.hidden:
+        if not self.stack or not self.stack[-1][1]:
             self.parts.append(data)
 
     def blocked(self):
-        visible = ' '.join(' '.join(self.parts).lower().split())
-        return self.password_input or bool(re.search(
-            r'access denied|sign in to continue|login required|paywall|subscribers only|'
-            r'subscription (?:is )?required|subscribe to read|로그인이 필요|접근이 차단|'
-            r'verify (?:that )?you are (?:a )?human|complete (?:the |this )?captcha|'
-            r'checking your browser|보안 문자.{0,20}입력|로봇이 아님.{0,20}확인', visible)
-            or visible.strip() == 'captcha')
+        return self.password_input or any(WALL.search(' '.join(sep.join(self.parts).split()))
+                                          for sep in (' ', ''))
 
 
 def public_addresses(host, resolver=socket.getaddrinfo):
@@ -100,7 +125,7 @@ class NetworkGate:
         self.connections = set()
         self.lock = threading.Lock()
         self.cancelled = False
-        self.backed_off = set()
+        self.stopped = False
         worker.supervisor.gates[reservation['id']] = self
 
     def cancel(self):
@@ -116,11 +141,31 @@ class NetworkGate:
 
     def _retry_after(self, value, now, fallback):
         try: return now + max(0, int(value))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             try: return max(now, email.utils.parsedate_to_datetime(value).timestamp())
             except (TypeError, ValueError, OverflowError): return now + fallback
 
+    def stop(self, host, status=None, retry_after=None):
+        """Latch the whole job and persist a hold only on the responding host."""
+        self.stopped = True
+        w = self.worker
+        now = w.clock()
+        reason = 'blocked_page' if status is None else 'server_stop'
+        server_error = status is not None and 500 <= status < 600
+        until = now + (300 if server_error else 86400)
+        if status in (429, 503):
+            until = self._retry_after(retry_after, now, 3600 if status == 429 else 300)
+        with w.store.transaction() as db:
+            if server_error and db.execute('SELECT failures FROM domains WHERE host=?', (host,)).fetchone()[0] >= 2:
+                until = 1e20  # operator intervention
+            db.execute('UPDATE domains SET stopped_until=max(stopped_until,?), failures=failures+? WHERE host=?',
+                       (until, int(server_error), host))
+            db.execute('INSERT INTO audit(operation,reason,at) VALUES (?,?,?)', ('network_stop', reason, now))
+        raise Rejected(reason)
+
     def request(self, url, method='GET', resource_type='document', browser=False):
+        if self.stopped:
+            raise Rejected('domain_held')
         if self.cancelled or method not in ('GET', 'HEAD') or resource_type not in ('document', 'script', 'stylesheet', 'fetch', 'xhr'):
             raise Rejected('request_not_allowed')
         w = self.worker
@@ -135,7 +180,7 @@ class NetworkGate:
                 w.store.db.execute('INSERT INTO audit(operation,reason,at) VALUES (?,?,?)',
                                    ('news_robots', str(exc), w.clock()))
                 raise
-        return self._dispatch(url, method, browser, delay)
+        return self._dispatch(url, method, browser, delay, document=resource_type == 'document')
 
     def _robots(self, url, browser, delay):
         w = self.worker
@@ -164,9 +209,7 @@ class NetworkGate:
                     raise Rejected('robots_unavailable')
                 decoded = result['body'].decode('utf-8', 'replace')
                 if re.match(r'^\s*(?:access denied|just a moment|captcha|verify you are human|login required)', decoded, re.I):
-                    w.store.db.execute('UPDATE domains SET stopped_until=? WHERE host=?',
-                                       (w.clock() + ROBOTS_TTL, host))
-                    raise Rejected('blocked_page')
+                    self.stop(host)
                 body = ''
                 if result['status'] == 200:
                     if decoded.lstrip().startswith('<'):
@@ -192,7 +235,7 @@ class NetworkGate:
                 raise Rejected('robots_disallowed')
             return parser.delay
 
-    def _dispatch(self, url, method, browser, delay, *, robots_for=None):
+    def _dispatch(self, url, method, browser, delay, *, robots_for=None, document=False):
         w, res = self.worker, self.reservation
         # Only _robots can use the path exemption, for the authorized origin.
         authorization_url = robots_for or url
@@ -203,7 +246,7 @@ class NetworkGate:
             raise Rejected('permission_revoked')
         host = urlsplit(url).hostname
         domain = w.store.db.execute('SELECT next_at,stopped_until FROM domains WHERE host=?', (host,)).fetchone()
-        if host in self.backed_off or (domain and domain['stopped_until'] > w.clock()):
+        if self.stopped or (domain and domain['stopped_until'] > w.clock()):
             raise Rejected('domain_held')
         # Waiting never holds a SQLite transaction. Recheck authority afterwards.
         if delay and domain and domain['next_at'] > w.clock():
@@ -225,7 +268,7 @@ class NetworkGate:
                 raise Rejected('request_budget_exhausted')
             db.execute('INSERT OR IGNORE INTO domains(host) VALUES (?)', (host,))
             domain = db.execute('SELECT * FROM domains WHERE host=?', (host,)).fetchone()
-            if (host in self.backed_off or domain['stopped_until'] > w.clock()
+            if (self.stopped or domain['stopped_until'] > w.clock()
                     or (delay and domain['next_at'] > w.clock()) or domain['owner'] not in (None, res['id'])):
                 raise Rejected('domain_held')
             if db.execute("SELECT 1 FROM requests WHERE host=? AND state='active'", (host,)).fetchone():
@@ -249,29 +292,30 @@ class NetworkGate:
                 'User-Agent': USER_AGENT, 'Accept-Encoding': 'identity', 'Accept': '*/*'})
             response = conn.getresponse()
             status = response.status
-            now = w.clock()
-            if status in (401, 403, 407, 429) or status >= 500 or (robots_for and status in (202, 402, 451)):
-                until = now + (86400 if status < 500 else 300)
-                if status in (429, 503):
-                    self.backed_off.add(host)
-                    until = self._retry_after(response.getheader('Retry-After'), now, 3600 if status == 429 else 300)
-                failures = w.store.db.execute('SELECT failures FROM domains WHERE host=?', (host,)).fetchone()[0]
-                if status >= 500 and failures >= 2:
-                    until = 1e20  # operator intervention after three server failures
-                w.store.db.execute('UPDATE domains SET stopped_until=?,failures=failures+1 WHERE host=?', (until, host))
-                raise Rejected('server_stop')
-            if response.getheader('Content-Encoding', 'identity') != 'identity':
-                raise Rejected('compressed_response_not_allowed')
+            if status in REFUSAL_STATUSES or 500 <= status < 600:
+                self.stop(host, status, response.getheader('Retry-After'))
             content_type = response.getheader('Content-Type', '')
             ctype = content_type.split(';')[0].strip().lower()
             headers = {}
+            encoded = response.getheader('Content-Encoding', 'identity') != 'identity'
+            # Inspect readable error pages for explicit walls, even on a 404.
+            if (document and status != 200 and status not in REDIRECT_STATUSES
+                    and (encoded or ctype not in ALLOWED_TYPES)):
+                raise Rejected('http_status')
+            if encoded:
+                raise Rejected('compressed_response_not_allowed')
             if status in REDIRECT_STATUSES:
                 try:
-                    headers['location'] = safe_url(urljoin(url, response.getheader('Location', '')))
+                    location = response.getheader('Location', '').strip()
+                    if not location:
+                        raise Rejected('invalid_redirect')
+                    headers['location'] = safe_url(urljoin(url, location))
                 except Rejected:
                     if robots_for:
                         raise Rejected('robots_unavailable') from None
                     raise
+                except ValueError:
+                    raise Rejected('robots_unavailable' if robots_for else 'invalid_redirect') from None
                 if not robots_for:
                     policy_for(w.cfg, headers['location'], browser, now=w.clock())
                     # No destination socket has been opened yet.
@@ -302,13 +346,17 @@ class NetworkGate:
                 body = b''.join(chunks)
                 if len(body) > w.cfg['max_response_bytes']:
                     raise Rejected('response_too_large')
-                if ctype in ('text/html', 'application/xhtml+xml'):
-                    sample = body.decode('utf-8', 'replace').lower()
+                if ctype in HTML_TYPES:
                     screen = BlockScreen()
-                    screen.feed(sample)
+                    screen.feed(body.decode('utf-8', 'replace'))
+                    screen.close()
                     if screen.blocked():
-                        w.store.db.execute('UPDATE domains SET stopped_until=? WHERE host=?', (now + 86400, host))
-                        raise Rejected('blocked_page')
+                        self.stop(host)
+                elif ctype == 'text/plain':
+                    sample = body[:16384].decode('utf-8', 'replace')
+                    directives = robots_for and any(ROBOTS_DIRECTIVE.match(line) for line in sample.splitlines())
+                    if not directives and WALL.search(' '.join(sample.split())):
+                        self.stop(host)
                 headers['content-type'] = content_type  # Preserve charset for rendered Korean text/URLs.
             with w.store.transaction() as db:
                 row = current(db, res, w.clock(), running=True)

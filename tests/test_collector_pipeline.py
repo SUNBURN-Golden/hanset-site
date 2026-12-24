@@ -94,10 +94,11 @@ def sample(res, value='30000', excerpt=None):
 
 
 class MemoryResponse:
-    def __init__(self, body=b'<main>Public guide</main>', status=200, content_type='text/html'):
+    def __init__(self, body=b'<main>Public guide</main>', status=200, content_type='text/html', headers=None):
+        self.headers = headers or {}
         self.status, self.body, self.content_type = status, io.BytesIO(body), content_type
     def getheader(self, key, default=None):
-        return self.content_type if key == 'Content-Type' else default
+        return self.content_type if key == 'Content-Type' else self.headers.get(key, default)
     def read1(self, n): return self.body.read(n)
     def isclosed(self): return False
     def close(self): self.body.close()
@@ -716,21 +717,166 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(domain['failures'], 3)
         self.assertGreater(domain['stopped_until'], self.now)
 
-    def test_contact_captcha_is_not_a_block_screen(self):
-        bodies = [(b'<main>Public guide</main><form>Please complete the CAPTCHA</form><script>const captcha="access denied";</script>', False),
-                  (b'<title>Security check</title><main>Please complete the CAPTCHA to continue</main>', True)]
-        for body, blocked in bodies:
-            res = self.start()
-            gate = NetworkGate(self.w, res)
-            with patch('crawler.network_gate.public_addresses', return_value=['93.184.216.34']), patch('crawler.network_gate.PinnedTLS') as tls:
-                tls.return_value.getresponse.return_value = MemoryResponse(body=body)
-                if blocked:
-                    with self.assertRaisesRegex(Rejected, 'blocked_page'): gate.request(res['url'])
+    def synthetic_http(self):
+        self.enterContext(patch('crawler.network_gate.public_addresses', return_value=['93.184.216.34']))
+        return self.enterContext(patch('crawler.network_gate.PinnedTLS'))
+
+    def test_refusal_status_latches_gate_and_holds_exact_host(self):
+        tls = self.synthetic_http()
+        for status in (202, 401, 402, 403, 407, 451, 429, 503):
+            with self.subTest(status=status):
+                tls.reset_mock()
+                res = self.start(channel='auto_discovery')
+                gate = NetworkGate(self.w, res)
+                tls.return_value.getresponse.return_value = MemoryResponse(status=status, headers={'Retry-After': '7200'})
+                with self.assertRaisesRegex(Rejected, '^server_stop$'):
+                    gate.fetch(res['url'])
+                with self.assertRaisesRegex(Rejected, '^domain_held$'):
+                    gate.request('https://blog.test/a')
+                tls.assert_called_once()
+                self.w.revoke(res)
+                until = self.store.db.execute('SELECT stopped_until FROM domains WHERE host="source.test"').fetchone()[0]
+                self.assertEqual(until, self.now + (7200 if status in (429, 503) else 86400))
+                self.now += 86401
+
+    def test_stop_preserves_longer_hold_and_prevents_further_requests(self):
+        tls = self.synthetic_http()
+        res = self.start(channel='auto_discovery')
+        gate = NetworkGate(self.w, res)
+        until = self.now + 172800
+        def during_request():
+            self.store.db.execute('UPDATE domains SET stopped_until=? WHERE host=?', (until, res['domain']))
+            return MemoryResponse(status=403)
+        tls.return_value.getresponse.side_effect = during_request
+        with self.assertRaisesRegex(Rejected, '^server_stop$'):
+            gate.fetch(res['url'])
+        self.w.revoke(res)
+        self.now += 86401
+        with self.assertRaisesRegex(Rejected, '^domain_held$'):
+            self.start(channel='auto_discovery')
+        self.assertEqual(self.store.db.execute('SELECT stopped_until FROM domains').fetchone()[0], until)
+        tls.assert_called_once()
+
+    def test_news_missing_robots_remains_eligible(self):
+        tls = self.synthetic_http()
+        self.enterContext(patch('hanset_active.crawl_policy._NEWS_DOMAINS', {'source.test'}))
+        def advance(seconds):
+            self.now += seconds
+        self.enterContext(patch('crawler.network_gate.time.sleep', side_effect=advance))
+        for status in (404, 410):
+            with self.subTest(status=status):
+                res = self.start(channel='auto_discovery')
+                gate = NetworkGate(self.w, res)
+                tls.return_value.getresponse.side_effect = [
+                    MemoryResponse(status=status, content_type=''), MemoryResponse()]
+                self.assertEqual(gate.fetch(res['url'])['status'], 200)
+                self.assertEqual([c.args[1] for c in tls.return_value.request.call_args_list[-2:]], ['/robots.txt', '/kr'])
+                self.w.revoke(res)
+                self.now += 86401
+
+    def test_visible_walls_stop_before_evidence_archive_or_discovery(self):
+        from crawler.fetcher import collect
+        tls = self.synthetic_http()
+        url = SOURCE_ORIGIN + '/kr'
+        self.cfg['policies'][0].update(follow_links=True, archive_enabled=True, full_text_permissions={url: True})
+        for wall in ('<form>Please complete <b>the CAPTCHA</b></form>', 'Access denied',
+                     '<form>보안 <span>문자</span>를 입력하세요</form>', '구독자 전용 기사',
+                     '로그인이 필요합니다', 'Sign in to read', '<form><input type=password></form>',
+                     'Verify that you are human', 'Checking your browser', 'Subscription required',
+                     'Subscribe to continue reading', 'Subscribers only', 'Security check'):
+            with self.subTest(wall=wall):
+                res = self.start(url, channel='auto_discovery')
+                before = self.collection_state()
+                body = '<main>Admission 30000 KRW<a href="/new">More</a></main>' + wall
+                tls.return_value.getresponse.return_value = MemoryResponse(body.encode())
+                with self.assertRaisesRegex(Rejected, '^blocked_page$'):
+                    collect(self.w, res)
+                after = self.collection_state()
+                for table in ('records', 'observations', 'archives', 'checkpoints'):
+                    self.assertEqual(before[table], after[table])
+                self.assertEqual(self.w.status(res)['state'], 'drained')
+                self.assertFalse(self.store.db.execute("SELECT 1 FROM requests WHERE state='active'").fetchone())
+                self.assertEqual(self.store.db.execute('SELECT stopped_until FROM domains').fetchone()[0], self.now + 86400)
+                self.now += 86401
+
+    def test_passive_contact_widgets_hidden_walls_and_non_documents(self):
+        from crawler.fetcher import collect
+        tls = self.synthetic_http()
+        res = self.start(channel='auto_discovery')
+        body = b"""<main>Public guide<form>Contact<input value="access denied">
+          <textarea>Login required</textarea><div class="g-recaptcha"></div></form></main>
+          <template>Subscribe to read</template><script>const captcha="access denied"</script>
+          <div hidden><input type=password></div><span aria-hidden="true">Checking your browser</span>
+          <div style="display: none!important"><form>Complete the CAPTCHA</form></div>
+          <nav><a>Sign in</a> <a>Subscribe</a></nav>"""
+        tls.return_value.getresponse.return_value = MemoryResponse(body)
+        collect(self.w, res)
+        self.assertEqual(self.record(res['record_id'])['evidence_locator'][0]['quote'], 'Public guide')
+        res = self.start()
+        gate = NetworkGate(self.w, res)
+        for media in ('application/javascript', 'application/json', 'text/css', 'application/rss+xml'):
+            tls.return_value.getresponse.return_value = MemoryResponse(b'Access denied', content_type=media)
+            gate.request(res['url'])
+        tls.return_value.getresponse.return_value = MemoryResponse(b'Access denied', content_type='text/plain')
+        with self.assertRaisesRegex(Rejected, '^blocked_page$'):
+            gate.fetch(res['url'])
+        self.w.revoke(res)
+
+    def test_redirect_document_outcomes(self):
+        from crawler.fetcher import collect
+        tls = self.synthetic_http()
+        target = 'https://blog.test/a'
+        for location, status, reason in ((target, 200, None), (target, 402, 'server_stop'),
+                                         (target, 451, 'server_stop'), (target, 404, 'http_status'),
+                                         ('', None, 'invalid_redirect'), ('https://[', None, 'invalid_redirect')):
+            with self.subTest(status=status, location=location):
+                tls.reset_mock()
+                res = self.start(channel='auto_discovery')
+                before = self.collection_state()
+                tls.return_value.getresponse.side_effect = [
+                    MemoryResponse(status=302, headers={'Location': location}), MemoryResponse(status=status)]
+                if reason:
+                    with self.assertRaisesRegex(Rejected, '^' + reason + '$'):
+                        collect(self.w, res)
+                    after = self.collection_state()
+                    for table in ('records', 'observations', 'archives', 'checkpoints'):
+                        self.assertEqual(before[table], after[table])
                 else:
-                    gate.request(res['url'])
-                    self.assertEqual(self.store.db.execute('SELECT stopped_until FROM domains').fetchone()[0], 0)
-            self.w.revoke(res)
-            self.now += 5
+                    collect(self.w, res)
+                    self.assertEqual(self.record(res['record_id'])['final_url'], target)
+                self.assertEqual(tls.call_count, 2 if status else 1)
+                held = [r[0] for r in self.store.db.execute('SELECT host FROM domains WHERE stopped_until>?', (self.now,))]
+                self.assertEqual(held, ['blog.test'] if reason == 'server_stop' else [])
+                self.now += 86401
+
+    def test_worker_refusal_saves_only_fixed_reason(self):
+        tls = self.synthetic_http()
+        self.cfg['seeds'] = [SOURCE_ORIGIN + '/kr']
+        tls.return_value.getresponse.return_value = MemoryResponse(b'<form>Complete the CAPTCHA never-store</form>')
+        self.assertFalse(self.w.once())
+        record = json.loads(self.store.db.execute('SELECT data FROM records').fetchone()[0])
+        self.assertEqual(record['last_error'], 'blocked_page')
+        self.assertIn(('network_stop', 'blocked_page'), [tuple(r) for r in self.store.db.execute('SELECT operation,reason FROM audit')])
+        self.assertNotIn('never-store', ''.join(self.store.db.iterdump()))
+        tls.assert_called_once()
+
+    def test_browser_document_requires_matching_latest_completion(self):
+        from crawler.browser_runner import BrowserDocument
+        url = SOURCE_ORIGIN + '/kr'
+        doc = BrowserDocument(url)
+        response = dict(status=200, url=url, headers={'content-type': 'application/xhtml+xml'})
+        with self.assertRaisesRegex(Rejected, 'browser_document_mismatch'):
+            doc.complete(1, url)
+        doc.begin(1, url, 3)
+        doc.response(response)
+        self.assertEqual(doc.complete(1, url), url)
+        doc.begin(2, url, 3)
+        with self.assertRaisesRegex(Rejected, 'browser_document_mismatch'):
+            doc.complete(2, url)
+        doc.response(response)
+        for sequence, final in ((1, url), (2, SOURCE_ORIGIN + '/en'), (True, url)):
+            with self.assertRaisesRegex(Rejected, 'browser_document_mismatch'):
+                doc.complete(sequence, final)
 
     def test_feeds_have_separate_progress_and_no_source_checked_milestone(self):
         from crawler.fetcher import collect

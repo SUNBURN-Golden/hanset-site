@@ -45,6 +45,26 @@ DNS_FIXTURES = {
 }
 ENTRY_HOSTS = [kind + '-' + host for host in DNS_FIXTURES for kind in ('http', 'redirect', 'navigation')]
 ENTRY_HOSTS.append('subresources.test')
+# Each refusal gets an independent host so its persistent hold cannot mask another case.
+DOCUMENTS = {
+    'contact': (200, '<form>Contact<input value="never-store"><div class="g-recaptcha"></div></form>'
+                     '<script>const captcha="access denied"</script><div hidden>Login required<input type=password></div>'),
+    'overlay': (200, '<script>setTimeout(()=>document.body.insertAdjacentHTML("beforeend",'
+                     '"<aside>Subscribe to continue reading</aside>"),50)</script>'),
+    'password': (200, '<script>document.body.insertAdjacentHTML("beforeend","<form><input type=password></form>")</script>'),
+    'challenge': (200, '<form>Complete <b>the CAPTCHA</b></form>'),
+    'dynamic-form': (200, '<script>document.body.insertAdjacentHTML("beforeend","<form>보안문자를 입력하세요</form>")</script>'),
+    'missing': (404, '<script src="/would-succeed"></script>'),
+    'script-wall': (200, '<script src="https://refused-script.test/doc"></script>'),
+    'refused-script': (403, ''),
+    'payment': (402, ''),
+    'restricted': (451, ''),
+    'navigate': (200, '<script>location.href="https://restricted.test/doc"</script>'),
+    'changed': (200, '<script>history.replaceState(null,"","/different")</script>'),
+    'plain': (200, ''),
+}
+REDIRECTS = {'first': 'second', 'second': 'contact', 'denied': 'payment'}
+ENTRY_HOSTS.extend(name + '.test' for name in [*DOCUMENTS, *REDIRECTS])
 counts = collections.Counter()
 slow_ready = threading.Event()
 slow_closed = threading.Event()
@@ -109,6 +129,21 @@ class Content(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_): pass
     def do_GET(self):
         counts['request:' + self.path] += 1
+        if self.path == '/doc':
+            name = self.headers['Host'].split('.')[0]
+            if name in REDIRECTS:
+                self.send_response(302)
+                self.send_header('Location', 'https://' + REDIRECTS[name] + '.test/doc')
+                self.end_headers()
+                return
+            status, extra = DOCUMENTS[name]
+            raw = ('<main>Admission 30000 KRW<a href="/next">More</a></main>' + extra).encode()
+            self.send_response(status)
+            self.send_header('Content-Type', 'text/plain' if name == 'plain' else 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if self.path == '/slow':
             self.send_response(200)
             self.send_header('Content-Type', 'text/plain')
@@ -463,6 +498,46 @@ for family,addr in [(socket.AF_INET,('127.0.0.1',443)),(socket.AF_INET6,('::1',4
                 assert store.db.execute('SELECT count(*) FROM observations').fetchone()[0] == before + int('reason' not in case), case['name']
             print('shared HTTP/browser minimal-region acceptance, locators, evidence and metadata separation: OK')
             print('real Chromium + pinned TLS + DNS rebinding + namespace failure + dead gate + expired socket drain: OK')
+            def document_case(name, reason=None, held=None):
+                url = 'https://' + name + '.test/doc'
+                res = worker.reserve(uid(), url, uid(), 'browser_extract')
+                worker.begin(res)
+                def evidence():
+                    return [[tuple(row) for row in store.db.execute('SELECT * FROM ' + table)]
+                            for table in ('observations', 'archives', 'records', 'checkpoints')]
+                before = evidence()
+                connections = counts['allowed_connections']
+                try:
+                    collect(worker, res)
+                    assert not reason, name
+                    saved = json.loads(store.db.execute('SELECT data FROM records WHERE id=?', (res['record_id'],)).fetchone()[0])
+                    assert saved['final_url'] == 'https://contact.test/doc'
+                    assert [fact['value'] for fact in saved['extracted_facts']] == ['30000']
+                    assert 'never-store' not in json.dumps(saved)
+                except Rejected as exc:
+                    assert reason and str(exc) == reason, (name, str(exc))
+                    assert evidence() == before, name
+                    assert worker.status(res)['ack'] is None
+                expected = {'first': 3, 'denied': 2, 'navigate': 2, 'script-wall': 2}
+                assert counts['allowed_connections'] - connections == expected.get(name, 1), name
+                assert counts['forbidden_connections'] == counts['forbidden_packets'] == 0
+                assert not store.db.execute("SELECT 1 FROM requests WHERE state='active'").fetchone()
+                assert store.db.execute('SELECT state FROM processes WHERE reservation_id=?', (res['id'],)).fetchone()[0] == 'exited'
+                for target in {name, held} - {None}:
+                    until = store.db.execute('SELECT stopped_until FROM domains WHERE host=?', (target + '.test',)).fetchone()[0]
+                    assert (until > time.time()) == (target == held), target
+
+            document_case('first')
+            document_case('missing', 'http_status')
+            assert counts['request:/would-succeed'] == 0
+            document_case('plain', 'media_not_allowed')
+            document_case('changed', 'browser_document_mismatch')
+            document_case('denied', 'server_stop', 'payment')
+            document_case('navigate', 'server_stop', 'restricted')
+            document_case('script-wall', 'server_stop', 'refused-script')
+            for name in ('challenge', 'overlay', 'password', 'dynamic-form'):
+                document_case(name, 'blocked_page', name)
+            print('final browser document, redirect chain, static and rendered refusals: OK')
             config_file = tmp / 'test-config.json'
             config_file.write_text(json.dumps(cfg))
             subprocess.run(['xvfb-run', '-a', sys.executable, str(Path(__file__).with_name('extension_case.py')),
