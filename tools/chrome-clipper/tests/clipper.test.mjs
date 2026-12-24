@@ -55,7 +55,7 @@ test('new service worker cannot reread an uncertain extraction', async () => {
 });
 
 const sources = Object.fromEntries(await Promise.all(
-  ['service-worker.js', 'privacy-filter.js', 'clipper.js'].map(async file =>
+  ['service-worker.js', 'privacy-filter.js', 'clipper.js', 'extract.js'].map(async file =>
     [file, await readFile(new URL('../' + file, import.meta.url), 'utf8')])
 ));
 const manifest = JSON.parse(await readFile(new URL('../manifest.json', import.meta.url)));
@@ -158,6 +158,55 @@ function workerHarness(initial, respond, {alarmsGranted = true, activeTab = tab,
   }
   return {activate, entries, requests, writes, scripts, tabQueries, failNextWrite() { failWrite = true; }};
 }
+
+test('offline collection deny list matches the maintained Python list', async () => {
+  const python = await readFile(new URL('../../../hanset_active/util/urls.py', import.meta.url), 'utf8');
+  const domains = literal => [...literal.matchAll(/['"]([^'"]+)['"]/g)].map(match => match[1]).sort();
+  const maintained = domains(python.match(/^COLLECT_DENIED\s*=\s*\(([^)]*)\)/m)[1]);
+  const mirrored = domains(sources['privacy-filter.js'].match(/const collectionDenied = \[([^\]]*)\]/)[1]);
+  assert.deepEqual(mirrored, maintained);
+  for (const host of maintained) {
+    assert.throws(() => P.safeURL('https://' + host + '/'), /unsafe_url/);
+    assert.throws(() => P.safeURL('https://a.b.' + host + '/'), /unsafe_url/);
+  }
+});
+
+const deniedURLs = [
+  'https://instagram.com/', 'https://WWW.Instagram.COM./p/example',
+  'https://a.b.instagr.am/', 'https://media.cdninstagram.com/',
+  'https://instagram.com:443/', 'https://%69nstagram.com/', 'https://ｉｎｓｔａｇｒａｍ。com/'
+];
+
+test('collection denial respects hostname boundaries after normalization', () => {
+  for (const url of deniedURLs) assert.throws(() => P.safeURL(url), /unsafe_url/);
+  for (const url of ['https://instagram.com.example.test/', 'https://notinstagram.com/',
+                     'https://source.test/instagram.com']) assert.equal(P.safeURL(url), url);
+});
+
+test('denied active tabs stop before saving, intake or script injection', async () => {
+  for (const url of deniedURLs) {
+    const h = workerHarness({}, assert.fail, {activeTab: {...tab, url}});
+    assert.deepEqual(await h.activate().send('clip'), {ok: false, state: 'stopped'});
+    assert.deepEqual(h.requests, []);
+    assert.deepEqual(h.scripts, []);
+    assert.deepEqual(h.writes, []);
+    assert.deepEqual(h.entries, {});
+  }
+});
+
+test('navigation after reservation stops the real extractor before any document access', () => {
+  const reads = [];
+  const document = new Proxy({}, {get(_, key) { reads.push(key); throw Error('document accessed'); }});
+  const location = {href: tab.url};
+  const context = createContext({URL, document, location});
+  for (const file of ['privacy-filter.js', 'extract.js']) runInContext(sources[file], context);
+  const expected = context.HANSETPrivacy.safeURL(location.href);
+  for (const url of deniedURLs) {
+    location.href = url;
+    assert.throws(() => context.HANSETExtract(expected, 'reserved-doc'), /unsafe_url/);
+    assert.deepEqual(reads, []);
+  }
+});
 
 test('legacy pruning preserves grants and pending work while a batch leaves zero terminal jobs', async () => {
   const committed = readyJob('committed'), expired = readyJob('expired'), older = readyJob('superseded');

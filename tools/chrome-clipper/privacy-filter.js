@@ -15,11 +15,18 @@
       .replace(/bearer\s+\S+|(?:password|passwd|cookie|token|secret|api[_-]?key|비밀번호)\s*[:=]\s*[^\s,;]+|eyJ[\w-]+\.[\w-]+\.[\w-]+/gi, '[redacted]');
     return s.split('\n').map(line => injection.test(line) ? '[untrusted instruction removed]' : line).join('\n').trim();
   }
+  // Mirror hanset_active.util.urls.COLLECT_DENIED in the offline extension.
+  const collectionDenied = ['instagram.com', 'instagr.am', 'cdninstagram.com'];
+  function isCollectionDenied(hostname) {
+    const host = hostname.toLowerCase().replace(/\.+$/, '');
+    return collectionDenied.some(domain => host === domain || host.endsWith('.' + domain));
+  }
   function safeURL(value) {
     if (typeof value !== 'string' || value.length > 2048 || /[\s\\\x00-\x1f]/.test(value)) throw Error('unsafe_url');
     let decoded;
     try { decoded = decodeURIComponent(decodeURIComponent(value)).normalize('NFKC'); } catch { throw Error('unsafe_url'); }
     const u = new URL(decoded);
+    if (isCollectionDenied(u.hostname)) throw Error('unsafe_url');
     if (u.protocol !== 'https:' || u.username || u.password || u.port || /[\w.+-]+@[\w-]+\.[\w.-]+/.test(decoded) || /(^|\.)naver\.(com|net)$/.test(u.hostname)
         || /\/(login|signin|inbox|messages|account|profile)(\/|$)/i.test(u.pathname)
         || /calendar|\/search|[?&](q|search|page|offset)=/i.test(u.pathname + u.search) || decoded.includes('%')) throw Error('unsafe_url');

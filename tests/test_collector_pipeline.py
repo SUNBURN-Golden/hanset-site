@@ -19,7 +19,8 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import call, patch
-from crawler.config import Rejected, REPO, external_path, load
+from crawler.config import Rejected, REPO, browser_policy_for_origin, external_path, load, policy_for, seed_policy
+from hanset_active.util.urls import COLLECT_DENIED
 from crawler.intake import handler
 from crawler.local_worker import Worker, uid
 from crawler.store import Store
@@ -576,6 +577,75 @@ class Pipeline(unittest.TestCase):
             data['facts'] = [dict(field='foreigner_conditions', key='restriction', value=excerpt, quote=excerpt, locator='main')]
             ack = self.w.accept(res, data)
             self.assertEqual(self.record(ack['record_id'])['extracted_facts'][0]['value'], excerpt)
+
+    def collection_state(self):
+        return {table: [tuple(row) for row in self.store.db.execute(f'SELECT * FROM {table}')]
+                for table in ('records', 'reservations', 'domains', 'counters', 'observations',
+                              'archives', 'history', 'checkpoints')}
+
+    def test_manual_collection_denied_before_candidate_or_reservation(self):
+        self.cfg['policies'].append(dict(self.cfg['policies'][0], origin='https://instagram.com'))
+        before = self.collection_state()
+        hosts = [host for domain in COLLECT_DENIED for host in (domain, 'a.b.' + domain)]
+        for host in hosts + ['WWW.Instagram.COM.', 'instagram.com:443', '%69nstagram.com',
+                             'ｉｎｓｔａｇｒａｍ。com', 'a%2eb.instagr.am.']:
+            with self.subTest(host=host):
+                origin = 'https://' + host
+                url = origin + '/p/example'
+                with self.assertRaisesRegex(Rejected, '^access_not_approved$'):
+                    policy_for(self.cfg, url, required=False)
+                with self.assertRaisesRegex(Rejected, '^access_not_approved$'):
+                    browser_policy_for_origin(self.cfg, origin)
+                with self.assertRaisesRegex(Rejected, '^access_not_approved$'):
+                    seed_policy(self.cfg, url)
+                with self.assertRaisesRegex(Rejected, '^access_not_approved$'):
+                    self.w.candidate(url, channel='manual_clip')
+                with self.assertRaisesRegex(Rejected, '^access_not_approved$'):
+                    self.w.reserve(uid(), url, uid())
+                self.assertEqual(self.collection_state(), before)
+        for url in ('https://notinstagram.com/', 'https://instagram.com.example.test/',
+                    'https://other.test/instagram.com'):
+            self.assertEqual(policy_for(self.cfg, url, required=False), {})
+
+    def test_legacy_manual_destinations_checked_from_storage_even_on_replay(self):
+        denied = 'https://media.cdninstagram.com/p/example'
+        for state in ('reserved', 'running', 'completed'):
+            with self.subTest(state=state):
+                job = self.w.reserve(uid(), f'https://{state}.test/', uid())
+                data = sample(job)
+                if state != 'reserved':
+                    self.w.begin(job)
+                if state == 'completed':
+                    self.w.accept(job, data)
+                # Simulate an old reservation while the client supplies an eligible URL.
+                self.store.db.execute('UPDATE reservations SET url=? WHERE id=?', (denied, job['id']))
+                before = self.collection_state()
+                with self.assertRaisesRegex(Rejected, '^access_not_approved$'):
+                    self.w.reserve(job['clip_id'], denied, job['document_id'])
+                with self.assertRaisesRegex(Rejected, '^access_not_approved$'):
+                    if state == 'reserved':
+                        self.w.begin(job)
+                    else:
+                        self.w.accept(job, data)
+                self.assertEqual(self.collection_state(), before)
+
+    def test_manual_result_rejects_denied_destinations_before_evidence_or_replay(self):
+        job = self.start()
+        denied = 'https://%69nstagram.com./p/example'
+        for replay in (False, True):
+            if replay:
+                self.w.accept(job, sample(job))
+            before = self.collection_state()
+            for metadata in ({'final_url': denied}, {' redirects ': [denied]},
+                             {'redirects': [job['url'], denied]},
+                             {'redirects': [{'url': denied, 'status': 302}]},
+                             {'redirects': [{'url': job['url'], 'to': denied, 'status': 302}]}):
+                with self.subTest(metadata=metadata, replay=replay):
+                    with self.assertRaisesRegex(Rejected, '^access_not_approved$'):
+                        self.w.accept(job, dict(sample(job, excerpt='discarded evidence'), **metadata))
+                    self.assertEqual(self.collection_state(), before)
+        self.assertEqual({tuple(row) for row in self.store.db.execute('SELECT operation,reason FROM audit')},
+                         {('accept', 'access_not_approved')})
 
     def test_unapproved_manual_clip_is_clue_without_network_authority(self):
         url = 'https://unapproved.test/article'
