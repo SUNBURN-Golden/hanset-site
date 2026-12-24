@@ -229,9 +229,22 @@ def detail_cell(page, label):
     return page.split(f'<th>{label}</th>', 1)[1].split('</tr>', 1)[0]
 
 
+PARK_NOVEMBER = dict(
+    closed='Sauna & spa closed Nov 12, 2026 for maintenance',
+    url='https://example.org/park-club/sauna', source='Official page',
+    checked='2026-10-18', until='2026-11-12',
+)
+
+
 @pytest.mark.parametrize('slug', ['orakai-cheonggyesan', 'park-hyatt-seoul', 'termeden-icheon'])
 def test_closure_restatements_follow_record_expiry(venues, monkeypatch, slug):
-    v = venues[slug]
+    v = deepcopy(venues[slug])
+    if slug == 'park-hyatt-seoul':
+        monkeypatch.setitem(B.CLOSED_ALL, slug, PARK_NOVEMBER)
+        v['facts'] = [('Closed', '2026 maintenance closure: sauna and spa, Thu Nov 12')]
+        v['facts_ko'] = [('휴관', '2026년 점검 휴관: 사우나·스파 11월 12일(목)')]
+        monkeypatch.setitem(B.FOREIGNER[slug], 'closures',
+                            '2026 scheduled maintenance: Sauna & Spa closed Nov 12; Pool & Fitness closed Nov 19.')
     value = dict(v['facts'])['Closed']
     record = B.CLOSED_ALL[slug].copy()
     until = dt.date.fromisoformat(record['until'])
@@ -298,8 +311,11 @@ def numeric_price_part(v, today):
     return B.price_html(v, today).split('<div class="price price-context">')[0]
 
 
-def test_current_sisu_reply_stays_pending_across_public_surfaces():
-    today = dt.date(2026, 10, 30)  # The November month summary already includes upcoming dates.
+def test_current_sisu_reply_stays_pending_across_public_surfaces(monkeypatch):
+    today = dt.date(2026, 10, 30)
+    monkeypatch.setattr(B, 'CLOSED_MONTH', dict(month='2026-11', title='November closed days', items=[
+        dict(date='2026-11-03', slugs=['banyan-tree-club-seoul', 'sisu-house']),
+    ]))
     venues, events, *_ = B.load(today)
     site = B.Site(today, True)
     B.build(site, venues, events, today)
@@ -544,7 +560,7 @@ def test_separate_closure_notices_use_their_own_evidence(load_price_case, monkey
     pool = 'Pool closed Nov 19 for maintenance (official page, checked 2026-11-01)'
     v = load_price_case('park-hyatt-seoul', [('Closed', sauna), ('Temporary closures', pool)], until)
     record_url = 'https://example.org/sauna-notice'
-    monkeypatch.setitem(B.CLOSED_ALL, v['slug'], B.CLOSED_ALL[v['slug']] | {'url': record_url})
+    monkeypatch.setitem(B.CLOSED_ALL, v['slug'], PARK_NOVEMBER | {'url': record_url})
     for today in (until, until + dt.timedelta(days=1)):
         site = B.Site(today, True)
         B.build(site, [v], [], today)
@@ -560,7 +576,8 @@ def test_separate_closure_notices_use_their_own_evidence(load_price_case, monkey
 
 
 @pytest.mark.parametrize('source_kind', ['official_page', 'venue_reply'])
-def test_explicit_closure_field_precedes_record_and_inline_citations(load_price_case, source_kind):
+def test_explicit_closure_field_precedes_record_and_inline_citations(load_price_case, source_kind, monkeypatch):
+    monkeypatch.setitem(B.CLOSED_ALL, 'park-hyatt-seoul', PARK_NOVEMBER)
     today = dt.date(2026, 11, 13)
     value = ('Closed Nov 12 (official page, checked 2026-10-18) · '
              'Pool closed Nov 19 (official page, checked 2026-10-18)')

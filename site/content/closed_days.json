@@ -28,14 +28,14 @@
     "closed": "Last Wednesday of every month",
     "url": "https://www.lottehotel.com/seoul-signiel/ko/facilities/sauna",
     "source": "Official page",
-    "checked": "2026-10-18"
+    "checked": "2026-12-24"
   },
   "park-hyatt-seoul": {
-    "closed": "Sauna & spa closed Nov 12, 2026 for maintenance",
+    "closed": "Sauna & spa closed for maintenance in 2027 on Mar 11, Jun 10, Sep 9 and Dec 9",
     "url": "https://www.hyatt.com/en-US/spas/Park-Club-Fitness-Centre-and-Spa/about",
     "source": "Official page",
-    "checked": "2026-10-18",
-    "until": "2026-11-12"
+    "checked": "2026-12-24",
+    "until": "2027-12-09"
   },
   "sisu-house": {
     "closed": "Every Tuesday",

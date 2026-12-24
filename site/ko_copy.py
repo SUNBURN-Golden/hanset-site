@@ -184,7 +184,7 @@ CLOSED = {
     "1st Monday of every month": "매월 첫째 주 월요일",
     "1st Wednesday of every month": "매월 첫째 주 수요일",
     "Last Wednesday of every month": "매월 마지막 주 수요일",
-    "Sauna & spa closed Nov 12, 2026 for maintenance": "2026년 11월 12일 사우나·스파 보수 휴무",
+    "Sauna & spa closed for maintenance in 2027 on Mar 11, Jun 10, Sep 9 and Dec 9": "2027년 3월 11일, 6월 10일, 9월 9일, 12월 9일 사우나·스파 점검 휴무",
     "Every Tuesday": "매주 화요일",
     "2nd and 4th Monday of every month": "매월 둘째 · 넷째 주 월요일",
     "2nd Wednesday of every month": "매월 둘째 주 수요일",
@@ -201,7 +201,7 @@ CLOSED = {
 FOREIGNER = {
     "100% advance booking required via Naver Booking; international visitors can request a booking link via official Instagram DM (@sisuhouse.official), KakaoTalk channel, or email.": "네이버 예약으로 100% 사전 예약이 필요해요. 해외 방문객은 공식 인스타그램 DM(@sisuhouse.official), 카카오톡 채널, 이메일로 예약 링크를 요청할 수 있어요.",
     "100% advance reservation required (walk-ins without a booking not accepted).": "100% 사전 예약이 필요해요. 예약 없는 방문은 받지 않아요.",
-    "2026 scheduled maintenance: Sauna & Spa closed Nov 12; Pool & Fitness closed Nov 19.": "2026년 보수: 사우나·스파 11월 12일 휴무, 수영장·피트니스 11월 19일 휴무예요.",
+    "Sauna & spa closed for maintenance in 2027 on Mar 11, Jun 10, Sep 9 and Dec 9": "2027년 3월 11일, 6월 10일, 9월 9일, 12월 9일 사우나·스파 점검 휴무",
     "20:30 (operating hours 07:00–21:00).": "20:30 (운영시간 07:00–21:00).",
     "Adult non-guest ₩24,000 · Hotel guest ₩18,000 · Child (ages 8–13) ₩14,000 (official hotel guide, checked 2026-10-18).": "성인 비투숙객 ₩24,000 · 호텔 투숙객 ₩18,000 · 어린이(8–13세) ₩14,000 (공식 호텔 안내, 확인일 2026-10-18).",
     "Age 16+ only · Tattoo and attire rules not stated on official page.": "16세 이상만 이용 가능 · 문신·복장 규정은 공식 페이지에 없어요.",

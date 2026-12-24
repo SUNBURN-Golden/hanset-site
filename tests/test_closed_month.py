@@ -8,6 +8,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'site'))
 import build_site as B
+from test_detail_evidence import PARK_NOVEMBER
 
 SLUGS = ('novotel-ambassador-seoul-gangnam', 'banyan-tree-club-seoul', 'fraser-place-central-seoul',
          'ambassador-seoul-pullman', 'orakai-cheonggyesan', 'choice-by-vantt-gangdong', 'park-hyatt-seoul')
@@ -36,6 +37,18 @@ def anchor(slug, by_slug, suffix=''):
 
 
 class ClosedMonthSummary(unittest.TestCase):
+    def setUp(self):
+        monkeypatch = self.enterContext(pytest.MonkeyPatch.context())
+        monkeypatch.setitem(B.CLOSED_ALL, 'park-hyatt-seoul', PARK_NOVEMBER)
+        monkeypatch.setattr(B, 'CLOSED_MONTH', dict(month='2026-11', title='November closed days', items=[
+            dict(date='2026-11-02', slugs=[SLUGS[0]]),
+            dict(date='2026-11-03', slugs=[SLUGS[1]]),
+            dict(date='2026-11-04', slugs=list(SLUGS[2:4])),
+            dict(date='2026-11-09', slugs=[SLUGS[4]]),
+            dict(date='2026-11-11', slugs=[SLUGS[5]]),
+            dict(date='2026-11-12', slugs=[SLUGS[6]], note='maintenance'),
+        ]))
+
     def test_october_build_renders_six_dates_with_official_urls(self):
         page, by_slug = build_for(dt.date(2026, 10, 29))
         block = block_of(page)
