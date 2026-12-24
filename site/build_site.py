@@ -203,7 +203,9 @@ GUIDES = [  # (slug, title, description); page bodies are built in guides()
     ("closed-days-korea", "Closed days: saunas and gyms in Korea", "Confirmed closed days for Korean saunas, spas and CrossFit boxes. Each with its source and check date.")]
 
 def guides(site, venues, today):
-    sau = [v for v in venues if v["kind_key"] == "sauna"]; box = [v for v in venues if v["kind_key"] == "box"]
+    sau = [v for v in venues if v["kind_key"] == "sauna"]
+    hotels = [v for v in sau if v.get("sub") == "hotel"]
+    box = [v for v in venues if v["kind_key"] == "box"]
     def tbl(vs, key, head):
         rows = []
         for v in vs:
@@ -236,11 +238,11 @@ def guides(site, venues, today):
     safety = f'<p class="safety">{safety_text()}</p>'
     if LC.is_ko():
         bodies = {"tattoo-friendly-saunas-korea": "<h1>문신이 있다면 먼저 읽어 주세요.</h1><p class=\"lead\">일부 한국 사우나는 문신이 있으면 입장을 제한해요. 공식 페이지에 적힌 내용만 그대로 모았어요.</p>" + note + tbl(sau, "tattoo", "문신 규정") + safety,
-                  "hotel-saunas-korea-non-guests": "<h1>객실이 없어도 열리는 문이 있어요.</h1><p class=\"lead\">서울, 부산, 제주의 호텔 사우나예요. 누가 들어갈 수 있는지 공식 페이지만 보고 적었어요.</p>" + note + tbl(sau, "dropin", "방문객 이용") + safety,
+                  "hotel-saunas-korea-non-guests": "<h1>객실이 없어도 열리는 문이 있어요.</h1><p class=\"lead\">한국 호텔 사우나의 비투숙객 이용 조건을 공식 페이지에서 확인해 정리했어요.</p>" + note + tbl(hotels, "dropin", "방문객 이용") + safety,
                   "crossfit-hyrox-drop-in-korea": "<h1>여행 중에도 운동을 이어 가요.</h1><p class=\"lead\">한국의 크로스핏·HYROX 박스예요. 드롭인과 영어 안내는 공식 페이지만 기준으로 해요.</p>" + note + tbl(box, "dropin", "드롭인") + "<h2>영어 안내</h2>" + tbl(box, "english", "영어")}
     else:
         bodies = {"tattoo-friendly-saunas-korea": "<h1>Tattoos? Read this first.</h1><p class=\"lead\">Some Korean saunas limit entry with tattoos. Here’s exactly what each official page says. Nothing more.</p>" + note + tbl(sau, "tattoo", "Tattoo rule") + safety,
-                  "hotel-saunas-korea-non-guests": "<h1>No room? Some doors still open.</h1><p class=\"lead\">Hotel saunas in Seoul, Busan and Jeju. Who gets in, straight from the official pages.</p>" + note + tbl(sau, "dropin", "Open to visitors?") + safety,
+                  "hotel-saunas-korea-non-guests": "<h1>No room? Some doors still open.</h1><p class=\"lead\">Hotel saunas in Korea. Here’s what their official pages say about access without a room booking.</p>" + note + tbl(hotels, "dropin", "Open to visitors?") + safety,
                   "crossfit-hyrox-drop-in-korea": "<h1>Traveling? Keep training.</h1><p class=\"lead\">CrossFit and HYROX boxes in Korea. Drop-in and English support, from official pages only.</p>" + note + tbl(box, "dropin", "Drop-in") + "<h2>English support</h2>" + tbl(box, "english", "English")}
     by_slug = {v["slug"]: v for v in venues}
     crow = "".join(f'<tr><th><a href="{U("/finder/" + k + "/")}">{E(by_slug[k]["title"])}</a><br><span class="muted">{E(by_slug[k]["city_ko"])}</span></th><td>{E(KO.closed(c["closed"]) if LC.is_ko() else c["closed"])}</td>'
