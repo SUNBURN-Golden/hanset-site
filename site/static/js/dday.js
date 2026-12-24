@@ -55,9 +55,16 @@
         }
       }
     });
-    document.querySelectorAll('[data-events-empty]').forEach(function (empty) {
-      var cards = empty.parentNode.querySelectorAll('[data-event-card]');
-      empty.hidden = Array.prototype.some.call(cards, function (card) { return !card.hidden; });
+    function hasVisibleCard(group) {
+      return Array.prototype.some.call(group.querySelectorAll('[data-event-card]'), function (card) {
+        return !card.hidden;
+      });
+    }
+    document.querySelectorAll('[data-events-feed]').forEach(function (section) {
+      section.hidden = !hasVisibleCard(section);
+    });
+    document.querySelectorAll('[data-events-calendar]').forEach(function (calendar) {
+      calendar.querySelector('[data-events-empty]').hidden = hasVisibleCard(calendar);
     });
   }
 

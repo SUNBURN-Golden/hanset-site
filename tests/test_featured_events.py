@@ -108,14 +108,83 @@ def test_labels_follow_changed_data_and_cross_year_dates(inventory):
             assert stale not in detail
 
 
+def feed_event(**changes):
+    return dict(dict(id='independent', title='Independent verified race', category='run', city='Seoul', venue='Park',
+                     start=BEFORE, end=BEFORE, price_note='Check entry fees', source_url='https://example.org/directory',
+                     official_url='https://example.org/event', verified_on=BEFORE), **changes)
+
+
 def test_verified_event_feed_is_independent(inventory):
-    venues, _ = inventory
-    feed = dict(id='independent', title='Independent verified race', category='run', city='Seoul', venue='Park',
-                start=BEFORE, end=BEFORE, price_note='', source_url='https://example.org/event', official_url='https://example.org/event', verified_on=BEFORE)
-    site = render(venues, [], BEFORE, [feed])
-    assert 'id="v-independent"' in site.pages['/events/']
-    assert '/hyrox-seoul/' not in site.pages
-    assert 'data-events-empty>' in site.pages['/events/']
+    venues, feature = inventory
+    feed = feed_event(start=dt.date(2026, 12, 31), end=dt.date(2027, 1, 2))
+    for events in ([], [feature]):
+        today = feed['start']
+        site = render(venues, events, today, [feed, feed])
+        page = site.pages['/events/']
+        assert page.count('data-event-card') == page.count('id="v-independent"') == 1
+        assert 'data-events-empty hidden' in page and feed['price_note'] in page
+        assert 'Dec 2026' in page and 'to Jan 2 2027' in page
+        assert ('/hyrox-seoul/' in site.pages) == bool(events)
+        calendar = B.ics(B.reconcile_events(events, [feed, feed], today).calendar, today).replace('\r\n ', '')
+        assert calendar.count('BEGIN:VEVENT') == calendar.count('UID:independent@hanset') == 1
+        for value in ('DTSTART;VALUE=DATE:20261231', 'DTEND;VALUE=DATE:20270103', 'URL:' + feed['official_url'],
+                      'SUMMARY:' + feed['title'], r'LOCATION:Park\, Seoul', feed['source_url'], 'Checked 2026.11.12'):
+            assert value in calendar
+    after = dt.date(2027, 1, 3)
+    page = render(venues, [feature], after, [feed]).pages['/events/']
+    assert 'data-events-empty>' in page and 'vev-h' not in page and 'data-event-card' not in page
+    assert 'BEGIN:VEVENT' not in B.ics(B.reconcile_events([feature], [feed], after).calendar, after)
+
+
+@pytest.mark.parametrize('field', ['start', 'end'])
+def test_curated_schedule_conflict(inventory, field):
+    venues, feature = inventory
+    match = feed_event(id=feature['slug'], start=feature['start'], end=feature['end'])
+    conflict = dict(match, source_url='https://example.org/conflict',
+                    **{field: match[field] + dt.timedelta(days=1)})
+    main = dict(feature, last_verified=BEFORE - dt.timedelta(days=91))
+    result = B.reconcile_events([main], [conflict, match, match], BEFORE)
+    assert len(result.warnings) == 1 and feature['slug'] in result.warnings[0]
+    assert result.calendar == result.upcoming and len(result.calendar) == 1
+    assert result.calendar[0]['end'] == feature['end'] and result.calendar[0]['start'] == feature['start']
+    page = render(venues, result, BEFORE).pages['/events/']
+    calendar = B.ics(result.calendar, BEFORE).replace('\r\n ', '')
+    for text in (page, calendar):
+        assert text.count(match['source_url']) == 1 and conflict['source_url'] not in text
+        assert text.count(B.OUTDATED) == 1 and B.dot(main['last_verified']) in text
+    assert 'schedule_sources' not in main
+    if field == 'end':
+        past = B.reconcile_events([main], [conflict], conflict['end'])
+        assert past.warnings and not past.calendar and past.published[0]['feature']
+
+
+def test_mixed_incheon_release(inventory, tmp_path, capsys):
+    venues, feature = inventory
+    today = dt.date(2026, 12, 24)
+    main = next(e for e in B.load(today)[1] if e['slug'] == 'hyrox-incheon-2027')
+    match = feed_event(id=main['slug'], start=main['start'], end=main['end'], official_url=main['url'],
+                       source_url='https://hyrox.com/find-my-race/', verified_on=dt.date(2026, 12, 2))
+    other = feed_event(title=main['title'], start=main['start'], end=main['end'])
+    conflict = dict(match, end=main['start'], source_url='https://example.org/conflict')
+    out = tmp_path / 'release'
+    with patch.object(B, 'load', return_value=(venues, [feature, main], [], [])), \
+         patch.object(B.VF, 'load_events', return_value=[match, other, other, conflict]), \
+         patch.object(sys, 'argv', ['build_site.py', '--release', '--today', str(today), '--out', str(out)]):
+        B.main()
+    assert capsys.readouterr().err.count('hyrox-incheon-2027: conflicting') == 1
+    calendar = (out / 'events.ics').read_bytes().decode().replace('\r\n ', '')
+    ids = re.findall(r'UID:([^@]+)@hanset', calendar)
+    assert ids == [main['slug'], other['id']]
+    for prefix in ('', 'ko'):
+        page = (out / prefix / 'events/index.html').read_text()
+        assert re.findall(r'id="(?:v-)?([^"]+)" data-event-card', page) == ids
+        assert B.E(main['title_ko' if prefix else 'title']) in page
+        assert 'data-events-empty hidden' in page
+        for text in (page, calendar):
+            assert conflict['source_url'] not in text
+            for value in (main['url'], match['source_url'], '2026.10.16', '2026.12.02'):
+                assert text.count(value) == 1
+    assert 'Past event' in (out / 'hyrox-seoul/index.html').read_text()
 
 
 @pytest.mark.parametrize('mode', ['featured', 'empty', 'no-feature'])
@@ -124,6 +193,7 @@ def test_release_routes_sitemap_and_site_locks(inventory, tmp_path, capsys, mode
     events = [] if mode == 'empty' else [dict(feature, feature=mode == 'featured')]
     # Exercise the real release writer and leak checks with in-memory fixtures.
     with patch.object(B, 'load', return_value=(venues, events, [], [])), \
+         patch.object(B.VF, 'load_events', return_value=[]), \
          patch.object(sys, 'argv', ['build_site.py', '--release', '--today', '2026-11-18', '--out', str(tmp_path / 'site')]):
         B.main()
     out = tmp_path / 'site'
@@ -191,7 +261,8 @@ def test_cached_page_lifecycle(inventory, timezone):
     venues, feature = inventory
     site = render(venues, [feature], BEFORE)
     ended = render(venues, [feature], dt.date(2026, 11, 18))
-    payload = dict(script=(ROOT / 'site/static/js/dday.js').read_text(),
+    mixed = render(venues, [feature], BEFORE, [feed_event(start=feature['end'], end=dt.date(2026, 11, 16))])
+    payload = dict(mixed=Tree(mixed.pages['/events/']).root, script=(ROOT / 'site/static/js/dday.js').read_text(),
                    detail=Tree(site.pages['/hyrox-seoul/']).root,
                    calendar=Tree(site.pages['/events/']).root,
                    ended=Tree(ended.pages['/hyrox-seoul/']).root)
@@ -307,6 +378,19 @@ for (const kind of ['detail', 'calendar']) {
     }
   }
 }
+const mixed = boot(input.mixed, '2026-11-15T14:59:59Z');
+const [main, feed] = mixed.document.querySelectorAll('[data-event-card]');
+const section = mixed.document.querySelector('[data-events-feed]');
+const empty = mixed.document.querySelector('[data-events-empty]');
+assert.equal(feed.querySelector('[data-event-status]').textContent, 'D-DAY');
+assert.equal(main.hidden, false);
+mixed.set('2026-11-15T15:00:00Z');
+mixed.window.fire('pageshow');
+assert.equal(feed.querySelector('[data-event-status]').textContent, 'Live now');
+assert.deepEqual([main.hidden, feed.hidden, section.hidden, empty.hidden], [true, false, false, true]);
+mixed.set('2026-11-16T15:00:00Z');
+mixed.timers.forEach(fn => fn());
+assert.deepEqual([main.hidden, feed.hidden, section.hidden, empty.hidden], [true, true, true, false]);
 // Missing status nodes must not cause the date container to be overwritten.
 const missing = boot(input.detail, '2026-11-18T00:00:00Z', d => {
   const status = d.querySelector('[data-event-status]');

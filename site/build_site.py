@@ -86,6 +86,7 @@ def closure_provenance(c, today):
             f'{E(source_caption(source, c["url"]))}</a> {freshness(checked, today)}')
 def wd(d): return WD[d.weekday()]
 def span(a, b, ref_year):
+    if a.year != b.year: ref_year = None
     def f(d):
         return (f"{d.month}/{d.day} ({wd(d)})" if d.year == ref_year else f"{d.year}.{d.month}.{d.day} ({wd(d)})")
     return f(a) if a == b else f"{f(a)}–{f(b)}"
@@ -431,15 +432,78 @@ CAT_SHAPE = {"hyrox": '<rect x="2" y="2" width="10" height="10" rx="2"/>', "cros
              "yoga": '<path d="M7 1 13 7 7 13 1 7z"/>', "other": '<circle cx="7" cy="7" r="3"/>'}
 NEW_TAB = '<span class="vh"> (opens in a new tab)</span>'
 def cat_icon(c): return f'<svg class="vshape" viewBox="0 0 14 14" width="14" height="14" aria-hidden="true" focusable="false">{CAT_SHAPE[c]}</svg>'
+class EventInventory(NamedTuple):
+    published: list
+    upcoming: list
+    feed_only: list
+    calendar: list
+    warnings: list
+
+
+def reconcile_events(events, vevents, today):
+    """Resolve validated feed schedules against curated identities, including past features."""
+    main = {}
+    for event in events:
+        if event.get("overseas") or event.get("published", True) is False:
+            continue
+        if event["slug"] in main:
+            raise ValueError(f'Duplicate curated event slug: {event["slug"]}')
+        main[event["slug"]] = dict(event)
+
+    groups = {}
+    for row in vevents:
+        if row["end"] >= today:
+            groups.setdefault(row["id"], []).append(row)
+
+    feed_only, warnings = [], []
+    for slug, rows in sorted(groups.items()):
+        curated = main.get(slug)
+        schedules = sorted({(r["start"], r["end"]) for r in rows})
+        if curated:
+            selected = curated["start"], curated["end"]
+            for start, end in schedules:
+                if (start, end) != selected:
+                    warnings.append(f"{slug}: conflicting feed dates {start}–{end}, keeping curated {selected[0]}–{selected[1]}")
+            rows = [r for r in rows if (r["start"], r["end"]) == selected]
+            primary = curated["url"], curated["last_verified"]
+            card = curated
+        else:
+            if len(schedules) > 1:
+                dates = ", ".join(f"{a}–{b}" for a, b in schedules)
+                warnings.append(f"{slug}: conflicting feed dates {dates}, excluded")
+                continue
+            # Keep one complete record, with a stable tie-break for equally recent checks.
+            card = dict(max(rows, key=lambda r: (r["verified_on"], sorted(r.items()))))
+            primary = card["source_url"], card["verified_on"]
+            card.update(slug=slug, url=card["official_url"], last_verified=card["verified_on"],
+                        source_label=card["source_url"])
+            feed_only.append(card)
+        card["schedule_sources"] = sorted({(r["source_url"], r["verified_on"]) for r in rows} - {primary})
+
+    def order(e): return e["start"], e["slug"]
+    upcoming = sorted((e for e in main.values() if e["end"] >= today), key=order)
+    feed_only.sort(key=order)
+    return EventInventory(list(main.values()), upcoming, feed_only, sorted(upcoming + feed_only, key=order), warnings)
+
+
+def schedule_evidence(e, today):
+    label = "일정 출처" if LC.is_ko() else "Schedule source"
+    checked = "확인" if LC.is_ko() else "Checked"
+    return "".join(f'<br><a href="{E(url)}" rel="noopener noreferrer">{label}</a> · {checked} {dot(date)} {freshness(date, today)}'
+                   for url, date in e.get("schedule_sources", ()))
+
+
 def vevent_card(e, today):
     s, n = e["start"], e["end"]
     day = str(s.day) if s == n else (f"{s.day}–{n.day}" if (s.year, s.month) == (n.year, n.month) else str(s.day))
-    till = f'<span class="vtill">to {MON[n.month]} {n.day}</span>' if (s.year, s.month) != (n.year, n.month) else ""
-    yr = f" {s.year}" if s.year != today.year else ""
+    _, status = event_lifecycle(e, today)
+    end_year = f" {n.year}" if s.year != n.year else ""
+    till = f'<span class="vtill">to {MON[n.month]} {n.day}{end_year}</span>' if (s.year, s.month) != (n.year, n.month) else ""
+    yr = f" {s.year}" if s.year != today.year or end_year else ""
     price = f'<p class="vnote">{E(e["price_note"])}</p>' if e["price_note"] else ""
-    return (f'<article class="vcard" id="v-{e["id"]}"><time class="vdate" datetime="{s.isoformat()}"><span class="vmon">{MON[s.month]}{yr}</span><span class="vday">{day}</span>{till}</time>'
-            f'<div class="vbody"><span class="vcat vcat-{e["category"]}">{cat_icon(e["category"])}{CAT_LABEL[e["category"]]}</span><h3>{E(e["title"])}</h3>'
-            f'<p class="vloc">{E(e["city"])} · {E(e["venue"])}</p>{price}<p class="vmeta">{("확인" if LC.is_ko() else "Checked")} {dot(e["verified_on"])} · <a href="{E(e["source_url"])}" rel="noopener noreferrer">{shown("Source")}</a> {freshness(e["verified_on"], today)}</p></div>'
+    return (f'<article class="vcard" id="v-{e["id"]}" data-event-card {event_attrs(e, today)}><time class="vdate" datetime="{s.isoformat()}"><span class="vmon">{MON[s.month]}{yr}</span><span class="vday">{day}</span>{till}</time>'
+            f'<div class="vbody"><span class="vcat vcat-{e["category"]}">{cat_icon(e["category"])}{CAT_LABEL[e["category"]]}</span> <b data-event-status>{status}</b><h3>{E(e["title"])}</h3>'
+            f'<p class="vloc">{E(e["city"])} · {E(e["venue"])}</p>{price}<p class="vmeta">{("확인" if LC.is_ko() else "Checked")} {dot(e["verified_on"])} · <a href="{E(e["source_url"])}" rel="noopener noreferrer">{shown("Source")}</a> {freshness(e["verified_on"], today)}{schedule_evidence(e, today)}</p></div>'
             f'<a class="vcta" href="{E(e["official_url"])}" target="_blank" rel="noopener noreferrer">{("공식 페이지" if LC.is_ko() else "Official page")}<span class="vh"> for {E(e["title"])}</span>{NEW_TAB} <span aria-hidden="true">↗</span></a></article>')
 PLAT = {"instagram": "Instagram", "youtube": "YouTube", "other": "Profile"}
 def initials(name):
@@ -457,7 +521,7 @@ def vevents_section(vevents, today):
     if not vevents: return ""
     heading = "다가오는 일정" if LC.is_ko() else "Coming up"
     note = "공식 페이지만" if LC.is_ko() else "Official pages only"
-    return (f'<section class="sec vsec" aria-labelledby="vev-h"><div class="sec-h"><h2 id="vev-h">{heading}</h2></div>'
+    return (f'<section class="sec vsec" data-events-feed aria-labelledby="vev-h"><div class="sec-h"><h2 id="vev-h">{heading}</h2></div>'
             f'<div class="vlist">{"".join(vevent_card(e, today) for e in vevents)}</div>'
             f'<p class="muted">{note}</p></section>')
 
@@ -1824,7 +1888,7 @@ def event_card(e, today, detail_link=True):
     return (f'<article class="card" id="{e["slug"]}" data-event-card {event_attrs(e, today)}><div class="chips">{badge(e["kind"])}</div>'
             f'<h3>{E(e["title"])}</h3><div class="when">{span(e["start"], e["end"], today.year)} · <b data-event-status>{status}</b></div>'
             f'<table class="facts"><tbody>{rows}</tbody></table>' + (f'<p class="muted">{E(e["note"])}</p>' if e["note"] else "") +
-            f'<div class="meta">{link}<a href="{E(e["url"])}" rel="noopener noreferrer">{E(e["source_label"])}</a> · {checked} {dot(e["last_verified"])} {freshness(e["last_verified"], today)}</div></article>')
+            f'<div class="meta">{link}<a href="{E(e["url"])}" rel="noopener noreferrer">{E(e["source_label"])}</a> · {checked} {dot(e["last_verified"])} {freshness(e["last_verified"], today)}{schedule_evidence(e, today)}</div></article>')
 
 # ------------------------------------------------------------------ pages
 HYROX_STATIONS = [("SkiErg", "1,000m"), ("Sled Push", "50m"), ("Sled Pull", "50m"),
@@ -2120,11 +2184,13 @@ def explorer_html(venues, ordered, today):
 
 def build(site, venues, events, today, vevents=(), creators=()):
     venues = [v for v in venues if is_korea_venue(v)]
-    events = [e for e in events if not e.get("overseas") and e.get("published", True) is not False]
+    inventory = events if isinstance(events, EventInventory) else reconcile_events(events, vevents, today)
+    events = localize_events(inventory.published)
+    vevents = inventory.feed_only
     by_slug = {v["slug"]: v for v in venues}
     feat = next((e for e in events if e.get("feature")), None)
     site.feature = feat  # Set before any page/footer is rendered.
-    upcoming = [e for e in events if e["end"] >= today]
+    upcoming = localize_events(inventory.upcoming)
     ordered = sorted(venues, key=lambda v: (not v["price"], v["status"] != "verified", -len(v["facts"]), v["order"]))
     cnt_box = sum(v["kind_key"] == "box" for v in venues); cnt_sauna = len(venues) - cnt_box
     explorer = explorer_html(venues, ordered, today)
@@ -2287,21 +2353,19 @@ def build(site, venues, events, today, vevents=(), creators=()):
                  next((key for key in ("sauna", "crossfit", "gym", "hyrox") if key in venue_categories(v)), ""), venue=v)
 
     # ---- events
-    cards = "".join(event_card(e, today, detail_link=e is feat) for e in upcoming)
+    cards = "".join(event_card(e, today, detail_link=feat is not None and e["slug"] == feat["slug"]) for e in upcoming)
+    empty = ('<p>지금 공식 확인된 대회가 없어요.</p><p class="muted">확인되는 대로 올려 드려요.</p>' if LC.is_ko() else
+             '<p>No officially confirmed races right now.</p><p class="muted">We add them as they’re confirmed.</p>')
+    listing = (f'<div data-events-calendar><div class="ev">{cards}</div>{vevents_section(vevents, today)}'
+               f'<div class="empty" data-events-empty{" hidden" if inventory.calendar else ""}>{empty}</div></div>')
     if LC.is_ko():
-        cards += ('<div class="empty" data-events-empty' + (' hidden' if upcoming else '')
-                  + '><p>지금 공식 확인된 대회가 없어요.</p><p class="muted">확인되는 대로 올려 드려요.</p></div>')
         ebody = f'''<div class="page"><h1>이벤트 캘린더</h1></div>
-<div class="ev">{cards}</div>
-{vevents_section(vevents, today)}
+{listing}
 <div class="note">모음 사이트에만 있는 대회는 주최 측이 확인할 때까지 기다려요. 참가비는 공식 페이지에서 읽은 경우만 실어요. <a href="/events.ics">전체 일정 받기 (.ics)</a></div>'''
         site.add("/events/", "이벤트 캘린더", "공식 페이지에서 날짜가 확인된 대회예요.", ebody, "events", ("dday.js",))
     else:
-        cards += ('<div class="empty" data-events-empty' + (' hidden' if upcoming else '')
-                  + '><p>No officially confirmed races right now.</p><p class="muted">We add them as they’re confirmed.</p></div>')
         ebody = f'''<div class="page"><h1>Event Calendar</h1></div>
-<div class="ev">{cards}</div>
-{vevents_section(vevents, today)}
+{listing}
 <div class="note">Races listed only on aggregator sites wait until the organizer confirms. Fees appear only when read on the official page. <a href="/events.ics">Download all dates (.ics)</a></div>'''
         site.add("/events/", "Event Calendar", "Race dates confirmed on official pages.", ebody, "events", ("dday.js",))
 
@@ -2481,13 +2545,19 @@ def ics(events, today, *, stamp=None):
             size += width
         return "\r\n".join(parts + [part])
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//HANSET//events//EN", "CALSCALE:GREGORIAN", "X-WR-CALNAME:HANSET Events"]
-    for e in [x for x in events if x["end"] >= today]:
-        status = f' · {OUTDATED}' if is_outdated(e["last_verified"], today) else ""
+    def citation(label, date):
+        status = f' · {OUTDATED}' if is_outdated(date, today) else ""
+        return f"Checked {dot(date)} · {label}{status}"
+
+    for e in events:
+        if e["end"] < today: continue
+        evidence = [citation(e["source_label"], e["last_verified"])]
+        evidence.extend("Schedule source: " + citation(url, date) for url, date in e.get("schedule_sources", ()))
         lines += ["BEGIN:VEVENT", f"UID:{e['slug']}@hanset", f"DTSTAMP:{stamp:%Y%m%dT%H%M%SZ}",
                   f"DTSTART;VALUE=DATE:{e['start']:%Y%m%d}", f"DTEND;VALUE=DATE:{(e['end'] + dt.timedelta(days=1)):%Y%m%d}",
                   f"SUMMARY:{esc(e['title'])}", f"LOCATION:{esc(e['venue'] + ', ' + e['city'])}", f"URL:{e['url']}",
                   "DESCRIPTION:" + esc("Dates from the official page. Check fees and registration on the official page. "
-                                        f'Checked {dot(e["last_verified"])} · {e["source_label"]}{status}'), "END:VEVENT"]
+                                        + "\n".join(evidence)), "END:VEVENT"]
     lines.append("END:VCALENDAR")
     return "\r\n".join(fold(line) for line in lines) + "\r\n"
 
@@ -3146,13 +3216,16 @@ def main(*, release_date=None):
         creators = VF.load_creators(VERIFIED / "examples/creators.example.json", allow_example=True)
     else:
         vevents = VF.load_events(VERIFIED / "events.json", today); creators = VF.load_creators(VERIFIED / "creators.json")
+    inventory = reconcile_events(events, vevents, today)
+    for warning in inventory.warnings:
+        print(f"WARN: {warning}", file=sys.stderr)
     pretendard = font_subsetting_available()
     LC.set_lang("en")
     site = Site(today, a.release, pretendard=pretendard, lang="en"); site.creators = bool(creators)
-    build(site, venues, events, today, vevents, creators)
+    build(site, venues, inventory, today, creators=creators)
     LC.set_lang("ko")
     site.lang = "ko"
-    build(site, localize_venues(venues), localize_events(events), today, vevents, creators)
+    build(site, localize_venues(venues), inventory, today, creators=creators)
     LC.set_lang("en")
     if dist.exists(): shutil.rmtree(dist)
     dist.mkdir(parents=True)
@@ -3173,7 +3246,7 @@ def main(*, release_date=None):
     for _f in (ROOT / "static/root").glob("*"):  # 루트 정적 파일(구글 서치콘솔 소유확인 등; 지우지 말 것)
         if _f.is_file(): shutil.copy(_f, dist / _f.name)
     stamp = dt.datetime.combine(today, dt.time(), dt.timezone.utc) if managed else None
-    (dist / "events.ics").write_text(ics(events, today, stamp=stamp), encoding="utf-8")
+    (dist / "events.ics").write_text(ics(inventory.calendar, today, stamp=stamp), encoding="utf-8")
     urls = [p for p in site.pages if p != "/404.html" and p not in site.noindex]
     if a.release:
         (dist / "robots.txt").write_text(f"User-agent: *\nAllow: /\nSitemap: {SITE_URL}/sitemap.xml\n")
