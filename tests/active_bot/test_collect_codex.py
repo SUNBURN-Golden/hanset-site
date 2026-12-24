@@ -779,11 +779,11 @@ from pathlib import Path
 from hanset_active.collect import private_io
 
 entry = sys.argv[2]
+root = Path(export_root)
 if entry == '_reaper':
     # Pass the test hook through to the isolated supervisor interpreter.
     codex_exec._LAUNCHER = sys.orig_argv[sys.orig_argv.index('-c') + 1]
 if entry == export_target:
-    root = Path(export_root)
     replace = private_io.replace
 
     def delayed_append(path, data):
@@ -799,6 +799,34 @@ if entry == export_target:
         replace(path, data)
 
     private_io.replace = delayed_append
+
+if entry in ('_supervise', '_reaper'):
+    run_entry = getattr(codex_exec, entry)
+    export = codex_exec.runtime.export_usage
+
+    def tracked_export(directory, db, **kwargs):
+        (root / 'export-entered').touch()
+        export(directory, db, **kwargs)
+        if db.execute('SELECT exported FROM model_usage').fetchall() == [(1,)]:
+            (root / 'export-complete').touch()
+
+    def tracked_entry(*args):
+        try:
+            run_entry(*args)
+        finally:
+            if entry == export_target and not (root / 'export-complete').exists():
+                for stage in ('export-started', 'export-entered', 'hook-ready'):
+                    if (root / stage).exists():
+                        (root / ('failed-after-' + stage)).touch()
+                        break
+            if entry == '_reaper':
+                # Include the final export pass before counting JSONL rows.
+                (root / 'reaper-finished').touch()
+
+    setattr(codex_exec, entry, tracked_entry)
+    if entry == export_target:
+        codex_exec.runtime.export_usage = tracked_export
+        (root / 'hook-ready').touch()
 '''
 
 
@@ -1095,15 +1123,34 @@ def test_slow_export_releases_inference_lock(tmp_path, process_tree, codex_lock,
     second, second_marker = _second_cli(tmp_path, pids, ledger, outcome)
     export_release = first_dir / 'export-release'
     with _worker(first_dir, first, codex_lock, exporter) as worker:
+        def wait_stage(marker):
+            # The collector can exit normally while its detached exporter is blocked.
+            def reached():
+                failure = next(first_dir.glob('failed-after-*'), None)
+                if failure:
+                    pytest.fail(f'{exporter} {failure.name}')
+                finished = (first_dir / 'reaper-finished').is_file()
+                if marker.is_file():
+                    return True
+                if finished:
+                    pytest.fail(f'reaper exited before {exporter} reached {marker.name}')
+                if marker == pids and worker.poll() is not None:
+                    pytest.fail(f'collector exited before inference ({worker.returncode})')
+                return False
+
+            assert _wait_for(reached, timeout=PROCESS_TEST_TIMEOUT), (
+                exporter, marker.name, worker.poll())
+
         try:
-            assert _wait_for(lambda: pids.is_file() or worker.poll() is not None, timeout=PROCESS_TEST_TIMEOUT)
-            assert pids.is_file(), worker.stderr.read().decode()
+            wait_stage(pids)
+            wait_stage(first_dir / 'hook-ready')
             if exporter == '_reaper':
                 _, supervisor, _, _ = json.loads(pids.read_text())
                 os.kill(supervisor, signal.SIGKILL)
             else:
                 release_inference.touch()
-            assert _wait_for((first_dir / 'export-started').is_file, timeout=PROCESS_TEST_TIMEOUT)
+            wait_stage(first_dir / 'export-entered')
+            wait_stage(first_dir / 'export-started')
             with pytest.raises(private_io.Busy), private_io.lock(ledger / 'costs' / 'usage.lock'):
                 pytest.fail('The delayed exporter lost its usage lock')
             assert worker.wait(timeout=PROCESS_TEST_TIMEOUT) == int(exporter == '_reaper')
@@ -1111,8 +1158,12 @@ def test_slow_export_releases_inference_lock(tmp_path, process_tree, codex_lock,
                 assert contender.wait(timeout=PROCESS_TEST_TIMEOUT) == 0
             assert second_marker.exists()
             assert not (ledger / 'costs' / 'usage-append.json').exists()
+            assert not (ledger / 'costs' / 'usage.jsonl').read_bytes()
         finally:
+            release_inference.touch()
             export_release.touch()
+        wait_stage(first_dir / 'export-complete')
+        wait_stage(first_dir / 'reaper-finished')
     row, = _costs(ledger)
     assert (row['attempt_id'], row['outcome']) == (1, outcome)
 
