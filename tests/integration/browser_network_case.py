@@ -27,9 +27,9 @@ from crawler.network_gate import NetworkGate
 from crawler.browser_runner import BrowserRunner
 from urllib.parse import quote
 
-REGIONS = json.loads((Path(__file__).resolve().parents[1] / 'fixtures/minimal_regions.json').read_text())
-SHARED_REGIONS = [case for case in REGIONS if not case.get('http_only')]
-REGION_HOSTS = ['minimal-' + str(index) + '.test' for index in range(len(SHARED_REGIONS))]
+from region_cases import BROWSER_CASES, REPLAY, SHARED, check_clean, check_evidence
+
+REGION_HOSTS = ['minimal-' + str(index) + '.test' for index in range(len(BROWSER_CASES))]
 
 PUBLIC = '93.184.216.34'
 FORBIDDEN = '93.184.216.35'
@@ -164,9 +164,9 @@ class Content(http.server.BaseHTTPRequestHandler):
             self.send_response(302); self.send_header('Location', 'https://' + target + '/forbidden'); self.end_headers(); return
         if self.path.startswith(('/minimal/', '/guides/minimal/')):
             index = int(self.path.rsplit('/', 1)[1])
-            body = SHARED_REGIONS[index]['html']
+            body = BROWSER_CASES[index]['html']
         elif self.path == '/guides/manual-one':
-            body = '<title>Public guide</title><main>Independent public guide<input value="never-store"></main>'
+            body = REPLAY['html'].replace('</main>', '<input value="never-store"></main>')
         elif self.path.startswith('/dns-navigation/'):
             target = self.path.removeprefix('/dns-navigation/')
             assert target in DNS_FIXTURES
@@ -288,6 +288,8 @@ def main():
                 res = worker.reserve(uid(), url, uid(), 'browser_extract')
                 worker.begin(res)
                 gate = ObservedGate(worker, res)
+                if case:
+                    before_urls = set(row[0] for row in store.db.execute('SELECT url FROM records'))
                 try:
                     data = BrowserRunner(worker, res, gate).run()
                     if url.endswith('/공지사항'):
@@ -297,22 +299,24 @@ def main():
                         assert ' '.join(data['excerpt'].split()) == case['excerpt'], case['name']
                         assert data['locator'] == case['locator'], case['name']
                         assert data['title'] == case['title'], case['name']
+                        assert data['facts'] == []
+                        check_clean(case, data)
                     worker.accept(res, data)
-                    if case:
-                        saved = json.loads(store.db.execute('SELECT data FROM observations WHERE reservation_id=?', (res['id'],)).fetchone()[0])
-                        assert saved['evidence_locator'][0]['locator'] == case['locator'], case['name']
-                        assert ' '.join(saved['evidence_locator'][0]['quote'].split()) == case['excerpt'], case['name']
-                        assert [f['value'] for f in saved['extracted_facts']] == (['30000'] if case['name'] == 'valid-main' else []), case['name']
                     assert 'never-store' not in json.dumps(data)
                 except Rejected as exc:
                     reason = str(exc)
                     if success:
                         reasons = [r[0] for r in store.db.execute('SELECT reason FROM audit')]
                         raise AssertionError(f'unexpected browser failure ({reason}); audit reasons: {reasons!r}') from None
+                    if case:
+                        assert reason == 'browser_extraction_failed_extraction', (case['name'], reason)
                     worker.revoke(res)
                     return reason
                 finally:
                     gate.cancel()
+                    if case:
+                        assert before_urls == set(row[0] for row in store.db.execute('SELECT url FROM records'))
+                        check_evidence(store, res, case)
 
             def dns_snapshot(hosts):
                 return {('dns-answer:' + host + ':' + str(qtype)): counts['dns-answer:' + host + ':' + str(qtype)]
@@ -479,7 +483,7 @@ for family,addr in [(socket.AF_INET,('127.0.0.1',443)),(socket.AF_INET6,('::1',4
             assert counts['forbidden_packets'] == 0, counts
             assert store.db.execute('SELECT count(*) FROM observations').fetchone()[0] == 6
             from crawler.fetcher import MinimalHTML
-            for index, case in enumerate(SHARED_REGIONS):
+            for case in SHARED:
                 # The same HTML and expectations drive HTTP, real browser IPC and
                 # extension intake. Whitespace differs between HTMLParser and DOM.
                 parser = MinimalHTML()
@@ -492,6 +496,7 @@ for family,addr in [(socket.AF_INET,('127.0.0.1',443)),(socket.AF_INET6,('::1',4
                         assert str(exc) == case['reason'], case['name']
                 else:
                     assert ' '.join(parser.result()['excerpt'].split()) == case['excerpt'], case['name']
+            for index, case in enumerate(BROWSER_CASES):
                 before = store.db.execute('SELECT count(*) FROM observations').fetchone()[0]
                 run('https://' + REGION_HOSTS[index] + '/minimal/' + str(index),
                     success='reason' not in case, case=case)

@@ -1,3 +1,5 @@
+import {execFileSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
@@ -460,3 +462,61 @@ test('permissions: three required, exact optional origins, no network intercepti
   assert.ok(worker.includes('chrome.permissions.contains'));
   assert.ok(worker.includes('chrome.permissions.onRemoved'));
 });
+
+// Only structural operations here. The injected extractor owns all visibility decisions.
+class FixtureElement {
+  constructor(node, parent = null) {
+    this.node = node;
+    this.parentElement = parent;
+    this.localName = node.tag;
+    this.tagName = node.tag.toUpperCase();
+    this.childNodes = node.children.map(child =>
+      typeof child === 'string' ? child : new FixtureElement(child, this));
+  }
+  get children() { return this.childNodes.filter(child => typeof child !== 'string'); }
+  get textContent() {
+    return this.childNodes.map(child => typeof child === 'string' ? child : child.textContent).join('');
+  }
+  getAttribute(key) { return this.hasAttribute(key) ? this.node.attrs[key] : null; }
+  hasAttribute(key) { return Object.hasOwn(this.node.attrs, key); }
+  getClientRects() { return [{}]; }
+  querySelectorAll(selector) {
+    assert.ok(['*', 'main, article'].includes(selector), selector);
+    return this.children.flatMap(child => [
+      ...(selector === '*' || selector.split(', ').includes(child.localName) ? [child] : []),
+      ...child.querySelectorAll(selector)
+    ]);
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+  cloneNode(deep) {
+    assert.equal(deep, true);
+    return new FixtureElement(this.node);
+  }
+  remove() {
+    const children = this.parentElement.childNodes;
+    children.splice(children.indexOf(this), 1);
+    this.parentElement = null;
+  }
+}
+
+const regions = JSON.parse(await readFile(new URL('../../../tests/fixtures/minimal_regions.json', import.meta.url)))
+  .filter(c => !c.http_only);
+const trees = JSON.parse(execFileSync('python3', [fileURLToPath(new URL('fixture_tree.py', import.meta.url))],
+  {input: JSON.stringify(regions.map(c => c.html)), encoding: 'utf8'}));
+assert.equal(trees.length, regions.length);
+assert.equal(new Set(regions.map(c => c.name)).size, regions.length);
+regions.forEach((c, index) => test('minimal region: ' + c.name, () => {
+  const document = new FixtureElement(trees[index]);
+  [document.head, document.body] = document.children;
+  const context = createContext({document, URL, location: {href: tab.url},
+    getComputedStyle: () => ({display: 'block', visibility: 'visible'})});
+  for (const file of ['privacy-filter.js', 'extract.js']) runInContext(sources[file], context, {filename: file});
+  const extract = () => context.HANSETExtract(tab.url, 'bound-document');
+  if (c.reason) return assert.throws(extract, {message: c.reason});
+  const result = JSON.parse(JSON.stringify(extract()));
+  for (const marker of c.excluded ?? []) assert.ok(!JSON.stringify(result).includes(marker), marker);
+  assert.deepEqual({...result, excerpt: result.excerpt.replace(/\s+/g, ' ')}, {
+    title: c.title, excerpt: c.excerpt, locator: c.locator, facts: [], published_at: null,
+    document_key: 'bound-document', final_url: tab.url
+  });
+}));

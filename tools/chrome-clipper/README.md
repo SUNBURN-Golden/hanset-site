@@ -20,6 +20,18 @@ network approval registry. They remain clues; clipping grants no unattended
 access permission. Public membership restrictions are retained as facility facts,
 while member-only conversations remain excluded.
 
+The clipper follows the [collector extraction rules](../../crawler/README.md#privacy-and-browser-boundary).
+It selects the first active `main` or `article`, ignoring markup in templates,
+noscript and raw text. A blocked or empty first region stops extraction.
+Hidden or editable ancestors, case-insensitive privacy markers in IDs or
+classes, forms, controls, SVG and noncontent branches exclude their entire
+subtrees. Inline and computed hiding both apply, even if a child overrides
+visibility. The region must have a layout box. Only permitted text enters the
+excerpt. The first unrestricted head title supplies separate metadata.
+
+The Node tests use Python 3's standard HTML parser to load the shared fixture
+documents. The isolated Chromium suite checks real layout and extension intake.
+
 Browser startup and the optional `deliver` alarm replay only saved payloads with
 their original reservations. `저장된 자료 재전송` also replays saved payloads.
 Replay requires no document read or body charge.
