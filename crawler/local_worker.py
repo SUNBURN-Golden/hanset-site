@@ -7,7 +7,7 @@ import time
 import uuid
 from functools import wraps
 from urllib.parse import urlsplit, unquote
-from .config import Rejected, load, policy_for, seed_policy
+from .config import Rejected, collection_url, load, policy_for, seed_policy
 from . import evidence
 from .dedup import venue_for, group_for
 from .leases import Supervisor, current, process_start
@@ -27,6 +27,34 @@ def identifier(value):
     if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', value):
         raise Rejected('invalid_identifier')
     return value
+
+
+def validate_manual_destinations(data):
+    if not isinstance(data, dict):
+        raise Rejected('invalid_payload')
+    # Match payload filtering's key normalization even for historical ACK replays.
+    for key, value in data.items():
+        name = text(key)
+        if name == 'final_url' and value is not None:
+            collection_url(value)
+        elif name == 'redirects' and value is not None:
+            validate_redirects(value)
+
+
+def validate_redirects(redirects):
+    if not isinstance(redirects, list) or len(redirects) > 200:
+        raise Rejected('invalid_redirects')
+    for hop in redirects:
+        if isinstance(hop, str):
+            collection_url(hop)
+            continue
+        if not isinstance(hop, dict) or not hop.keys() <= {'url', 'status', 'to'}:
+            raise Rejected('invalid_redirects')
+        collection_url(hop.get('url'))
+        if 'to' in hop:
+            collection_url(hop['to'])
+        if 'status' in hop and type(hop['status']) is not int:
+            raise Rejected('invalid_redirects')
 
 
 def audited(operation):
@@ -52,7 +80,7 @@ class Worker:
     def candidate(self, url, title='', channel='auto_discovery', depth=0, db=None, *, seed=False):
         if channel not in CHANNELS or type(depth) is not int or not 0 <= depth <= self.cfg['max_depth']:
             raise Rejected('invalid_channel_or_depth')
-        url, title = safe_url(url), text(title)[:240]
+        url, title = collection_url(url), text(title)[:240]
         if any(term.casefold() in (unquote(url) + ' ' + title).casefold() for term in self.cfg['excluded_terms']):
             raise Rejected('excluded_venue')
         if any(v['venue_id'] in self.cfg['excluded_venues'] and url in (safe_url(value) for value in v.get('urls', [])) for v in self.cfg['venues']):
@@ -100,7 +128,7 @@ class Worker:
 
     def _reserve(self, db, clip_id, url, document_id, channel, expected_extension):
         clip_id, document_id = identifier(clip_id), identifier(document_id)
-        url = safe_url(url)
+        url = collection_url(url)
         if channel not in CHANNELS:
             raise Rejected('invalid_channel')
         now = self.clock()
@@ -143,6 +171,7 @@ class Worker:
 
     def _begin(self, db, reservation):
         row = current(db, reservation, self.clock())
+        collection_url(row['url'])
         if row['state'] == 'reserved':
             self._history(db, row['record_id'], STAGES[0], 'extraction_started')
         db.execute("UPDATE reservations SET state='running' WHERE id=?", (row['id'],))
@@ -175,11 +204,15 @@ class Worker:
             raise
 
     def _accept(self, reservation, raw, archive=None):
-        # Hash for exact replay, but never persist unfiltered payload or its strings.
-        raw_hash = digest(raw)
         with self.store.transaction() as db:
             saved = db.execute('SELECT * FROM reservations WHERE id=?', (reservation['id'],)).fetchone()
-            if saved and saved['generation'] == reservation['generation'] and saved['ack']:
+            if not saved:
+                raise Rejected('stale_generation')
+            collection_url(saved['url'])
+            if saved['channel'] == 'manual_clip':
+                validate_manual_destinations(raw)
+            raw_hash = digest(raw)
+            if saved['generation'] == reservation['generation'] and saved['ack']:
                 if raw_hash != saved['payload_hash']:
                     raise Rejected('payload_mismatch')
                 return json.loads(saved['ack'])
@@ -192,7 +225,7 @@ class Worker:
                 raise Rejected('excluded_venue')
             now = self.clock()
             record = json.loads(db.execute('SELECT data FROM records WHERE id=?', (row['record_id'],)).fetchone()[0])
-            source_url = safe_url(data.get('final_url') or row['url'])
+            source_url = collection_url(data.get('final_url') or row['url'])
             if row['channel'] == 'manual_clip' and source_url != row['url']:
                 raise Rejected('document_mismatch')
             policy = policy_for(self.cfg, source_url, now=now, required=row['channel'] != 'manual_clip')

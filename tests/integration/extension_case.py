@@ -148,6 +148,10 @@ def run(config_path, temp):
         with context.expect_event('serviceworker', predicate=lambda w: w.url == worker_url) as reloaded:
             settings.evaluate('id => chrome.developerPrivate.reload(id)', extension_origin.split('://')[1])
         worker = reloaded.value
+        # A real action invocation grants activeTab on the synthetic unapproved host.
+        settings.evaluate("""id => chrome.developerPrivate.updateExtensionCommand({
+            extensionId: id, commandName: '_execute_action', keybinding: 'Ctrl+Shift+Y'
+        })""", extension_origin.split('://')[1])
         settings.close()
         cfg['extension_origins'] = [extension_origin]
         popup = context.new_page(); popup.goto(extension_origin + '/popup.html')
@@ -250,6 +254,22 @@ def run(config_path, temp):
         assert job['clip_id'] not in queue()
         assert dom_reads(watched) == 1 and stats() == (1, 1)
         assert observed_reservations(reservation['record_id']) == [reservation['id']]
+
+        denied = context.new_page()
+        denied.goto('https://fixture.instagr.am/guides/manual-one')
+        denied.bring_to_front()
+        subprocess.run(['xdotool', 'key', 'ctrl+shift+y'], check=True)
+        denied.wait_for_timeout(500)
+        subprocess.run(['xdotool', 'key', 'Escape'], check=True)
+        denied.wait_for_timeout(300)
+        target = watch_dom(denied)
+        before = len(posts), stats(), queue()
+        assert send('clip') == {'ok': False, 'state': 'stopped'}
+        assert (len(posts), stats(), queue()) == before
+        assert dom_reads(target) == 0 and not reservations_for(denied.url)
+        with closing(Store(state, readonly=True)) as store:
+            assert not store.db.execute('SELECT 1 FROM records WHERE url=?', (denied.url,)).fetchone()
+        denied.close()
 
         # When the request is lost before acceptance, the expired replay is final.
         page.goto(guide_base + 'expired')

@@ -114,12 +114,19 @@ def _review_is_fresh(policy, now):
     return 0 <= (today - reviewed).days <= 90
 
 
+def collection_url(value):
+    from .privacy_filter import safe_url
+
+    url = safe_url(value)
+    if is_collect_denied(url):
+        raise Rejected('access_not_approved')
+    return url
+
+
 def browser_policy_for_origin(cfg, origin, now=None):
     """Check eligibility to register browser consent for a canonical HTTPS origin."""
-    key = _origin_key(urlsplit(origin))
+    key = _origin_key(urlsplit(collection_url(origin)))
     reason = 'access_not_approved'
-    if is_collect_denied(origin):
-        raise Rejected(reason)
     for p in cfg['policies']:
         if _origin_key(urlsplit(p['origin'])) == key and p.get('public') and p.get('browser'):
             if p.get('paths') and (not is_korean_news(origin) or _review_is_fresh(p, now)):
@@ -129,10 +136,7 @@ def browser_policy_for_origin(cfg, origin, now=None):
 
 
 def _matching_policy(cfg, url):
-    from .privacy_filter import safe_url
-    u = urlsplit(safe_url(url))
-    if is_collect_denied(url):
-        return None, u.path
+    u = urlsplit(collection_url(url))
     key = _origin_key(u)
     for p in cfg['policies']:
         paths = [policy_path(x) for x in p['paths']]
