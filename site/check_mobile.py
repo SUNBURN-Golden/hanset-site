@@ -105,6 +105,39 @@ def exercise(page, width, errors, prefix=''):
     inspect(page, errors)
 
 
+def inspect_guides(page, width, errors, prefix):
+    for slug, count in [('tattoo-friendly-saunas-korea', 1), ('hotel-saunas-korea-non-guests', 1),
+                        ('crossfit-hyrox-drop-in-korea', 2), ('closed-days-korea', 1)]:
+        path = f'{prefix}/guides/{slug}/'
+        page.goto(ORIGIN + path)
+        inspect(page, errors)
+        tables = page.locator('main table.facts')
+        if tables.count() != count or not tables.evaluate_all("""(tables, mobile) => {
+            const fits = (inner, outer) => inner.left >= outer.left - 1 && inner.right <= outer.right + 1 &&
+                inner.top >= outer.top - 1 && inner.bottom <= outer.bottom + 1;
+            return tables.every(table => {
+                const bounds = table.getBoundingClientRect();
+                if (bounds.left < 0 || bounds.right > innerWidth || !table.tHead) return false;
+                const headers = [...table.tHead.rows[0].cells].map(cell => cell.getBoundingClientRect());
+                return headers.length === 3 && [...table.rows].every(row => {
+                    const cells = [...row.cells];
+                    return cells.length === 3 && cells.every((cell, i) => {
+                        const box = cell.getBoundingClientRect();
+                        if (!box.width || !box.height || !fits(box, bounds)) return false;
+                        const range = document.createRange();
+                        range.selectNodeContents(cell);
+                        if (![...range.getClientRects()].every(rect => fits(rect, box))) return false;
+                        if (mobile) return !i || box.top >= cells[i - 1].getBoundingClientRect().bottom - 1;
+                        return Math.abs(box.left - headers[i].left) <= 1 &&
+                               Math.abs(box.right - headers[i].right) <= 1 &&
+                               (!i || box.left >= headers[i - 1].right - 1);
+                    });
+                });
+            });
+        }""", width < 720):
+            errors.add('guide_table:' + path)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dist', required=True, type=Path)
@@ -136,8 +169,9 @@ def main():
                 page.set_default_timeout(5000)
                 page.on('pageerror', lambda _: errors.add('script_error'))
                 try:
-                    exercise(page, width, errors)
-                    exercise(page, width, errors, '/ko')
+                    for prefix in ('', '/ko'):
+                        exercise(page, width, errors, prefix)
+                        inspect_guides(page, width, errors, prefix)
                 except (Error, TypeError):
                     errors.add('interaction_failed')
                 context.close()

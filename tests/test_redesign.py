@@ -42,24 +42,32 @@ def inventory():
     return venues, events, site
 
 
-def test_visitor_guides_are_reachable_from_guide(inventory):
-    _, _, site = inventory
+@pytest.mark.parametrize('prefix', ['', '/ko'])
+def test_visitor_guides_are_reachable_from_guide(inventory, monkeypatch, prefix):
+    venues, events, site = inventory
+    if prefix:
+        monkeypatch.setattr(B.LC, 'LANG', 'ko')
+        site = B.Site(site.today, True, lang='ko')
+        B.build(site, B.localize_venues(venues), events, site.today)
 
     def main_link_targets(page):
         main = re.search(r'<main\b[^>]*>(.*?)</main>', page, re.S)[1]
         return {attrs['href'] for tag, attrs in Tags(main).tags if tag == 'a' and 'href' in attrs}
 
-    index = '/guides/'
-    assert index in main_link_targets(site.pages['/guide/'])
-    index_links = main_link_targets(site.pages[index])
-    for path in (
-        '/guides/tattoo-friendly-saunas-korea/',
-        '/guides/hotel-saunas-korea-non-guests/',
-        '/guides/crossfit-hyrox-drop-in-korea/',
-        '/guides/closed-days-korea/',
-    ):
-        assert path in index_links
-        assert index in main_link_targets(site.pages[path]), path
+    index = prefix + '/guides/'
+    assert index in main_link_targets(site.pages[prefix + '/guide/'])
+    paths = {index + slug + '/' for slug in (
+        'tattoo-friendly-saunas-korea', 'hotel-saunas-korea-non-guests',
+        'crossfit-hyrox-drop-in-korea', 'closed-days-korea',
+    )}
+    assert paths <= main_link_targets(site.pages[index])
+    for path in paths:
+        links = main_link_targets(site.pages[path])
+        assert index in links
+        assert paths - {path} <= links
+        for link in links:
+            if '/finder/' in link:
+                assert link.startswith(prefix + '/finder/') and link in site.pages
 
 
 def cards(page):

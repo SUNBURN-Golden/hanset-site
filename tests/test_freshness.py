@@ -28,7 +28,7 @@ def inventory(monkeypatch):
     # Reuse the renderer's venue shape, replacing all published fixture evidence.
     template = next(v for v in B.load(TODAY)[0] if v['slug'] == 'orakai-cheonggyesan')
     v = deepcopy(template)
-    v.update(slug='freshness-sauna', title='Fixture Sauna', source='https://example.org/venue',
+    v.update(slug='freshness-sauna', sub='hotel', title='Fixture Sauna', source='https://example.org/venue',
              last_verified=TODAY, stale=True, hyrox=True, c={"kind": "호텔 사우나"}, extra_sources=[],
              facts=[('Price', 'Adult ₩24,000'), ('Hours', 'Daily 06:00–22:00'),
                     ('Facilities', 'Dry sauna and cold bath 12°C')],
@@ -104,6 +104,66 @@ def assert_guide_safety(pages):
     for path, heading in ((TATTOO_GUIDE, 'Tattoo rule'), (NON_GUEST_GUIDE, 'Open to visitors?')):
         assert pages[path].count(safety) == 1
         assert guide_table(pages, path, heading) + safety in pages[path]
+
+
+@pytest.mark.parametrize('lang', ['en', 'ko'])
+def test_hotel_guide_scope(inventory, monkeypatch, lang):
+    monkeypatch.setattr(B.LC, 'LANG', lang)
+    prefix = B.LC.prefix()
+    sauna, box = inventory[0]
+    visitors = 'Visitors welcome.'
+    restricted = 'No. Hotel guests only.'
+    venues = [box]
+    for slug, city, sub, policy in [
+        ('seoul-hotel', 'Seoul', 'hotel', visitors),
+        ('icheon-spa', 'Icheon', 'spa', visitors),
+        ('seoul-boutique', 'Seoul', 'boutique', visitors),
+        ('busan-hotel', 'Busan', 'hotel', restricted),
+        ('jeju-hotel', 'Jeju', 'hotel', None),
+        ('pending-spa', 'Busan', 'spa', None),
+        ('pending-boutique', 'Jeju', 'boutique', None),
+        ('regional-hotel', 'Gyeonggi', 'hotel', visitors),
+        ('other', 'Seoul', 'other', visitors),
+        ('missing', 'Seoul', None, visitors),
+    ]:
+        venue = dict(sauna, slug=slug, title=slug, city=city, city_key=city.lower(), city_ko=city, sub=sub)
+        if sub is None:
+            del venue['sub']
+        venues.append(venue)
+        B.FOREIGNER[slug] = {'dropin': policy, 'tattoo': 'No entry with tattoos.'}
+    for slug in ('icheon-spa', 'seoul-boutique'):
+        B.CLOSED_ALL[slug] = dict(closed='First Monday', checked=TODAY.isoformat(),
+                                  source='Official closure notice', url='https://example.org/closure')
+
+    site = B.Site(TODAY, True, lang=lang)
+    B.guides(site, venues, TODAY)
+    page = site.pages[prefix + NON_GUEST_GUIDE]
+    lead = re.search(r'<p class="lead">(.*?)</p>', page)[1]
+    assert ('한국 호텔 사우나' if prefix else 'Hotel saunas in Korea.') in lead
+    assert not re.search('Seoul|Busan|Jeju|서울|부산|제주', lead)
+    table = guide_table(site.pages, prefix + NON_GUEST_GUIDE, '방문객 이용' if prefix else 'Open to visitors?')
+    assert re.findall(fr'href="{prefix}/finder/([^/]+)/"', table) == [
+        'seoul-hotel', 'busan-hotel', 'regional-hotel']
+    assert ('호텔 투숙객만' if prefix else restricted) in row(table, '/finder/busan-hotel/')
+    if prefix:
+        assert '<p class="muted">1곳은 공식 확인 중이에요.' in table
+        assert 'href="/ko/finder/"' in table
+    else:
+        assert_pending(table, 1)
+    for path in (TATTOO_GUIDE, '/guides/closed-days-korea/'):
+        for slug in ('icheon-spa', 'seoul-boutique'):
+            assert f'href="{prefix}/finder/{slug}/"' in site.pages[prefix + path]
+
+
+def test_hotel_guide_without_eligible_hotels(inventory):
+    sauna, box = inventory[0]
+    sauna['sub'] = 'spa'
+    box['sub'] = 'hotel'
+    site = B.Site(TODAY, True)
+    B.guides(site, inventory[0], TODAY)
+    table = guide_table(site.pages, NON_GUEST_GUIDE, 'Open to visitors?')
+    assert '<tbody></tbody>' in table
+    assert_pending(table, 0)
 
 
 @pytest.mark.parametrize('explicit', [False, True], ids=['venue-date', 'field-date'])

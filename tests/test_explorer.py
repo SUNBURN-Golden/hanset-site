@@ -382,14 +382,17 @@ class Explorer(unittest.TestCase):
                     self.assertIn(f'<tr><th>{B.E(label)}</th>{cell}</tr>', checklist)
 
     def test_visitor_guide_tables_account_for_each_candidate(self):
-        for slug, kind, headers in (
-                ('tattoo-friendly-saunas-korea', 'sauna', ('Tattoo rule',)),
-                ('hotel-saunas-korea-non-guests', 'sauna', ('Open to visitors?',)),
-                ('crossfit-hyrox-drop-in-korea', 'box', ('Drop-in', 'English'))):
+        saunas = [v for v in self.venues if v['kind_key'] == 'sauna']
+        hotels = [v for v in saunas if v.get('sub') == 'hotel']
+        boxes = [v for v in self.venues if v['kind_key'] == 'box']
+        for slug, inventory, headers in (
+                ('tattoo-friendly-saunas-korea', saunas, ('Tattoo rule',)),
+                ('hotel-saunas-korea-non-guests', hotels, ('Open to visitors?',)),
+                ('crossfit-hyrox-drop-in-korea', boxes, ('Drop-in', 'English'))):
             page = self.site.pages[f'/guides/{slug}/']
             tables = re.findall(r'<table class="facts">(.*?)</table>(<p class="muted">.*?</p>)?', page, re.S)
             self.assertEqual(len(tables), len(headers))
-            candidates = {f'/finder/{v["slug"]}/' for v in self.venues if v['kind_key'] == kind}
+            candidates = {f'/finder/{v["slug"]}/' for v in inventory}
             for (table, note), header in zip(tables, headers):
                 with self.subTest(guide=slug, column=header):
                     self.assertIn(f'<th>{header}</th>', table)
