@@ -28,9 +28,103 @@ python3 -m http.server 8765 --directory site/dist --bind 127.0.0.1
 ```
 
 Open `http://127.0.0.1:8765/`. Google sign-up requires the separate
-[Pages Functions](#sign-up-google). Run the [site tests](../README.md#site-tests)
-and the [release verification matrix](../README.md#release-build-verification)
+[Pages Functions](#sign-up-google). Run the [site tests](../README.md#site-tests),
+[offline verification](#offline-verification) and the
+[release verification matrix](../README.md#release-build-verification)
 from the repository root.
+
+## Offline verification
+
+Run these commands from the repository root. Installing dependencies may
+require network access. Both checkers use local files without a live site or
+HTTP server.
+
+| Task | Requirements |
+| --- | --- |
+| Full release | Python 3.11+, FontTools and Brotli from [requirements.txt](requirements.txt) in the [build environment](#build--run) |
+| Site tests | Python 3.11+ test environment with pytest and Node.js on `PATH` |
+| [Quality report](check_quality.py) | Python 3.11+, repository modules and Asia/Seoul timezone data |
+| [Browser smoke test](check_mobile.py) | Separate virtual environment with Playwright, its Chromium installation and the required browser system libraries |
+
+Run the [complete site test command](../README.md#site-tests), which includes
+[tests/test_site_quality.py](../tests/test_site_quality.py). Install FontTools
+in the test environment to include the optional illustration outline test.
+Neither checker requires the collector environment.
+
+### Fresh release and quality report
+
+After setting up `site/.venv` under [Build / run](#build--run), use `--out`
+to isolate verification from the default `site/dist/`. Only check a successful
+`--release` build. Look for the page counts and `leak check OK`.
+
+```bash
+verify_dir=$(mktemp -d)
+site/.venv/bin/python site/build_site.py \
+  --release --out "$verify_dir/release" &&
+python3 site/check_quality.py \
+  --dist "$verify_dir/release"
+```
+
+Both commands default to the current date in Seoul. For a date-specific
+check, replace `YYYY-MM-DD` with a real date and build with the same
+`--today YYYY-MM-DD` option before running the report.
+
+```bash
+python3 site/check_quality.py \
+  --today YYYY-MM-DD \
+  --dist "$verify_dir/release"
+```
+
+Run `python3 site/check_quality.py` alone to inspect current inputs and
+content evidence. Without `--dist` the JSON report omits `release` and
+cannot establish release readiness.
+
+| Report field | Meaning | Effect |
+| --- | --- | --- |
+| `input_review` | Rule counts, once per affected JSON file or selected CSV row | Advisory |
+| `content.counts` | Editorial and evidence totals by reason | Advisory |
+| `content.issues` | Individual coded review items | Advisory |
+| `invalid_inputs` | Input processing failed | Exit 1 |
+| `release.errors` | Release artifact or emitted-output defects | Exit 1 if nonempty |
+
+Input review checks decoded JSON keys and string values independently,
+skips the unpublished top-level `_readme` in `site/content/venues.json` and
+checks projected CSV fields. A warning alone does not establish that a
+violation reached the release. [Emitted-output leak validation](#emitted-output-leak-validation)
+checks raw and decoded output, including metadata. A successful build can
+still leave editorial work.
+
+### Browser smoke test
+
+Keep the same shell and `verify_dir` from the fresh release. Ensure the host
+has Chromium's system libraries, then install the browser tools separately.
+
+```bash
+python3 -m venv "$verify_dir/browser"
+"$verify_dir/browser/bin/python" -m pip install playwright
+"$verify_dir/browser/bin/python" -m playwright install chromium
+"$verify_dir/browser/bin/python" site/check_mobile.py \
+  --dist "$verify_dir/release"
+```
+
+The offline browser intercepts requests, serves local assets and rejects
+unexpected requests. It checks English and Korean pages at 360×800, 390×844
+and 1280×900, covering Home, Finder search and filters, venue details,
+history restoration, Archive, guide layouts and script errors. A passing
+report has an empty issue list for each width.
+
+### Exit statuses
+
+| Command | 0 | 1 | 2 |
+| --- | --- | --- | --- |
+| `build_site.py --release` | Build and leak validation passed | Other build failures may return 1 | Emitted-output leak validation failed |
+| `check_quality.py` | Inputs processed and no release errors, even with advisories | Invalid inputs or release errors | Invalid arguments |
+| `check_mobile.py` | All viewports passed | Interaction, layout, script or request failures | Playwright or browser unavailable, or invalid arguments |
+
+Browser availability errors return JSON with `error` set to
+`playwright_unavailable` or `browser_unavailable`. Browser verification
+remains incomplete in either case. Both checkers use argparse status 2
+for invalid arguments.
 
 ## Source of truth
 

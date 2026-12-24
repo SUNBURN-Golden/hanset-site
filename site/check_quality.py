@@ -1,7 +1,7 @@
 """Read-only checks on a release directory and the current public input files.
 
-Run with the collector Python environment. Issues are codes and counts, never
-input strings, file paths, exception messages or contact information.
+Requires Python 3.11+, repository modules and Asia/Seoul timezone data.
+Input review reports only rule identifiers and aggregate counts.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -185,6 +185,23 @@ def release_report(dist):
     return result
 
 
+def _scan_json_input(check, value):
+    """Keep JSON delimiters out of prose while retaining structured privacy checks."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            check.words(key)
+            if key == '@type':
+                types = item if isinstance(item, list) else [item]
+                if any(isinstance(t, str) and t.casefold() == 'person' for t in types):
+                    check.rules.add('privacy.personal')
+            _scan_json_input(check, item)
+    elif isinstance(value, list):
+        for item in value:
+            _scan_json_input(check, item)
+    elif isinstance(value, str):
+        check.words(value)
+
+
 def public_input_review(root):
     """Scan public JSON and just the CSV fields/rows in the release projection."""
     findings = Counter()
@@ -193,7 +210,10 @@ def public_input_review(root):
         if not path.is_file():
             continue
         check = site._LeakScanner(name)
-        check.json(path.read_text(encoding='utf-8'))
+        data = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_unique_pairs)
+        if name == 'site/content/venues.json' and isinstance(data, dict):
+            data.pop('_readme', None)  # Unpublished editorial guidance.
+        _scan_json_input(check, data)
         findings.update(check.rules)
     venues = manifest.read_json(root / 'site/content/venues.json')
     events = manifest.read_json(root / 'site/content/events.json')
@@ -212,7 +232,7 @@ def public_input_review(root):
 
 
 def content_report(today, venues, events, *, closures, month, feed, creators, articles):
-    from hanset_active.collect.official_review import excluded_host
+    from hanset_active.collect.shared_hosts import excluded_host
 
     issues = []
     def flag(kind, key, reason):
@@ -304,7 +324,7 @@ def main():
         report['content'] = content_report(
             args.today, venues, events, closures=site.CLOSED_ALL, month=site.CLOSED_MONTH,
             feed=feed_rows('events'), creators=feed_rows('creators'), articles=site.published_articles())
-    except (OSError, ValueError, TypeError, KeyError, SystemExit):
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, SystemExit):
         report['invalid_inputs'] = True
     print(json.dumps(report, ensure_ascii=False, sort_keys=True))
     return int(bool(report.get('invalid_inputs') or report.get('release', {}).get('errors')))
