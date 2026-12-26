@@ -28,10 +28,21 @@ _PLATFORM_LABELS = frozenset({
 })
 
 
+_THIRD_PARTY_DOMAINS = frozenset({
+    'discoverseoulpass.com', 'crossfitlist.com', 'elwood5566.net', 'visitacity.com',
+    'ktriptips.com', 'thesoulofseoul.net', 'tistory.com', 'medium.com', 'tumblr.com',
+    'substack.com', 'brunch.co.kr',
+})
+
+# Exact normalized venue names and key stems, independent of the candidate host.
+DIRECTORY_IDENTITIES = frozenset({'crossfitlist', 'crossfitlistcom'})
+
+
 def excluded_host(host, *, profile=None):
     """One-way veto only. A passing host is never proof of ownership."""
     host = host.lower().rstrip('.')
+    domain = registrable_domain(host)
     return (not domain_host(host) or bool(SHARED.search(host))
-            or registrable_domain(host).partition('.')[0] in _PLATFORM_LABELS
+            or domain in _THIRD_PARTY_DOMAINS or domain.partition('.')[0] in _PLATFORM_LABELS
             or host == 'kko.to' or host.endswith('.kko.to')
             or not official_site('https://' + host, profile=profile))

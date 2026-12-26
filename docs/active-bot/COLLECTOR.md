@@ -763,8 +763,12 @@ python3 -m hanset_active collect backfill --dry-run
 ```
 
 The offline proposer checks enabled URLs for registered venues. It rejects
-listing titles and shared platforms, requires a distinctive name match for
-roots and prefers authorized detail pages with recent direct evidence.
+directory identities and listing titles. Both the registered website and the
+candidate must pass shared-host and article/listing path checks. A registered
+blog post or travel guide cannot establish ownership of a derived homepage or
+sibling page. Roots require a distinctive name match. Only eligible detail
+pages on the registered site's registrable domain with current authorization
+and direct evidence from the last 90 days take precedence over a homepage.
 `proposed_approvals` counts approval rows only. At zero, check the new external
 output path for a private review-only draft. If there are no reportable rows,
 no file is created. See [review reasons](POLICY_AUDIT.md). The operator must

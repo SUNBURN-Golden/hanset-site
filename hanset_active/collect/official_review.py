@@ -13,7 +13,7 @@ from hanset_active.venues import is_article_title, normalize_name
 
 from . import CollectError
 from .changes import FIELDS as CHANGE_FIELDS, HEX, eligible, normalized_claim, safe_text
-from .shared_hosts import SHARED, excluded_host
+from .shared_hosts import DIRECTORY_IDENTITIES, SHARED, excluded_host
 from .ground import ground, secrets
 from .normalize import normalize_value
 from .plan import identity
@@ -54,8 +54,8 @@ _PROPOSAL_REASONS = {
     'official_property': '등록된 지점 경로와 일치합니다.',
     'official_booking': '등록된 업장 웹사이트의 예약 경로입니다.',
     'public_facility': '공공기관 시설 경로와 최근 직접 근거가 일치합니다.',
-    'listing_venue_key': '판매·예약 상품명으로 보이는 업장 키입니다.',
-    'third_party_domain': '외부 예약·판매·정보 플랫폼으로 제외했습니다.',
+    'listing_venue_key': '업장 키나 이름이 목록 서비스 또는 판매·예약 상품명에 해당합니다.',
+    'third_party_domain': '외부 사이트 또는 기사·블로그·목록 경로로 제외했습니다.',
     'unverified_root': '업장 소유를 확인할 수 없는 루트 주소입니다.',
     'prefer_claim_page': '직접 근거가 있는 상세 페이지를 우선했습니다.',
 }
@@ -101,7 +101,8 @@ def _fold(text):
 def listing_identity(venue, display_names):
     # is_article_title includes is_listing_title for readable names.
     for name in (venue['venue_key'].partition(':')[0], venue['name'], venue.get('name_ko'), *display_names):
-        if is_article_title(name) or _TRANSACTION.search(normalize_name(_fold(name))):
+        normalized = normalize_name(_fold(name))
+        if normalized in DIRECTORY_IDENTITIES or is_article_title(name) or _TRANSACTION.search(normalized):
             return True
     return False
 
@@ -175,6 +176,26 @@ def _path(url):
     return tuple(urlsplit(url).path.split('/')[1:])
 
 
+_EDITORIAL_PATH = re.compile(
+    r'/(?:blogs?|posts?|articles?|stories|reviews?|directories|directory|listings?|'
+    r'travel[-_]guides?|tourspots?|attractions?)(?:/|$)'
+    r'|/(?:19|20)\d{2}/(?:0?[1-9]|1[0-2])(?:/|$)'
+    r'|/best[-_][^/]+[-_](?:in|of|for)[-_]'
+    r'|/(?:top[-_]?\d+|how[-_]to|things[-_]to[-_]do)[-_]'
+    r'|[-_](?:reviews?|travel[-_]guide)(?:\.html?)?(?:/|$)', re.I)
+
+
+def _third_party_url(url):
+    """Proposal veto only. Ownership still requires a complete canonical binding."""
+    parts = urlsplit(url)
+    return excluded_host(parts.hostname) or bool(_EDITORIAL_PATH.search(parts.path))
+
+
+def _registered_url(venue):
+    website = venue.get('website') or ''
+    return 'https://' + website[7:] if website.lower().startswith('http://') else website
+
+
 def _safe_name(name, credentials):
     return (isinstance(name, str) and 0 < len(name) <= 200 and name.isprintable()
             and not re.search(r'@|https?://|(?:^|\s)(?:tel|fax)\b', name, re.I)
@@ -241,10 +262,7 @@ class OfficialReview:
         self.direct = set()
         self.credentials = secrets()
         for key, venue in self.venues.items():
-            website = venue.get('website') or ''
-            if website.lower().startswith('http://'):
-                website = 'https://' + website[7:]
-            site = _canonical(website)
+            site = _canonical(_registered_url(venue))
             if site:
                 self.websites[key] = site
                 self.domains[registrable_domain(site)].add(key)
@@ -266,6 +284,20 @@ class OfficialReview:
                     and any(source_authorization(t, source) == claim['source_authorization']
                             for t in candidates[key, source])):
                 self.direct.add((key, source))
+
+    def _third_party_registration(self, key):
+        site = self.websites.get(key)
+        if site:
+            # _canonical already checked the host, but not the proposal path rules.
+            return bool(_EDITORIAL_PATH.search(urlsplit(site).path))
+        # Shared hosts and some listing paths already failed _canonical. Only
+        # classify them for reporting if the original registration is safe.
+        website = _registered_url(self.venues[key])
+        try:
+            source = source_identity(website, 'web', review_only=True)
+            return _safe_url(website, source) and _third_party_url(source)
+        except (CollectError, ValueError, AttributeError, TypeError):
+            return False
 
     def proposal(self, target, url):
         """Classify only registered, authorized URLs. Silent decisions veto duplicates."""
@@ -302,7 +334,8 @@ class OfficialReview:
         direct = (key, source) in self.direct
         if listing_identity(venue, display_names):
             return ProposalDecision(source, 'listing_venue_key', direct)
-        if excluded_host(urlsplit(source).hostname):
+        # A recorded article cannot establish ownership of a derived root or sibling.
+        if _third_party_url(source) or self._third_party_registration(key):
             return ProposalDecision(source, 'third_party_domain', direct)
         # Require the full production source check even after safety classification.
         binding = self._binding(target, url)
