@@ -370,6 +370,7 @@ def test_registered_root_needs_distinctive_name(name, host, owned):
 
 
 @pytest.mark.parametrize('name', [
+    'CrossFitList', 'CrossFit List', 'crossfitlist.com',
     'Goon Sauna Tickets Yongin', 'Nami Island Pig Dream Spa Pension Meeting Room Reserve',
     'Example Spa Ticket', 'Example Spa Ticketing', 'Example Spa Reservations',
     'Example Meeting Room Booking', 'Example Meeting Room Rental', 'Example Meeting Room Package',
@@ -392,7 +393,9 @@ def test_listing_identity_before_platform(name, field):
     assert OfficialReview(data).proposal(target, url).code == 'listing_venue_key'
 
 
-@pytest.mark.parametrize('name', ['Example Pension', 'Example Spa', '예시펜션', '예시호텔사우나'])
+@pytest.mark.parametrize('name', [
+    'CrossFit Seoul', 'Sample Fitness Club', 'Example Pension', 'Example Spa', '예시펜션', '예시호텔사우나',
+])
 def test_facility_type_alone_is_not_listing(name):
     data, target = inventory(A, A, name=name)
     assert OfficialReview(data).proposal(target, A).code == 'official_website'
@@ -463,3 +466,78 @@ def test_claim_order_and_multiple_concrete_pages(setup, monkeypatch):
     assert [r['source_url'] for r in data['approvals']] == [hours, booking]
     assert [r['reason_code'] for r in data['reviews']] == [
         'direct_claim_page', 'direct_claim_page', 'prefer_claim_page']
+
+
+@pytest.mark.parametrize('domain', [
+    'discoverseoulpass.com', 'crossfitlist.com', 'elwood5566.net', 'visitacity.com',
+    'ktriptips.com', 'thesoulofseoul.net', 'tistory.com', 'medium.com', 'tumblr.com',
+    'substack.com', 'brunch.co.kr', 'wordpress.com', 'blogspot.com',
+])
+def test_third_party_domain_boundaries(domain):
+    from hanset_active.collect.shared_hosts import excluded_host
+    assert excluded_host(domain)
+    assert excluded_host('Venue.' + domain.upper() + '.')
+
+
+@pytest.mark.parametrize('domain', [
+    'crossfitlistclub.com', 'samplemedium.com', 'visitacityspa.com', 'skyland77.com',
+    'anookulsan.com', 'jade-jeju.com',
+])
+def test_similar_or_unlisted_domain_still_requires_binding(domain):
+    url = f'https://{domain}/ko/facilities/sauna'
+    data, target = inventory(url, url)
+    assert OfficialReview(data).proposal(target, url).code == 'official_website'
+    data['recorded_venues'][0]['website'] = 'https://other.test'
+    assert not OfficialReview(data).proposal(target, url).eligible
+
+
+@pytest.mark.parametrize('path', [
+    '/blog/seoul-sauna-review', '/2026/12/25/seoul-sauna', '/articles/best-saunas-in-seoul',
+    '/directory/gyms/seoul/example', '/listing/12345', '/travel-guide/seoul/top-10-spas',
+    '/en/Top-10-Spas', '/seoul-sauna-review.html', '/best-saunas-in-seoul',
+])
+def test_editorial_path_cannot_bind_candidate_or_derived_urls(path):
+    root = 'https://sample.test'
+    article = root + path
+    data, target = inventory(article, article, root, root + '/fees')
+    review = OfficialReview(data, proposal=True)
+    for url in target['official_urls']:
+        assert review.proposal(target, url).code == 'third_party_domain'
+    data, target = inventory(root, article)
+    assert OfficialReview(data).proposal(target, article).code == 'third_party_domain'
+
+
+def test_proposal_path_filter_does_not_change_audit_binding():
+    site = 'https://chain.test/en/sample-hotel'
+    spa = site + '/spa'
+    data, target = inventory(site, spa)
+    assert OfficialReview(data).proposal(target, spa).code == 'official_property'
+    article = 'https://sample.test/articles/example'
+    data, target = inventory(article, article)
+    assert OfficialReview(data).reason(target, article)
+
+
+@pytest.mark.parametrize('detail', ['https://other.test/hours', 'https://fixture.test/posts/sauna'])
+def test_rejected_direct_claim_preserves_homepage(setup, detail):
+    settings, clock = setup
+    root = 'https://fixture.test'
+    target = _setup_target(settings, root, root, detail)
+    _record(settings, detail, target)
+    output = settings.data_dir.parent / 'draft.json'
+    assert run_policy_propose(settings, out=output, clock=clock)['proposed_approvals'] == 1
+    data = json.loads(output.read_text())
+    assert [a['source_url'] for a in data['approvals']] == [root]
+    assert data['reviews'][0]['reason_code'] == 'official_homepage'
+
+
+def test_registered_article_cannot_authorize_sibling_with_evidence(setup):
+    settings, clock = setup
+    root = 'https://fixture.test'
+    detail = root + '/hours'
+    target = _setup_target(settings, root + '/articles/example', root, detail)
+    _record(settings, detail, target)
+    output = settings.data_dir.parent / 'draft.json'
+    assert run_policy_propose(settings, out=output, clock=clock)['proposed_approvals'] == 0
+    reviews = json.loads(output.read_text())['reviews']
+    assert {root, detail} <= {r['source_url'] for r in reviews}
+    assert all(r['reason_code'] == 'third_party_domain' for r in reviews)

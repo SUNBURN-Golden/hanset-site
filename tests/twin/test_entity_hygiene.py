@@ -8,6 +8,8 @@ from tests.twin.test_twin import env  # noqa: F401
 
 
 @pytest.mark.parametrize('host', [
+    'discoverseoulpass.com', 'www.crossfitlist.com', 'elwood5566.net', 'visitacity.com',
+    'ktriptips.com', 'thesoulofseoul.net', 'writer.substack.com', 'brunch.co.kr',
     'feverup.com', 'www.feverup.com', 'm.feverup.com', 'hotelincn.com', 'interpark.com',
     'interparktriple.com', 'ticket.interpark.com', 'tickets.interpark.com', 'booking.com',
     'agoda.com', 'trip.com', 'klook.com', 'kkday.com', 'expedia.com', 'expedia.co.kr',

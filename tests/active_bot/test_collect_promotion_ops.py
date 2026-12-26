@@ -781,12 +781,13 @@ _REJECTIONS = [
     ('Feverup Spa', 'feverupspa::', ['https://www.feverup.com']),
     ('Sample Spa', 'samplespa::', ['https://unrelated.test']),
     ('Example Sauna', 'examplesauna::', ['https://sauna.test/']),
+    ('Example Gym', 'CrossFitList::', ['https://crossfitlist.com']),
 ]
 
 
 @pytest.mark.parametrize('index,code', [
     (0, 'listing_venue_key'), (1, 'listing_venue_key'), (2, 'third_party_domain'),
-    (3, 'unverified_root'), (4, 'unverified_root'),
+    (3, 'unverified_root'), (4, 'unverified_root'), (5, 'listing_venue_key'),
 ])
 def test_review_only_draft_is_private_bounded_and_noninstallable(setup, monkeypatch, index, code):
     settings, clock = setup
@@ -826,8 +827,8 @@ def test_mixed_proposals_are_stable_and_manual(setup):
     data = json.loads(first.read_text())
     assert [r['reason_code'] for r in data['reviews']] == [
         'official_homepage', 'official_website', 'listing_venue_key', 'listing_venue_key',
-        'listing_venue_key', 'third_party_domain', 'unverified_root', 'unverified_root']
-    assert [r['approval_index'] for r in data['reviews']] == [0, 1] + [None] * 6
+        'listing_venue_key', 'third_party_domain', 'unverified_root', 'unverified_root', 'listing_venue_key']
+    assert [r['approval_index'] for r in data['reviews']] == [0, 1] + [None] * 7
     for row in data['approvals']:
         assert row['approved_at'] == '' and row['domain_boundary_reviewed'] is False
         row.update(approved_at='2026-11-01', domain_boundary_reviewed=True)
@@ -911,3 +912,45 @@ def test_duplicate_url_safety_check_precedes_platform_review(setup):
         save_targets(settings.data_dir / 'web_targets.json', [dict(target, urls=order)])
         assert run_policy_propose(settings, out=draft, clock=clock)['proposed_approvals'] == 0
         assert not draft.exists()
+
+
+def test_contaminated_venue_proposals_are_review_only(setup):
+    from tests.active_bot.test_collect_policy_audit import _record
+
+    settings, clock = setup
+    rows = [
+        ('Gangnam Spa', 'gangnam::', ['https://www.discoverseoulpass.com/app/main']),
+        ('CrossFit List', 'crossfitlist::', ['https://crossfitlist.com',
+                                           'https://www.crossfitlist.com/gyms/around-crossfit']),
+        ('Sample Sauna', 'sample::', ['https://elwood5566.net/2011/05/31/sauna']),
+        ('Incheon Spa', 'incheon::', ['https://www.visitacity.com/en/incheon/attractions/spasis']),
+        ('Tour Spa', 'tourspa::', ['https://www.ktriptips.com/eng/tourspot/703']),
+        ('Forest Spa', 'forestspa::', ['https://thesoulofseoul.net/donghae-mureung-health-forest']),
+        ('Owned Spa', 'owned::', ['https://owned.test', 'https://owned.test/hours']),
+    ]
+    targets = _proposal_inventory(settings, rows)
+    for target in targets[-3:]:
+        _record(settings, target['urls'][-1], target, tag=target['venue_key'])
+
+    def snapshot():
+        return {p: (p.read_bytes(), p.stat().st_mtime_ns) for folder in (settings.data_dir, settings.active_dir)
+                for p in folder.iterdir() if p.is_file()}
+
+    first = settings.data_dir.parent / 'first.json'
+    second = first.with_name('second.json')
+    before = snapshot()
+    assert run_policy_propose(settings, out=first, clock=clock)['proposed_approvals'] == 1
+    assert before == snapshot()
+    save_targets(settings.data_dir / 'web_targets.json',
+                 [dict(t, urls=t['urls'][::-1]) for t in reversed(targets)])
+    assert run_policy_propose(settings, out=second, clock=clock)['proposed_approvals'] == 1
+    assert first.read_bytes() == second.read_bytes()
+    assert 'Weekday' not in first.read_text()
+    data = json.loads(first.read_text())
+    assert [a['source_url'] for a in data['approvals']] == ['https://owned.test/hours']
+    assert data['reviews'][0]['reason_code'] == 'direct_claim_page'
+    expected = {url: 'listing_venue_key' if key == 'crossfitlist::' else 'third_party_domain'
+                for _, key, urls in rows[:-1] for url in urls}
+    expected['https://owned.test'] = 'prefer_claim_page'
+    assert {r['source_url']: r['reason_code'] for r in data['reviews'][1:]
+            if r['decision'] == 'skipped' and r['approval_index'] is None} == expected
