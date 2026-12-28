@@ -230,3 +230,15 @@ def test_package_has_no_browser_automation():
     script = (root.parents[1] / 'scripts' / 'run_collect_cron.sh').read_text()
     assert 'playwright' not in script and 'HANSET_IG_SESSION' in script
     assert 'DEEPSEEK_API_KEY' not in script
+
+
+def test_glm_summary_extraction(tmp_path, monkeypatch):
+    monkeypatch.setenv('HANSET_COLLECT_MODEL_ONLY', 'glm')
+    monkeypatch.setenv('ZAI_CODING_PLAN_API_KEY', KEY)
+    settings = _settings(tmp_path)
+    _watch(settings)
+    _batch(settings)
+    session = _session()
+    result = run_ingest(settings, clock=_clock(), session=session)
+    assert result['collected'] and result['provider'] == {'glm': 1}
+    assert session.calls[0]['json']['model'] == 'glm-5.3-flash' and not session.probes

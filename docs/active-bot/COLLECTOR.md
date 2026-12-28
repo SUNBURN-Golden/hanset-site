@@ -33,11 +33,28 @@ NULL origin and are unrecorded, not relabeled.
 
 ## Model routing and accounting
 
-Web extraction, including daily and wide collection, and Instagram operator
-summary extraction try DeepSeek, then Codex, then eligible Qwen. Ranking tries
-eligible Qwen, then DeepSeek, then the local order. Both policies use the
-collector clock and skip Qwen until **2026-12-12 00:00 KST**. The scheduled
-active worker and twin use deterministic extraction.
+The collector uses DeepSeek by default for ranking, web extraction and
+Instagram operator summaries. Set `HANSET_COLLECT_MODEL_ONLY` to `deepseek`,
+`glm` or `qwen` to select one provider. An unknown value selects DeepSeek.
+A provider failure stops model routing. Local ranking, grounded rules and
+pending-work retries still apply. Reconfirmation uses at most one completion
+from the selected provider.
+
+To enable Z.ai, set `HANSET_COLLECT_MODEL_ONLY=glm` and supply
+`ZAI_CODING_PLAN_API_KEY` in the external private cron environment (mode
+`0600`). The collector reads `ZAI_API_KEY` only if the primary variable is
+absent. A blank or invalid primary value disables access. GLM uses
+`glm-5.3-flash` directly without a balance probe. Authentication failures,
+rate limits and insufficient balance (including Z.ai code `1113`) each
+hold GLM for six hours. A balance failure also stops GLM for the rest of
+the invocation. Restore the previous selection to roll back. Frozen daily
+plans retain their original ranking.
+
+Only an explicitly empty selection enables legacy routing. Extraction tries
+DeepSeek, Codex and eligible Qwen in order. Ranking tries eligible Qwen,
+then DeepSeek, then the local order. Both policies use the collector clock
+and skip Qwen until **2026-12-12 00:00 KST**. The scheduled active worker
+and twin use deterministic extraction.
 
 DeepSeek uses the existing account with `DEEPSEEK_API_KEY`.
 `HANSET_DEEPSEEK_MODEL` selects `deepseek-flash` by default or
@@ -97,10 +114,11 @@ next batch.
 The router checks batch limits before dispatch. A provider's answer must pass
 strict JSON, channel schema and item-index checks, and quote grounding before
 the attempt is recorded as successful. A malformed DeepSeek answer ends model
-routing with `model_invalid`. A malformed Codex answer can still reach eligible
-Qwen. A valid Qwen answer resolves the batch, and `model_invalid` from either
-fallback survives if neither produces a valid answer. When every failure is
-operational, the final reason comes from a failed DeepSeek completion, a failed
+routing with `model_invalid`. In legacy mode a malformed Codex answer can
+still reach eligible Qwen. A valid Qwen answer resolves the batch, and
+`model_invalid` from either fallback survives if neither produces a valid
+answer. When every failure in the legacy chain is operational, the final
+reason comes from a failed DeepSeek completion, a failed
 Qwen attempt, a DeepSeek health hold, or Codex, in that order. The web collector
 splits a terminal invalid batch once and leaves invalid halves pending.
 Instagram keeps a failed batch in the inbox.
@@ -156,9 +174,9 @@ can finish a partial append or acknowledge a complete append once without
 replaying inference. Costs and KST checkpoint budgets do not gate model calls.
 
 The invocation status `provider` counts dispatched completions for
-`deepseek`, `codex`, and `qwen`. Daily `provider_calls` also includes
+`deepseek`, `codex`, `qwen` and `glm`. Daily `provider_calls` also includes
 balance probes and accepts older metrics lines and append journals that
-contain only DeepSeek and Qwen. Balance holds appear as
+contain only DeepSeek and Qwen. DeepSeek and Qwen balance holds appear as
 `deepseek_skipped: "insufficient_balance"` or
 `qwen_skipped: "insufficient_balance"`.
 

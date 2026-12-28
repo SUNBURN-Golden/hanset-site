@@ -46,9 +46,11 @@ def _database(name, path, clock):
                 return {'state': 'incompatible', 'missing_or_incomplete': missing}
             result = {'state': 'ok'}
             if name == 'runtime':
-                observed, fresh = runtime.health_observation(db, 'deepseek', clock)
-                result['deepseek'] = ('unknown' if not observed else 'recheck_due' if not fresh
-                                      else 'healthy' if observed == 'healthy' else 'held')
+                selected = 'glm' if model_only() == 'glm' else 'deepseek'
+                for provider in dict.fromkeys(('deepseek', selected)):
+                    observed, fresh = runtime.health_observation(db, provider, clock)
+                    result[provider] = ('unknown' if not observed else 'recheck_due' if not fresh
+                                        else 'healthy' if observed == 'healthy' else 'held')
                 result['diagnostic_columns'] = all(field in {row[1] for row in db.execute(
                     f'PRAGMA table_info({table})')} for table, field in (
                         ('model_usage', 'invalid_reason'), ('extraction_retries', 'retry_state')))
@@ -56,8 +58,8 @@ def _database(name, path, clock):
                     CASE WHEN outcome IN ('ok','model_invalid','model_insufficient_balance',
                     'model_rate_limited','model_timeout','model_transport','model_auth','dispatched')
                     THEN outcome ELSE 'other' END AS bucket,count(*) FROM
-                    (SELECT outcome FROM model_usage WHERE provider='deepseek' AND kind='completion'
-                    ORDER BY attempt_id DESC LIMIT 100) GROUP BY bucket"""))
+                    (SELECT outcome FROM model_usage WHERE provider=? AND kind='completion'
+                    ORDER BY attempt_id DESC LIMIT 100) GROUP BY bucket""", (selected,)))
             if name == 'collector':
                 result['candidates'] = dict(db.execute("""SELECT review_state,count(*) FROM fact_candidates
                     WHERE review_state IN ('awaiting_review','needs_confirmation','evidence_hold')
@@ -357,7 +359,7 @@ def health(settings, clock=None):
     except CollectError:
         policy_status = 'invalid'
     return {'state': 'ok', 'as_of': now.isoformat(), 'cron': _cron(), 'jobs': _schedule(root, now),
-            **environment(), 'deepseek_only': model_only() == 'deepseek',
+            **environment(), 'model_only': model_only(), 'deepseek_only': model_only() == 'deepseek',
             'databases': {name: _database(name, path, clock) for name, path in paths.items()},
             'promotion_policy': policy_status, 'publication_ready': Outbox(root).ready(),
             'deployments': deployments(root)}

@@ -195,3 +195,24 @@ def test_checkpoints_are_validated_without_exposing_or_replaying(tmp_path, monke
     assert destination.read_bytes() == json_bytes(request) and path.exists()
     put(path, {**saved, 'request': outbox.request(slot, 'a'*64, ['b'*64], job='daily_collect')})
     assert check() == 'invalid'
+
+
+def test_glm_health_is_independent_of_deepseek(tmp_path, monkeypatch):
+    settings, clock = _settings(tmp_path), FakeClock()
+    monkeypatch.setenv('HANSET_COLLECT_MODEL_ONLY', 'glm')
+    with closing(runtime.connect(settings.active_dir)) as db:
+        runtime.remember_health(db, 'deepseek', clock, 'insufficient_balance')
+        for provider, outcome in [('deepseek', 'model_insufficient_balance'), ('glm', 'ok')]:
+            attempt = runtime.dispatched(db, provider, 'sample', 'completion', clock, 1, 1)
+            runtime.finished(db, attempt, outcome)
+        assert ops_health.health(settings, clock)['databases']['runtime']['glm'] == 'unknown'
+        runtime.remember_health(db, 'glm', clock, 'healthy')
+        report = ops_health.health(settings, clock)
+        assert report['model_only'] == 'glm' and not report['deepseek_only']
+        observed = report['databases']['runtime']
+        assert observed['deepseek'] == 'held' and observed['glm'] == 'healthy'
+        assert observed['latest_100'] == {'ok': 1}
+        runtime.remember_health(db, 'glm', clock, 'auth')
+        assert ops_health.health(settings, clock)['databases']['runtime']['glm'] == 'held'
+        clock.sleep(6 * 3600)
+        assert ops_health.health(settings, clock)['databases']['runtime']['glm'] == 'recheck_due'

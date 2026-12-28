@@ -374,3 +374,18 @@ def test_approved_gap_skips_incomplete_claims_before_url_review(tmp_path, monkey
         selected = reconfirm.candidates(None, ledger, Mock(testing=True), [], [job], set(), clock, set(), gaps)
         assert [row['claim_id'] for row in selected] == ['valid']
     assert {call.args[0]['claim_id'] for call in review.call_args_list} == {'valid'}
+
+
+@pytest.mark.parametrize('quota', [False, True])
+def test_glm_reconfirm_single_completion(tmp_path, monkeypatch, quota):
+    settings, clock, collect, urls, _, _ = workset(tmp_path, monkeypatch, 2)
+    complete(settings, clock, urls)
+    monkeypatch.setenv('HANSET_COLLECT_MODEL_ONLY', 'glm')
+    monkeypatch.setenv('ZAI_CODING_PLAN_API_KEY', KEY)
+    runner = model(lambda items, n: Response(429, b'{"error":{"code":1113}}') if quota else _hours_answer(items))
+    result = collect(runner)
+    assert result['provider'] == {'glm': 1}
+    assert len(runner.calls) == 1 and not runner.probes
+    assert result['reconfirm']['reconfirm_confirmed'] == (0 if quota else 2)
+    if quota:
+        assert result['reconfirm']['stop'] == 'quota'
