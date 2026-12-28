@@ -741,3 +741,14 @@ def test_legacy_checkpoint_with_more_than_100_web_completions_imports(tmp_path, 
     assert State(settings.data_dir, clock).data['completed'] == {ig_url: 'applied'}
     with sqlite3.connect(settings.active_dir / 'collect-runtime.sqlite3') as db:
         assert db.execute('SELECT count(*) FROM web_completions').fetchone()[0] == 110
+
+
+def test_glm_web_batch(tmp_path, monkeypatch):
+    monkeypatch.setenv('HANSET_COLLECT_MODEL_ONLY', 'glm')
+    monkeypatch.setenv('ZAI_CODING_PLAN_API_KEY', KEY)
+    settings, path, _, _, _ = _fake_workset(tmp_path, monkeypatch, 2)
+    model = WebModel(lambda items, _: _hours_answer(items))
+    result = run_web(settings, targets_path=path, clock=FakeClock(), session=model, testing=True)
+    assert result['success'] and result['counts']['committed'] == 2
+    assert result['provider'] == {'glm': 1} and not model.probes
+    assert model.calls[0]['json']['model'] == 'glm-5.3-flash'

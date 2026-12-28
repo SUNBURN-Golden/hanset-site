@@ -13,7 +13,7 @@ from ..locks import host_lock, hostname
 from ..util.timeutil import KST, kst_now
 
 from . import CollectError, ModelInvalid, codex_exec, runtime
-from .config import DEFAULT_MODEL, QWEN_MODEL, configured_model
+from .config import DEFAULT_MODEL, GLM_MODEL, QWEN_MODEL, configured_model
 from .credentials import qwen_key
 from .ground import INSTRUCTION
 
@@ -26,6 +26,13 @@ BODY_LIMIT = 256_000
 INSTRUCTION_ALLOWANCE = 2_000
 DEEPSEEK_TIMEOUT = (5, 20)
 DEEPSEEK_EXTRAS = {
+    'response_format': {'type': 'json_object'},
+    'thinking': {'type': 'disabled'},
+}
+
+GLM_ENDPOINT = 'https://api.z.ai/api/coding/paas/v4/chat/completions'
+GLM_TIMEOUT = (5, 60)
+GLM_EXTRAS = {
     'response_format': {'type': 'json_object'},
     'thinking': {'type': 'disabled'},
 }
@@ -64,11 +71,13 @@ def model_only():
     raw = os.environ.get(MODEL_ONLY_ENV, 'deepseek')
     if raw == '':
         return ''  # explicit legacy opt-in only
-    return 'qwen' if raw.strip().lower() == 'qwen' else 'deepseek'
+    provider = raw.strip().lower()
+    return provider if provider in ('qwen', 'glm') else 'deepseek'
 
 
 _TRANSIENT = frozenset({'rate_limited', 'timeout', 'transport'})
 _CONFIRMED = 'confirmed_'
+_GLM_HOLDS = frozenset({'insufficient_balance', 'auth', 'rate_limited'})
 
 
 class Policy(Enum):
@@ -84,15 +93,30 @@ def deepseek_key():
     return key if '\n' not in key and '\x00' not in key and len(key) <= 300 else ''
 
 
+def glm_key():
+    key = os.environ.get('ZAI_CODING_PLAN_API_KEY')
+    if key is None:
+        key = os.environ.get('ZAI_API_KEY', '')
+    key = key.strip()
+    return key if 8 <= len(key) <= 300 and re.fullmatch(r'[A-Za-z0-9._~+/-]+=*', key) else ''
+
+
 def eligible_qwen_key(clock):
     return qwen_key() if kst_now(clock) >= QWEN_RESUMES_AT else ''
 
 
+def _selected_key(only, clock):
+    if only == 'glm':
+        return glm_key()
+    if only == 'qwen':
+        return eligible_qwen_key(clock)
+    return deepseek_key()
+
+
 def credentials_present(clock):
-    if model_only() == 'deepseek':
-        return bool(deepseek_key())
-    if model_only() == 'qwen':
-        return bool(eligible_qwen_key(clock))
+    only = model_only()
+    if only:
+        return bool(_selected_key(only, clock))
     return bool(deepseek_key() or eligible_qwen_key(clock) or codex_exec.available())
 
 
@@ -148,7 +172,9 @@ def _locked_response(request, endpoint, key, *, timeout, **kwargs):
         error = envelope.get('error') if isinstance(envelope, dict) else None
         error_code = error.get('code') if isinstance(error, dict) else None
         reason = _API_ERRORS.get(error_code) if isinstance(error_code, str) else None
-        if endpoint in (ENDPOINT, BALANCE_ENDPOINT):
+        if endpoint == GLM_ENDPOINT and error_code in (1113, '1113'):
+            reason = 'model_insufficient_balance'
+        if endpoint in (ENDPOINT, BALANCE_ENDPOINT, GLM_ENDPOINT):
             # HTTP 402 always sets the balance latch. Explicit balance and auth
             # codes can also take precedence over a retryable HTTP status.
             if status == 402 or (status in (401, 403, 408, 429)
@@ -198,7 +224,7 @@ def _completion_json(envelope, provider, *, metrics=None):
         raise ModelInvalid('response_envelope') from None
 
     content = content.strip()
-    if provider in ('deepseek', 'qwen') and content.startswith('```'):
+    if provider in ('deepseek', 'qwen', 'glm') and content.startswith('```'):
         fence = re.fullmatch(r'```json[ \t]*\r?\n(.*?)\r?\n```', content, re.DOTALL)
         if not fence or '```' in fence[1]:
             raise ModelInvalid('fence')
@@ -230,6 +256,7 @@ class DeepSeek:
         self._owned = []
         self.codex = codex if codex is not None else codex_exec.CodexExec()
         self._balance_latched = False
+        self._glm_balance_latched = False
         self._legacy_export_pending = False
         self.last_model = None
 
@@ -302,12 +329,15 @@ class DeepSeek:
         return None
 
     def _complete(self, db, provider, key, content, instruction, output, validate, *, retried=False):
-        qwen = provider == 'qwen'
-        model = QWEN_MODEL if qwen else self.model
+        model, endpoint, timeout, extras = {
+            'deepseek': (self.model, ENDPOINT, DEEPSEEK_TIMEOUT, DEEPSEEK_EXTRAS),
+            'qwen': (QWEN_MODEL, QWEN_ENDPOINT, QWEN_TIMEOUT, QWEN_EXTRAS),
+            'glm': (GLM_MODEL, GLM_ENDPOINT, GLM_TIMEOUT, GLM_EXTRAS),
+        }[provider]
         payload = {'model': model, 'messages': [{'role': 'system', 'content': instruction},
                                                {'role': 'user', 'content': content}],
                    'temperature': 0, 'stream': False, 'max_tokens': output,
-                   **(QWEN_EXTRAS if qwen else DEEPSEEK_EXTRAS)}
+                   **extras}
         chars = len(content) + len(instruction)
         self.state.reserve_model(chars, output)
         attempt = runtime.dispatched(db, provider, model, 'completion', self.state.clock, chars, output)
@@ -315,9 +345,8 @@ class DeepSeek:
         usage, outcome, completion_received = {}, 'model_interrupted', False
         metrics = {'channel': self.channel, 'split_child': self.split_child}
         try:
-            envelope = _response(self._session(provider).post, QWEN_ENDPOINT if qwen else ENDPOINT, key,
-                                 host_dir=self.state.active_dir,
-                                 timeout=QWEN_TIMEOUT if qwen else DEEPSEEK_TIMEOUT, json=payload)
+            envelope = _response(self._session(provider).post, endpoint, key,
+                                 host_dir=self.state.active_dir, timeout=timeout, json=payload)
             usage = _usage(envelope)
             completion_received = isinstance(envelope.get('choices'), list) and bool(envelope['choices'])
             result = validate(_completion_json(envelope, provider, metrics=metrics))
@@ -332,7 +361,7 @@ class DeepSeek:
         finally:
             runtime.finished(db, attempt, outcome, **usage, **metrics)
             self.state.reconcile_output(output, usage.get('completion'))
-            if not qwen:
+            if provider == 'deepseek':
                 reason = outcome.removeprefix('model_')
                 # A received completion establishes transport and balance health
                 # even when the channel validator rejects its contents.
@@ -354,6 +383,24 @@ class DeepSeek:
                 raise
         self.state.clock.sleep(1)
         return self._complete(db, 'deepseek', key, *batch, retried=True)
+
+    def _ask_glm(self, db, key, batch):
+        if self._glm_balance_latched:
+            raise CollectError('model_insufficient_balance')
+        health = runtime.health(db, 'glm', self.state.clock)
+        if health in _GLM_HOLDS:
+            self._glm_balance_latched = health == 'insufficient_balance'
+            raise CollectError('model_' + health)
+        try:
+            result = self._complete(db, 'glm', key, *batch)
+        except CollectError as error:
+            reason = error.reason.removeprefix('model_')
+            if reason in _GLM_HOLDS:
+                self._glm_balance_latched = reason == 'insufficient_balance'
+                runtime.remember_health(db, 'glm', self.state.clock, reason)
+            raise
+        runtime.remember_health(db, 'glm', self.state.clock, 'healthy')
+        return result
 
     def _ask_qwen(self, db, key, content, instruction, output, validate):
         if self.state.qwen_skipped is not None:
@@ -429,8 +476,8 @@ class DeepSeek:
 
     def _reconfirm_once(self, db, provider, key, batch):
         """One completion at most, with no fallback or repeated health probe."""
-        if not key:
-            raise CollectError('missing_credentials')
+        if provider == 'glm':
+            return self._ask_glm(db, key, batch)
         if provider == 'qwen':
             # Qwen already makes one completion and maintains its balance latch.
             return self._ask_qwen(db, key, *batch)
@@ -454,23 +501,24 @@ class DeepSeek:
         single = reconfirm_provider is not None
         if single and (not only or only != reconfirm_provider):
             raise CollectError('model_unavailable')
-        qwen = '' if only == 'deepseek' else eligible_qwen_key(self.state.clock)
-        deepseek = '' if only == 'qwen' else deepseek_key()
         with closing(runtime.connect(self.state.active_dir)) as db:
             try:
-                if single:
-                    return self._reconfirm_once(db, only, qwen if only == 'qwen' else deepseek, batch)
-                if only == 'qwen':
-                    if not qwen:
+                if only:
+                    key = _selected_key(only, self.state.clock)
+                    if not key:
                         raise CollectError('missing_credentials')
-                    return self._ask_qwen(db, qwen, *batch)
-                if only == 'deepseek':
-                    if not deepseek:
-                        raise CollectError('missing_credentials')
-                    hold = self._deepseek_hold(db, deepseek)
+                    if single:
+                        return self._reconfirm_once(db, only, key, batch)
+                    if only == 'glm':
+                        return self._ask_glm(db, key, batch)
+                    if only == 'qwen':
+                        return self._ask_qwen(db, key, *batch)
+                    hold = self._deepseek_hold(db, key)
                     if hold:
                         raise CollectError(hold)
-                    return self._complete_deepseek(db, deepseek, batch, policy)
+                    return self._complete_deepseek(db, key, batch, policy)
+                qwen = eligible_qwen_key(self.state.clock)
+                deepseek = deepseek_key()
                 if policy is Policy.RANKING:
                     return self._rank(db, batch, qwen, deepseek)
                 return self._extract(db, batch, qwen, deepseek)

@@ -11,7 +11,7 @@ from hanset_active.util.timeutil import kst_now
 from . import CollectError, ModelInvalid, private_io
 from .config import outside
 
-PROVIDERS = ('deepseek', 'qwen', 'codex')
+PROVIDERS = ('deepseek', 'qwen', 'codex', 'glm')
 _USAGE_COLUMNS = {
     'channel': 'TEXT',
     'invalid_reason': 'TEXT',

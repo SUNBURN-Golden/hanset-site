@@ -351,3 +351,24 @@ def test_duplicate_claim_receipt(job):
                                      venue_key='sample', seen_at=job.clock.now().isoformat(), clock=job.clock)
             assert result == expected
     assert capture(job)['collection']['claims_new'] == 1
+
+
+def test_glm_quota_and_historical_provider_counts(job):
+    with closing(runtime.connect(job.settings.active_dir)) as db:
+        for outcome in ('model_insufficient_balance', 'model_rate_limited', 'ok'):
+            attempt = runtime.dispatched(db, 'glm', 'glm-5.3-flash', 'completion', job.clock, 1, 1)
+            runtime.finished(db, attempt, outcome)
+    row = capture(job)
+    assert row['provider_calls'] == dict(qwen=0, deepseek=0, codex=0, glm=3)
+    assert row['model_usage'] == dict(deepseek_calls=0, quota_stops=2)
+    row['model_usage']['quota_stops'] = 4
+    assert not job.metrics._valid_line(row)
+    row['model_usage']['quota_stops'] = 0
+    for invalid in (-1, True):
+        row['provider_calls']['glm'] = invalid
+        assert not job.metrics._valid_line(row)
+    for name in ('glm', 'codex'):
+        del row['provider_calls'][name]
+        assert job.metrics._valid_line(row)
+    row['provider_calls']['other'] = 1
+    assert not job.metrics._valid_line(row)

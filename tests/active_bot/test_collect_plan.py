@@ -771,3 +771,33 @@ def test_qwen_balance_latch_is_shared_from_rank_to_web_batches(env, monkeypatch)
     assert result['success'] and result['counts']['committed'] == result['counts']['claims'] == 8
     assert result['provider'] == {'qwen': 1, 'deepseek': 3}
     assert result['qwen_skipped'] == 'insufficient_balance'
+
+
+def test_glm_ranking_cache_and_shared_session(env, monkeypatch):
+    settings, clock, db = env
+    enable_qwen(monkeypatch)
+    targets = [venue(db, n) for n in range(2)]
+    state = State(settings.data_dir, clock, active_dir=settings.active_dir)
+    planning = Session(_envelope({'order': [1, 0]}))
+    extraction = Session()
+    with DeepSeek(state, session=extraction) as router:
+        def plan():
+            return ensure_daily_plan(settings, state, targets, 'ok', clock=clock,
+                                     router=router, planner_session=planning)
+
+        previous = plan()
+        assert previous['ranking']['model'] == QWEN_MODEL
+        monkeypatch.setenv('HANSET_COLLECT_MODEL_ONLY', 'glm')
+        monkeypatch.setenv('ZAI_CODING_PLAN_API_KEY', KEY)
+        assert plan() == previous
+        path = settings.data_dir / 'plans' / (previous['day'] + '.json')
+        path.unlink()
+        current = plan()
+        assert current['input_digest'] != previous['input_digest']
+        assert current['ranking']['model'] == 'glm-5.3-flash'
+        assert current['ranking']['reason'] == 'model_ranked'
+        assert validate_plan(current, current['day'])
+        assert router.session is extraction and not extraction.calls
+        path.unlink()
+        assert plan()['ranking']['reason'] == 'decision_cached'
+        assert len(planning.calls) == 2 and not planning.probes

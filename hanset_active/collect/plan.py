@@ -18,9 +18,9 @@ from hanset_active.venues import is_article_title
 from hanset_twin.daemon import AlreadyRunning, ProcessLock
 
 from . import CollectError, ModelInvalid
-from .config import (IG_READ_MAX, MAX_TARGETS, PLAN_MODELS, QWEN_MODEL,
+from .config import (GLM_MODEL, IG_READ_MAX, MAX_TARGETS, PLAN_MODELS, QWEN_MODEL,
                      configured_model, handle_valid, outside)
-from .deepseek import DeepSeek, Policy
+from .deepseek import DeepSeek, Policy, model_only
 from .ground import in_offline_diagnostics, redact
 from .ingest import load_watchlist
 from .state import State, atomic_json
@@ -337,9 +337,8 @@ def model_payload(candidates):
 class DeepSeekRanker:
     mode = 'model'
 
-    model = QWEN_MODEL
-
     def __init__(self, state, *, model, session=None, router=None):
+        self.model = GLM_MODEL if model_only() == 'glm' else QWEN_MODEL
         self.state, self.fallback_model, self.session = state, configured_model(model), session
         self.router = router
 
@@ -347,10 +346,11 @@ class DeepSeekRanker:
         local = list(range(len(candidates)))
         if not candidates:
             return local, 'fallback_no_candidates', None
-        brain = self.router or DeepSeek(self.state, model=self.fallback_model, qwen_session=self.session)
-        original_session = brain.qwen_session
+        brain = self.router or DeepSeek(self.state, model=self.fallback_model)
+        session_attr = 'session' if self.model == GLM_MODEL else 'qwen_session'
+        original_session = getattr(brain, session_attr)
         if self.session is not None:
-            brain.qwen_session = self.session
+            setattr(brain, session_attr, self.session)
         try:
             def validate(answer):
                 if not valid_order(answer, len(candidates)):
@@ -365,7 +365,7 @@ class DeepSeekRanker:
             return local, reason if reason in RANK_REASONS else 'fallback_model_invalid', None
         finally:
             if self.session is not None:
-                brain.qwen_session = original_session
+                setattr(brain, session_attr, original_session)
             if self.router is None:
                 brain.close()
 

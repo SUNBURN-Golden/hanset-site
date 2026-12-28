@@ -237,7 +237,7 @@ events from midnight up to, but excluding, the cutoff.
 | `reconfirm_confirmed` | Attempts with an exact grounded model match |
 | `reconfirm_mismatch` | Attempts with a different grounded value for the field |
 | `reconfirm_failed_by_reason` | Counts of other failed attempts by fixed reason code |
-| `provider_calls` | Model dispatches by provider |
+| `provider_calls` | Model dispatches by provider. The `glm` field appears only on days with GLM dispatches. |
 | `deploys`, `deploy_failures` | Distinct successful or failed attempts completed and durably recorded before cutoff |
 
 New lines also group these signals into four objects. A count of zero means
@@ -250,7 +250,17 @@ zero recorded items. A nullable field is `null` when evidence is unavailable.
 | `promotion` | `policy_status` is `promotion_policy_absent` for a missing default, `promotion_policy_invalid` for an unreadable or invalid registry or missing override, and `ok` for a valid registry. `approved_url_count` counts distinct canonical URLs in validated approvals (zero for absent or empty, `null` for invalid). This count alone establishes no claim authorization. Invalid policy grants no approvals in the diagnostic assessment. |
 | `publish_deploy` | `last_auto_publish_result` is the latest known `deployed`, `no_change`, `failed` or observed `pending`. `last_auto_publish_at` is the KST event time. For `pending` it records when waiting was observed. Upload start time is unknown. A terminal outcome may predate the reporting day. Receipts must be completed and recorded before cutoff. |
 | `publish_deploy` | `last_successful_release_id` and `release_source` require a validated upload pointer (`last_uploaded`) or verified deployment pointer and manifest (`managed_release`). `site_output_changed` compares confirmed file names and bytes with the immediately preceding KST date, independent of release ID and append order. |
-| `model_usage` | `deepseek_calls` counts DeepSeek dispatches including balance probes. `quota_stops` counts recorded insufficient-balance and rate-limit outcomes by dispatch time. Cached holds that prevent dispatch leave no usage row and cannot be counted. |
+| `model_usage` | `deepseek_calls` counts DeepSeek dispatches including balance probes. `quota_stops` counts DeepSeek and GLM insufficient-balance and rate-limit outcomes by dispatch time. Cached holds that prevent dispatch leave no usage row and cannot be counted. |
+
+After selecting GLM, run `python3 -m hanset_active collect health --json`
+with the same environment as the scheduled collector. Check that `model_only`
+is `glm` and `deepseek_only` is false. In `databases.runtime`, `glm` reports
+`unknown`, `healthy`, `held` or `recheck_due`, and `latest_100` summarizes
+GLM completions. The separate `deepseek` status can remain held. This check
+reads recorded observations without contacting a provider. In the first
+scheduled run's usage export, expect `glm-5.3-flash` completions and no
+DeepSeek probes or other provider calls. GLM quota stops can occur with
+zero `deepseek_calls`.
 
 On a fully missed date, legacy inventory carries forward while all new
 promotion fields and release identity are unknown. Waiting is never carried

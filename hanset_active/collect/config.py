@@ -14,7 +14,9 @@ from . import CollectError
 
 DEEPSEEK_MODELS = frozenset({'deepseek-flash', 'deepseek-v4-pro'})
 QWEN_MODEL = 'qwen4-max-preview'
-PLAN_MODELS = DEEPSEEK_MODELS | {QWEN_MODEL}
+GLM_MODEL = 'glm-5.3-flash'
+GLM_MODELS = frozenset({GLM_MODEL})
+PLAN_MODELS = DEEPSEEK_MODELS | {QWEN_MODEL} | GLM_MODELS
 ALLOWED_MODELS = PLAN_MODELS
 DEFAULT_MODEL = 'deepseek-flash'
 SUBPAGE_MAX = 2

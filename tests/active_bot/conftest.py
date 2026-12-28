@@ -119,7 +119,8 @@ def isolate_qwen_key(monkeypatch, tmp_path):
     # The host may carry a real Qwen key file; tests must never read or use it.
     from hanset_active.collect import credentials
     monkeypatch.setenv('HANSET_DATAGO_KEY_FILE', str(tmp_path / 'absent-datago-key'))
-    monkeypatch.delenv('DEEPSEEK_API_KEY', raising=False)
+    for name in ('DEEPSEEK_API_KEY', 'ZAI_CODING_PLAN_API_KEY', 'ZAI_API_KEY'):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv('HANSET_QWEN_KEY_FILE', str(tmp_path / 'absent-qwen-key'))
     # Existing routing tests exercise the full chain; qwen-only has its own test.
     monkeypatch.setenv('HANSET_COLLECT_MODEL_ONLY', '')

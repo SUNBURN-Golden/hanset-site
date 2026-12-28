@@ -25,6 +25,7 @@ from .store import RECONFIRM_FAILURES, reconfirm_counts, connect_readonly, read_
 
 CLOSE = time(23, 30)
 LEGACY_PROVIDERS = ('deepseek', 'qwen')
+PRE_GLM_PROVIDERS = (*LEGACY_PROVIDERS, 'codex')
 LEGACY_INVENTORY = {'seeds_total', 'targets', 'facts_total', 'unverified_total', 'tavily_used'}
 PRE_PROMOTION_INVENTORY = LEGACY_INVENTORY | {'seed_domains_total', 'seed_venues_total', 'fact_candidates_total'}
 INVENTORY = PRE_PROMOTION_INVENTORY | {'claims_assessed_total', 'claims_eligible_total', 'new_candidates_if_promoted',
@@ -98,7 +99,7 @@ def split_valid(row, day):
             or promotion.keys() != PROMOTION.keys() | POLICY_KEYS or publish.keys() != PUBLISH_KEYS
             or usage.keys() != {'deepseek_calls', 'quota_stops'} or not counts_valid(usage, usage)
             or usage['deepseek_calls'] != row['provider_calls']['deepseek']
-            or usage['quota_stops'] > usage['deepseek_calls']):
+            or usage['quota_stops'] > usage['deepseek_calls'] + row['provider_calls'].get('glm', 0)):
         return False
     observed = any(value is not None for value in promotion.values())
     if observed and (not counts_valid(promotion, PROMOTION)
@@ -508,17 +509,18 @@ class DailyMetrics:
                 claims_new = claims.execute('''SELECT count(DISTINCT c.claim_id)
                     FROM claims c JOIN receipts r USING(receipt_id)
                     WHERE r.created_at>=? AND r.created_at<?''', bounds).fetchone()[0]
-        provider_calls = dict.fromkeys(PROVIDERS, 0)
+        provider_calls = dict.fromkeys(PRE_GLM_PROVIDERS, 0)
         quota_stops = 0
         with ledger(self.model_path) as model:
             if has_table(model, 'model_usage'):
-                for provider, calls, stops in model.execute("""
+                placeholders = ','.join('?' for _ in PROVIDERS)
+                for provider, calls, stops in model.execute(f"""
                         SELECT provider,count(*),count(CASE WHEN outcome IN (?,?,?,?) THEN 1 END)
                         FROM model_usage WHERE dispatched_at>=? AND dispatched_at<?
-                        AND provider IN (?,?,?) GROUP BY provider""", (*QUOTA, *bounds, *PROVIDERS)):
+                        AND provider IN ({placeholders}) GROUP BY provider""", (*QUOTA, *bounds, *PROVIDERS)):
                     provider_calls[provider] = calls
-                    if provider == 'deepseek':
-                        quota_stops = stops
+                    if provider in ('deepseek', 'glm'):
+                        quota_stops += stops
         outcomes = self.outbox.terminal_attempts(start, stop)
         report = {**observed, 'date': day.isoformat(), 'seeds_new': seeds_new, 'pages_fetched': pages,
                   'claims_new': claims_new, 'deploys': outcomes.count('deployed'),
@@ -545,7 +547,7 @@ class DailyMetrics:
         except (ValueError, TypeError):
             return False
         return (day.isoformat() == row['date'] and isinstance(row['provider_calls'], dict)
-                and set(row['provider_calls']) in (set(PROVIDERS), set(LEGACY_PROVIDERS))
+                and set(row['provider_calls']) in (set(PROVIDERS), set(PRE_GLM_PROVIDERS), set(LEGACY_PROVIDERS))
                 and counts_valid(row['provider_calls'], row['provider_calls'])
                 and metrics_valid(row, row.keys() - {'date', 'provider_calls'} - SECTIONS)
                 and (row.keys() != SPLIT_KEYS or split_valid(row, day)))
