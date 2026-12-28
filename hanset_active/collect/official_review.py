@@ -1,5 +1,5 @@
 """Offline review of exact first-party URLs. This module never grants trust."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import cache
@@ -401,6 +401,85 @@ class OfficialReview:
                     and approval['approved_at']
                     and approval['registrable_domain'] == registrable_domain(approval['source_url'])
                     and self.reason(target, approval['source_url']))
+
+
+def evidence_gaps(db, inventory, claims, policy, now):
+    """Return exact authorized keys only. A policy never supplies a fetch job."""
+    review = OfficialReview(inventory, claims=claims, now=now)
+    audit, approved = audit_approvals(policy['approvals'], review)
+    current, unconfirmed, stale = set(), defaultdict(set), set()
+    for claim in claims:
+        url = claim['requested_url']
+        if url not in approved or url != claim['final_url'] or not claim['source_authorization']:
+            continue
+        key = (url, *identity(claim))
+        if direct_evidence(claim, now):
+            current.add(key)
+        elif claim['binding_current'] and (at := timestamp(claim['seen_at'])) and at <= now:
+            if now - at > timedelta(days=90):
+                stale.add(key)
+            elif not claim['model_confirmed']:
+                unconfirmed[key].add(claim['content_hash'])
+    gaps, due = set(), set()
+    counts = Counter(approved=audit['approvals'], blocked=audit['blocked'])
+    receipts = {}
+    if approved and db and db.execute("SELECT 1 FROM sqlite_master WHERE name='web_receipt_scopes'").fetchone():
+        refreshed = db.execute("SELECT 1 FROM sqlite_master WHERE name='evidence_refresh'").fetchone()
+        query = ('SELECT r.*,f.checked_at FROM receipts r LEFT JOIN evidence_refresh f USING(receipt_id)'
+                 if refreshed else 'SELECT r.*,NULL AS checked_at FROM receipts r')
+        for row in db.execute(query + " WHERE r.source_kind='web' ORDER BY r.created_at"):
+            if row['requested_url'] in approved:
+                receipts[row['requested_url'], row['venue_id'], row['venue_key']] = row
+    for approval in policy['approvals']:
+        url = approval['source_url']
+        if url not in approved:
+            continue
+        key = url, *identity(approval)
+        if key in current:
+            counts['current'] += 1
+            continue
+        gaps.add(key)
+        receipt = receipts.get(key)
+        if receipt and receipt['content_hash'] in unconfirmed[key]:
+            counts['unconfirmed'] += 1
+        elif receipt is None:
+            counts['missing'] += 1
+            due.add(key)
+        else:
+            counts['stale' if key in stale else 'without_direct_evidence'] += 1
+            if receipt['disposition'] in ('empty_extraction', 'applied', 'rules_only'):
+                counts[receipt['disposition']] += 1
+            at = timestamp(receipt['checked_at'] or receipt['created_at'])
+            if (key in stale and not receipt['checked_at']) or (at and now - at >= timedelta(days=1)):
+                due.add(key)
+    counts.update(gaps=len(gaps), due=len(due))
+    return gaps, due, counts
+
+
+def audit_approvals(approvals, review):
+    urls = Counter(row['source_url'] for row in approvals)
+    origins = defaultdict(set)
+    for row in approvals:
+        origins[identity(row), row['registrable_domain']].add(row['document_origin_group'])
+    blocked = Counter()
+    current = set()
+    for row in approvals:
+        url = row['source_url']
+        if urls[url] > 1:
+            blocked['duplicate_source_url'] += 1
+        elif len(origins[identity(row), row['registrable_domain']]) > 1:
+            blocked['ambiguous_document_origin'] += 1
+        elif row['source_kind'] != 'web' or row.get('review_only'):
+            blocked['not_official_web'] += 1
+        elif identity(row) not in review.targets:
+            blocked['target_removed'] += 1
+        elif not review.matches(row):
+            blocked['ownership_or_binding_unverified'] += 1
+        else:
+            current.add(url)
+    return {'approvals': len(approvals), 'current_official_urls': len(current),
+            'blocked': sum(blocked.values()), 'blocked_reasons': blocked,
+            'duplicate_urls': sum(n > 1 for n in urls.values())}, current
 
 
 def public_evidence(settings, targets):

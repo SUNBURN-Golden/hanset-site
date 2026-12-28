@@ -3,16 +3,16 @@ from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
 import sqlite3
-from time import monotonic
+from time import monotonic, sleep
 
 from hanset_active.util.timeutil import Clock, kst_now
 
-from . import CollectError
+from . import CollectError, reconfirm
 from .diagnostic_db import ledger
 from .ground import offline_diagnostics
-from .official_review import OfficialReview, direct_evidence, public_evidence
+from .official_review import OfficialReview, audit_approvals, direct_evidence, evidence_gaps, public_evidence
 from .plan import identity
-from .promotion import assess, diagnostic_field
+from .promotion import assess, diagnostic_field, revalidate_bindings
 from .promotion_ops import automatic_policy, current_inventory, snapshot_assessment_inputs
 from .promotion_policy import PolicyInvalid, load_policy
 from .store import read_claims, stored_candidates
@@ -33,13 +33,39 @@ def run_policy_command(settings, args):
     return diagnose(settings, policy_path=args.policy, audit_only=args.policy_command == 'audit')
 
 
-def _assessment_inputs(settings, inventory, clock, testing):
+def _retry_snapshot(settings, snapshot):
+    """Copy only retry metadata. A concurrent usage exporter may open/close WAL."""
+    from .runtime import _RETRY_COLUMNS
+
+    names = ['requested_url', 'venue_id', 'venue_key', 'content_hash', 'reason', 'retry_at', 'fetch_url']
+    for attempt in range(3):
+        try:
+            with ledger(settings.active_dir / 'collect-runtime.sqlite3') as db:
+                if db is None:
+                    return
+                columns = {row[1] for row in db.execute('PRAGMA table_info(extraction_retries)')}
+                if not columns:
+                    return
+                fields = names + [key for key in _RETRY_COLUMNS if key in columns]
+                rows = list(db.execute('SELECT ' + ','.join(fields) + ' FROM extraction_retries'))
+            break
+        except sqlite3.OperationalError as exc:
+            if attempt == 2 or str(exc) not in ('database_changed', 'database_transition'):
+                raise
+            sleep(0.02)
+    snapshot.executemany('INSERT INTO extraction_retries (' + ','.join(fields) + ') VALUES ('
+                         + ','.join('?' for _ in fields) + ')', rows)
+
+
+def _assessment_inputs(settings, inventory, clock, testing, policy, now):
     """Reconcile grants only on a private copy, never on the URI connection."""
     with closing(sqlite3.connect(':memory:')) as snapshot:
         snapshot.row_factory = sqlite3.Row
+        snapshot.execute("PRAGMA temp_store=MEMORY")
         with ledger(settings.data_dir / 'collector.sqlite3') as db:
             if db is None:
-                return [], []
+                _, _, evidence = evidence_gaps(None, inventory, [], policy, now)
+                return [], [], {'rules_backlog': {}, 'rules_latest_attempt': {}, 'approved_evidence': evidence}
             deadline = monotonic() + 30
 
             def check_timeout(*_):
@@ -47,37 +73,24 @@ def _assessment_inputs(settings, inventory, clock, testing):
                     raise sqlite3.OperationalError('snapshot_timeout')
 
             db.backup(snapshot, pages=256, progress=check_timeout)
-        snapshot_assessment_inputs(snapshot, inventory, clock=clock, testing=testing)
-        return read_claims(snapshot), stored_candidates(snapshot)
+        work = {}
+        with closing(sqlite3.connect(':memory:')) as retries:
+            from .runtime import _RETRY_COLUMNS, _SCHEMA
+            retries.executescript(_SCHEMA)
+            for field, definition in _RETRY_COLUMNS.items():
+                retries.execute(f'ALTER TABLE extraction_retries ADD COLUMN {field} {definition}')
+            _retry_snapshot(settings, retries)
+            _, reviews = reconfirm.holds(retries, now)
+            snapshot_assessment_inputs(snapshot, inventory, clock=clock, testing=testing, work=work, reviews=reviews)
+            claims = read_claims(snapshot)
+            revalidate_bindings(claims, inventory['authorization'], testing=testing)
+            queues = reconfirm.classify(snapshot, retries, work, inventory['authorization'], clock,
+                                       inventory['published_gaps'], claims)
+        _, _, evidence = evidence_gaps(snapshot, inventory, claims, policy, now)
+        return claims, stored_candidates(snapshot), {**queues, 'approved_evidence': evidence}
 
 
-def audit_approvals(approvals, review):
-    urls = Counter(row['source_url'] for row in approvals)
-    origins = defaultdict(set)
-    for row in approvals:
-        origins[identity(row), row['registrable_domain']].add(row['document_origin_group'])
-    blocked = Counter()
-    current = set()
-    for row in approvals:
-        url = row['source_url']
-        if urls[url] > 1:
-            blocked['duplicate_source_url'] += 1
-        elif len(origins[identity(row), row['registrable_domain']]) > 1:
-            blocked['ambiguous_document_origin'] += 1
-        elif row['source_kind'] != 'web' or row.get('review_only'):
-            blocked['not_official_web'] += 1
-        elif identity(row) not in review.targets:
-            blocked['target_removed'] += 1
-        elif not review.matches(row):
-            blocked['ownership_or_binding_unverified'] += 1
-        else:
-            current.add(url)
-    return {'approvals': len(approvals), 'current_official_urls': len(current),
-            'blocked': sum(blocked.values()), 'blocked_reasons': blocked,
-            'duplicate_urls': sum(n > 1 for n in urls.values())}, current
-
-
-def _backlog(claim, review):
+def _legacy_backlog(claim, review):
     if claim['receipt_disposition'] in ('applied', 'empty_extraction'):
         return 'completed_mismatch'
     if claim.get('binding_current') == 0:
@@ -109,7 +122,7 @@ def _summary(report, review, approved_urls, now):
     by_id = {row['claim_id']: row for row in report['claims']}
     for row in report['claims']:
         if row['extraction_method'] == 'rules' and not row['model_confirmed']:
-            backlog[_backlog(row, review)] += 1
+            backlog[_legacy_backlog(row, review)] += 1
             state = row['receipt_disposition']
             receipts[state if state in ('applied', 'empty_extraction', 'rules_only') else 'other'] += 1
 
@@ -143,7 +156,7 @@ def _summary(report, review, approved_urls, now):
             'by_field': {field: {**fields[field], 'exclusions': report['by_field'][field]['claim_exclusions'],
                                  'pair_vetoes': report['by_field'][field]['pair_vetoes']} for field in sorted(fields)},
             'official_review': strict, 'unconfirmed_rules': sum(backlog.values()),
-            'rules_backlog': backlog, 'rules_receipt_status': receipts}
+            'rules_backlog_legacy': backlog, 'rules_receipt_status': receipts}
 
 
 def _same_value(settings):
@@ -181,11 +194,11 @@ def diagnose(settings, *, policy_path=None, audit_only=False, clock=None, testin
             policy = load_policy(policy_path, today=now.date())
         if audit_only and 'warning' in base:
             return {**base, 'state': 'error', 'reason': base['warning']}
-        inventory = current_inventory(settings, now=now, testing=testing, bounded=True)
+        inventory = current_inventory(settings, now=now, testing=testing, bounded=True, resolved=policy)
         if audit_only:
             claims = public_evidence(settings, inventory['authorization'])
         else:
-            claims, stored = _assessment_inputs(settings, inventory, clock, testing)
+            claims, stored, queues = _assessment_inputs(settings, inventory, clock, testing, policy, now)
         review = OfficialReview(inventory, claims=claims, now=now)
         audit, approved = audit_approvals(policy['approvals'], review)
         result = {**base, 'state': 'ok', 'reason': 'ok', 'policy': audit}
@@ -195,11 +208,13 @@ def diagnose(settings, *, policy_path=None, audit_only=False, clock=None, testin
             return result
         report = assess(claims, stored, policy, now=now, authorization=inventory['authorization'],
                         venues=inventory['recorded_venues'], testing=testing, include_diagnostics=True)
-        return {**result, **_summary(report, review, approved, now),
+        return {**result, **queues, **_summary(report, review, approved, now),
                 'confirmations': _same_value(settings)}
     except PolicyInvalid as error:
         return {**base, 'state': 'error', 'reason': error.reason, 'detail': error.detail}
     except CollectError as error:
         return {**base, 'state': 'error', 'reason': error.reason}
+    except sqlite3.OperationalError:
+        return {**base, 'state': 'error', 'reason': 'snapshot_unavailable'}
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return {**base, 'state': 'error', 'reason': 'state_corrupt'}

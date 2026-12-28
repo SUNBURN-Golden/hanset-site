@@ -629,10 +629,21 @@ def _reconcile_rule_claims(db, receipt, kept, *, version, input_hash, complete, 
     return complete_upgrade or bool(changes) or (newer and bool(kept))
 
 
+def _facts_locator(claim):
+    offsets = claim.get('locator', {}).get('char_offsets')
+    if (not isinstance(offsets, list) or len(offsets) != 2 or
+            not all(type(n) is int for n in offsets) or not 0 <= offsets[0] < offsets[1]):
+        offsets = None
+    return json.dumps({'char_offsets': offsets, 'grounding': {
+        'version': 1, 'span_hash': digest(claim['quote']),
+        'value_literal': isinstance(claim['value'], str) and claim['value'] in claim['quote']}})
+
+
 def record(db, *, kind, url, text_hash, disposition, claims, venue_id, venue_key, seen_at,
            clock=None, source_type=None, requested_url=None, final_url=None,
            authorization=None, domains=(), hash_version=None, testing=False, facts_only=False, identity_mode=None,
-           grant_scope=None, parent_url=None, rules_complete=True, rules_input_hash=None, grounding_rejected=False):
+           grant_scope=None, parent_url=None, rules_complete=True, rules_input_hash=None,
+           grounding_rejected=False, refresh=False):
     """Store grounded evidence and return the disposition and newly inserted claim IDs."""
     credentials = secrets()
     if (kind not in ('web', 'instagram') or not _valid_hash(text_hash)
@@ -670,8 +681,18 @@ def record(db, *, kind, url, text_hash, disposition, claims, venue_id, venue_key
     db.execute('BEGIN IMMEDIATE')
     try:
         existing = stored_receipt(db, kind, url, text_hash)
+        refreshing = (refresh and kind == 'web' and facts_only and not rules_only and authorization
+                      and final_url == requested_url and grant_scope == 'default'
+                      and hash_version == FULL_HASH_VERSION)
         if existing:
-            if existing['disposition'] != 'rules_only' or (rules_only and not reconcile_rules):
+            if refreshing and (existing['disposition'] not in ('applied', 'empty_extraction', 'rules_only')
+                               or not existing['binding_current'] or existing['identity_mode'] != identity_mode
+                               or existing['requested_url'] != requested_url or not db.execute(
+                                   'SELECT 1 FROM web_receipt_scopes WHERE scope=? AND receipt_id=? AND binding_current=1',
+                                   (grant_scope, existing['receipt_id'])).fetchone()):
+                db.commit()
+                return 'binding_changed', []
+            if not refreshing and (existing['disposition'] != 'rules_only' or (rules_only and not reconcile_rules)):
                 db.commit()
                 return 'duplicate', []
             if tuple(existing[key] for key in ('venue_id', 'venue_key', 'final_url',
@@ -712,17 +733,23 @@ def record(db, *, kind, url, text_hash, disposition, claims, venue_id, venue_key
                 return 'duplicate', []
             stored_as = 'rules_reconciled'
         elif existing:
-            prior = list(db.execute('SELECT c.claim_id,c.rules_version,x.disposition FROM claims c'
+            prior = list(db.execute('SELECT c.claim_id,c.rules_version,x.disposition,c.extraction_method FROM claims c'
                                     + _LATEST_RECONCILIATION + ' WHERE c.receipt_id=?', (receipt_id,)))
             db.executemany(
                 """INSERT INTO claim_reconciliations
                    (claim_id,disposition,at,source_receipt_id,extractor,rules_version)
                    VALUES (?,'model_confirmed',?,?,'model',?)""",
-                [(claim_id, seen_at, receipt_id, version) for claim_id, version, latest in prior
-                 if claim_id in kept and latest != 'model_confirmed'])
-            db.execute('UPDATE receipts SET disposition=? WHERE receipt_id=?', (stored_as, receipt_id))
-            for claim_id, _, _ in prior:
-                kept.pop(claim_id, None)
+                [(claim_id, seen_at, receipt_id, version) for claim_id, version, latest, method in prior
+                 if method == 'rules' and claim_id in kept and latest != 'model_confirmed' and not facts_only])
+            if existing['disposition'] == 'rules_only':
+                db.execute('UPDATE receipts SET disposition=? WHERE receipt_id=?', (stored_as, receipt_id))
+            for claim_id, _, latest, method in prior:
+                item = kept.pop(claim_id, None)
+                if (refreshing and item and (method == 'model' or latest == 'model_confirmed')
+                        and latest != 'superseded'):
+                    proof = _facts_locator(item)
+                    db.execute('INSERT OR IGNORE INTO verified_observations VALUES (?,?,?)',
+                               (claim_id, seen_at, proof))
         else:
             db.execute(
                 """INSERT INTO receipts (receipt_id,source_kind,source_url,content_hash,disposition,created_at,
@@ -732,6 +759,9 @@ def record(db, *, kind, url, text_hash, disposition, claims, venue_id, venue_key
                 (receipt_id, kind, url, text_hash, stored_as, kst_now(clock).isoformat(), requested_url,
                  final_url, auth_json, hash_version, venue_id, venue_key, 1 if hash_version else None,
                  identity_mode, rules_version if rules_complete else None))
+        if refreshing:
+            db.execute('INSERT OR REPLACE INTO evidence_refresh VALUES (?,?,?)',
+                       (receipt_id, seen_at, stored_as))
         if grant_scope is not None:
             from .web_grants import record_receipt_scope
             record_receipt_scope(db, grant_scope, receipt_id, parent_url)
@@ -743,10 +773,7 @@ def record(db, *, kind, url, text_hash, disposition, claims, venue_id, venue_key
                             and len(locator) == 2 and all(type(n) is int for n in locator)
                             and 0 <= locator[0] < locator[1] else None)
             if facts_only:
-                locator_json = json.dumps({**json.loads(locator_json or '{}'),
-                                           'grounding': {'version': 1, 'span_hash': digest(claim['quote']),
-                                                         'value_literal': isinstance(claim['value'], str)
-                                                         and claim['value'] in claim['quote']}})
+                locator_json = _facts_locator(claim)
             db.execute(
                 """INSERT INTO claims (
                     claim_id, receipt_id, venue_id, venue_key, field, value_json, quote,
@@ -777,6 +804,10 @@ def read_claims(db, *, receipt_id=None, include_superseded=False):
                         if name in present)
     joins = ' FROM claims c JOIN receipts r ON r.receipt_id=c.receipt_id'
     filters = []
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='verified_observations'").fetchone():
+        joins += ''' LEFT JOIN verified_observations o ON o.claim_id=c.claim_id AND o.observed_at=(
+            SELECT max(observed_at) FROM verified_observations WHERE claim_id=c.claim_id AND observed_at>c.seen_at)'''
+        metadata += ',o.observed_at,o.locator_json AS verified_locator'
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='web_receipt_scopes'").fetchone():
         metadata += ''',EXISTS (SELECT 1 FROM web_receipt_scopes s WHERE s.receipt_id=r.receipt_id)
             AND NOT EXISTS (SELECT 1 FROM web_receipt_scopes s
@@ -819,7 +850,7 @@ def read_claims(db, *, receipt_id=None, include_superseded=False):
             'source_type': row['source_type'],
             'status': row['status'],
             'rights': row['rights'],
-            'seen_at': row['seen_at'],
+            'seen_at': row.get('observed_at') or row['seen_at'],
             'content_hash': row['content_hash'],
             'evidence_origin': row['evidence_origin'],
             'evidence_role': row['evidence_role'],
@@ -829,7 +860,7 @@ def read_claims(db, *, receipt_id=None, include_superseded=False):
             'final_url': row.get('final_url'),
             'source_authorization': json.loads(row['authorization_json']) if row.get('authorization_json') else None,
             'binding_current': 0 if row.get('grants_revoked') else row.get('binding_current'),
-            'locator': json.loads(row['locator_json']) if row.get('locator_json') else None,
+            'locator': json.loads(row.get('verified_locator') or row.get('locator_json') or 'null'),
             'receipt_disposition': row['receipt_disposition'],
             'extraction_method': method,
             'rules_version': row.get('rules_version'),
@@ -1030,6 +1061,14 @@ RECONFIRM_FAILURES = frozenset({
     'source_changed', 'interrupted', 'model_unavailable',
 })
 RECONFIRM_SCHEMA = """
+CREATE TABLE IF NOT EXISTS evidence_refresh (
+    receipt_id TEXT PRIMARY KEY REFERENCES receipts(receipt_id),
+    checked_at TEXT NOT NULL, result TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS verified_observations (
+    claim_id TEXT NOT NULL REFERENCES claims(claim_id), observed_at TEXT NOT NULL,
+    locator_json TEXT NOT NULL, PRIMARY KEY(claim_id, observed_at)
+);
 CREATE TABLE IF NOT EXISTS reconfirm_attempts (
     attempt_id INTEGER PRIMARY KEY,
     claim_id TEXT NOT NULL REFERENCES claims(claim_id),
@@ -1063,14 +1102,17 @@ _RECONFIRM_ROWS = """
 """
 
 
-def reconfirm_candidates(db, scope, now):
+def expire_reconfirm(db, now):
     with db:
         db.execute("""UPDATE reconfirm_attempts SET outcome='failed',reason='interrupted',
                       finished_at=?,lease_until=NULL WHERE outcome='reserved' AND lease_until<=?""",
                    (now.isoformat(), now.isoformat()))
+
+
+def reconfirm_candidates(db, scope, now):
     return db.execute(_RECONFIRM_ROWS + """
-        AND x.disposition IS NOT 'model_confirmed' AND a.outcome IS NOT 'reserved'
-        AND (a.retry_at IS NULL OR a.retry_at<=?)""", (scope, FULL_HASH_VERSION, now.isoformat()))
+        AND x.disposition IS NOT 'model_confirmed' AND (a.outcome IS NOT 'reserved' OR a.lease_until<=?)
+        AND (a.retry_at IS NULL OR a.retry_at<=?)""", (scope, FULL_HASH_VERSION, now.isoformat(), now.isoformat()))
 
 
 def _current_attempt(db, claim):
@@ -1084,15 +1126,12 @@ def _current_attempt(db, claim):
     return None
 
 
-def reserve_reconfirm(db, candidates, run_id, now, limit, daily):
-    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+def reserve_reconfirm(db, candidates, run_id, now, limit):
     reserved = []
+    if limit <= 0:
+        return reserved
     with db:
         db.execute('BEGIN IMMEDIATE')
-        used = db.execute('SELECT count(*) FROM reconfirm_attempts WHERE started_at>=? AND started_at<?',
-                          (start.isoformat(), (start + timedelta(days=1)).isoformat())).fetchone()[0]
-        if used >= daily or limit <= 0:
-            return None
         for claim in candidates:
             row = _current_attempt(db, claim)
             if (not row or row['latest'] == 'model_confirmed' or row['outcome'] == 'reserved'
@@ -1104,7 +1143,7 @@ def reserve_reconfirm(db, candidates, run_id, now, limit, daily):
                 (row['claim_id'], row['receipt_id'], run_id, now.isoformat(),
                  (now + timedelta(minutes=30)).isoformat()))
             reserved.append((attempt.lastrowid, claim))
-            if len(reserved) >= min(limit, daily - used):
+            if len(reserved) >= limit:
                 break
     return reserved
 

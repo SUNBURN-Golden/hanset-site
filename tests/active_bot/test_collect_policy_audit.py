@@ -268,7 +268,9 @@ def test_promotion_pair_vetoes_conflicts_and_model_queue(setup):
     assert fields['pair_vetoes']['same_content_hash'] == 1
     assert fields['conflict_groups'] == 1 and fields['claims_eligible'] == 3
     assert fields['exclusions']['model_confirmation_required'] == result['unconfirmed_rules'] == 2
-    assert result['rules_backlog'] == {'awaiting_model': 1, 'completed_mismatch': 1}
+    assert result['rules_backlog_legacy'] == {'awaiting_model': 1, 'completed_mismatch': 1}
+    # Neither synthetic receipt has a default-scope grant.
+    assert result['rules_backlog'] == {'review_required': 2}
     assert result['rules_receipt_status'] == {'rules_only': 1, 'empty_extraction': 1}
 
 

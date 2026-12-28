@@ -1,4 +1,4 @@
-"""Scheduled, claim-budgeted verification against freshly guarded web evidence."""
+"""Scheduled, batched verification against freshly guarded web evidence."""
 from collections import Counter, defaultdict
 from datetime import timedelta
 import json
@@ -21,8 +21,12 @@ from .targets import canonical_requested_url, fetch_url_allowed
 from .web_extraction import batches_fit, fragments, page_text
 
 PRIORITY = {'price_day_pass', 'hours', 'closures', 'tattoo_policy', 'foreigner_policy', 'drop_in_available'}
-STOPS = {'disabled', 'single_provider_required', 'empty', 'run_cap', 'daily_budget', 'quota',
+STOPS = {'disabled', 'single_provider_required', 'empty', 'quota',
          'model_unavailable', 'active_body_cap', 'proxy_unavailable'}
+PROGRESS = {'selected', 'never_attempted', 'changed_destination', 'changed_content', 'changed_fragment',
+            'approved_total', 'approved_blocked', 'approved_gaps', 'approved_due', 'approved_scheduled',
+            'approved_fetched', 'approved_refreshed', 'approved_deferred', 'bindings_restored',
+            'bindings_rejected', 'reserved', 'cohort_size', 'cohort_remaining', 'cohort_confirmed', 'incoming_unconfirmed'}
 VENUES = REPO_ROOT / 'site/content/venues.json'
 
 
@@ -50,7 +54,22 @@ def excluded(url):
     return is_naver(url) or registrable_domain(url) in ('instagram.com', 'instagr.am')
 
 
-def candidates(db, ledger, grants, targets, jobs, waiting, clock, priority, gaps):
+def holds(ledger, now):
+    if ledger is None:
+        return set(), set()
+    waiting, reviews = set(), set()
+    for url, vid, key, state, retry_at in ledger.execute(
+            'SELECT requested_url,venue_id,venue_key,retry_state,retry_at FROM extraction_retries'):
+        if state == 'pending' and retry_at > now.isoformat():
+            waiting.add((url, vid, key))
+        if state == 'review':
+            reviews.add((url, vid, key))
+    return waiting, reviews
+
+
+def candidates(db, ledger, grants, targets, jobs, waiting, clock, priority, gaps, *, states=None, approved=()):
+    """Read-only selection. Expired leases are reclaimable at the snapshot clock."""
+    states = {} if states is None else states
     roots = defaultdict(list)
     for job in jobs:
         if job['dispatchable'] and not excluded(job['url']):
@@ -66,9 +85,22 @@ def candidates(db, ledger, grants, targets, jobs, waiting, clock, priority, gaps
     for row in rows:
         url, parent = row['requested_url'], row['parent_url']
         venue = row['venue_id'], row['venue_key']
-        if (not _identity(row) or venue in ambiguous or row.get('binding_current') == 0
-                or (url, *venue) in waiting
-                or excluded(url) or excluded(row['final_url']) or runtime.retry_hold(ledger, row, clock)):
+        cid = row['claim_id']
+        if not _identity(row) or venue in ambiguous or row.get('binding_current') == 0:
+            states[cid] = 'binding_revoked'
+            continue
+        if excluded(url) or excluded(row['final_url']):
+            continue
+        hold = runtime.retry_hold(ledger, row, clock) if ledger is not None else None
+        if hold == 'review':
+            states[cid] = 'binding_restore_pending' if row['source_authorization'] else 'binding_revoked'
+            continue
+        if hold == 'quarantined':
+            states[cid] = 'grounding_quarantined'
+            continue
+        if (hold or (url, *venue) in waiting or (db is not None and store.recent_web_target_block(
+                db, url, clock=clock, testing=grants.testing, identity_mode=row['identity_mode']))):
+            states[cid] = 'retry_pending'
             continue
         if venue in gaps and not all(published_priority.allowed(row, destination, gaps)
                                      for destination in (url, row['source_url'], row['final_url'])):
@@ -86,27 +118,71 @@ def candidates(db, ledger, grants, targets, jobs, waiting, clock, priority, gaps
                     canonical_requested_url(job['url'], testing=grants.testing,
                                             identity_mode=row['identity_mode']) != url):
                 continue
-            rank = (published_priority.tier(row, gaps), venue not in priority,
-                    row['field'] not in PRIORITY, row['started_at'] or '', row['claim_id'])
+            rank = ((url, *venue) not in approved, published_priority.tier(row, gaps), venue not in priority,
+                    row['started_at'] or '', row['field'] not in PRIORITY, cid)
             selected.append((rank, {**row, 'job': job}))
             break
-    return (claim for _, claim in sorted(selected, key=lambda item: item[0]))
+    return [claim for _, claim in sorted(selected, key=lambda item: item[0])]
 
 
-def recover(claim, page):
+def classify(db, ledger, work, targets, clock, gaps, claims):
+    """Partition outstanding claims without expiring leases or dispatching work."""
+    now = kst_now(clock)
+    states, attempts = {}, {}
+    if work and db.execute("SELECT 1 FROM sqlite_master WHERE name='reconfirm_attempts'").fetchone():
+        for a in db.execute("""SELECT * FROM reconfirm_attempts WHERE attempt_id IN
+                (SELECT max(attempt_id) FROM reconfirm_attempts GROUP BY claim_id)"""):
+            cid = a['claim_id']
+            attempts[cid] = a['reason'] or a['outcome']
+            if a['outcome'] == 'reserved' and a['lease_until'] > now.isoformat():
+                states[cid] = 'reserved'
+            elif a['retry_at'] and a['retry_at'] > now.isoformat():
+                if a['reason'] in ('source_changed', 'value_mismatch'):
+                    states[cid] = a['reason']
+                elif a['retry_at'].startswith('9999'):
+                    states[cid] = 'grounding_quarantined'
+                else:
+                    states[cid] = 'retry_pending'
+        if model_only() and reconfirm_limits():
+            waiting, _ = holds(ledger, now)
+            selected = candidates(db, ledger, **work, targets=targets, waiting=waiting, clock=clock,
+                                  priority=set(), gaps=gaps, states=states)
+            states.update((c['claim_id'], 'awaiting_model') for c in selected)
+    backlog, latest = Counter(), Counter()
+    pending = work['grants'].pending if work else {}
+    for claim in claims:
+        if claim['extraction_method'] != 'rules' or claim['model_confirmed']:
+            continue
+        cid = claim['claim_id']
+        state = states.get(cid, 'review_required')
+        if claim.get('binding_current') == 0:
+            key = claim['requested_url'], claim['venue_id'], claim['venue_key']
+            state = 'binding_restore_pending' if key in pending and claim['source_authorization'] else 'binding_revoked'
+        backlog[state] += 1
+        latest[attempts.get(cid, 'never_attempted')] += 1
+    return {'rules_backlog': backlog, 'rules_latest_attempt': latest}
+
+
+def recover(claim, page, changes=None):
     if not page or page['disposition'] != 'ready':
         return [], 'source_unavailable'
     auth = claim['source_authorization']
     if page['final_url'] != claim['final_url'] or auth != page['source_authorization']:
+        if changes is not None:
+            changes['changed_destination'] += 1
         return [], 'source_changed'
     layout = page_text(page['text'])
     if store.digest(layout.replace('\n', ' ')) != claim['content_hash']:
+        if changes is not None:
+            changes['changed_content'] += 1
         return [], 'source_changed'
     try:
         documents = list(fragments(layout))
     except CollectError:
         return [], 'source_unavailable'
     if claim['rules_input_hash'] and store.digest(stable_json(documents)) != claim['rules_input_hash']:
+        if changes is not None:
+            changes['changed_fragment'] += 1
         return [], 'source_changed'
     return documents, None
 
@@ -124,6 +200,8 @@ def locate(claim, documents):
                 left, right = start - offset, end - offset
                 span = text[left:right]
                 if claim['quote'] and normalize(span) != normalize(claim['quote']):
+                    return None
+                if not claim['quote'] and 'grounding' not in locator:
                     return None
                 if 'grounding' in locator:
                     grounding = locator['grounding']
@@ -198,17 +276,25 @@ def retry(db, claim, reason, now):
     return now.replace(year=9999, month=12, day=31)
 
 
-def run(db, ledger, grants, targets, jobs, waiting, directory, clock, router, fetch, answers, gaps):
-    cap, daily, size = reconfirm_limits()
+def run(db, ledger, grants, targets, jobs, waiting, directory, clock, router, fetch, answers, gaps,
+        *, approved=(), before_bulk=None):
+    size = reconfirm_limits()
     run_id, provider = uuid4().hex, model_only()
-    summary = {}
+    summary = Counter()
+    store.expire_reconfirm(db, kst_now(clock))
 
     def finish(stop):
+        summary['reserved'] = db.execute(
+            "SELECT count(*) FROM reconfirm_attempts WHERE outcome='reserved'").fetchone()[0]
         return {**summary, **store.reconfirm_counts(db, run_id=run_id), 'stop': stop}
 
-    if not cap or not daily or not size:
+    if not size:
+        if before_bulk:
+            before_bulk()
         return finish('disabled')
     if not provider:
+        if before_bulk:
+            before_bulk()
         return finish('single_provider_required')
     try:
         priority = published(directory)
@@ -216,13 +302,26 @@ def run(db, ledger, grants, targets, jobs, waiting, directory, clock, router, fe
         priority = set()
     if not priority:
         summary['mapping_unavailable'] = True
-    queue = candidates(db, ledger, grants, targets, jobs, waiting, clock, priority, gaps)
+    selected = candidates(db, ledger, grants, targets, jobs, waiting, clock, priority, gaps,
+                          approved=approved)
+    summary['selected'] = len(selected)
+    summary['never_attempted'] = sum(not c['started_at'] for c in selected)
+    first = sum((c['requested_url'], c['venue_id'], c['venue_key']) in approved for c in selected)
+    queue = iter(selected[:first])
     evidence = {}
-    while cap:
-        reserved = store.reserve_reconfirm(db, queue, run_id, kst_now(clock), min(size, cap), daily)
+    bulk = False
+    while True:
+        reserved = store.reserve_reconfirm(db, queue, run_id, kst_now(clock), size)
         if not reserved:
-            return finish('daily_budget' if reserved is None else 'empty')
-        cap -= len(reserved)
+            if bulk:
+                return finish('empty')
+            bulk = True
+            if before_bulk:
+                before_bulk()
+                if provider in router.quota:
+                    return finish('quota')
+            queue = iter(selected[first:])
+            continue
         batch, pending = {}, []
         stop = None
         for attempt, claim in reserved:
@@ -234,7 +333,7 @@ def run(db, ledger, grants, targets, jobs, waiting, directory, clock, router, fe
                 page = fetch(claim['requested_url'], claim['job'])
                 if page:
                     stop = page.get('stop')
-                evidence[rid] = recover(claim, page)
+                evidence[rid] = recover(claim, page, summary)
             documents, reason = evidence[rid]
             doc = locate(claim, documents)
             key = None
@@ -263,4 +362,3 @@ def run(db, ledger, grants, targets, jobs, waiting, directory, clock, router, fe
             store.finish_reconfirm(db, attempt, claim, reason, now, retry(db, claim, reason, now))
         if stop:
             return finish(stop)
-    return finish('run_cap')

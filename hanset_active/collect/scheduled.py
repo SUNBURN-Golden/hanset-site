@@ -202,6 +202,8 @@ class Scheduled:
                 self.discard_checkpoint(self.checkpoint)
             elif name == 'daily_collect':
                 self.discard_checkpoint(self.daily_checkpoint)
+            if result == 124 and name in ('daily_collect', 'wide_collect'):
+                return result, 'collection_timeout'
             return (result if result >= 0 else 128 - result), 'complete' if result == 0 else 'payload_incomplete'
 
     def payload_paths(self, name):

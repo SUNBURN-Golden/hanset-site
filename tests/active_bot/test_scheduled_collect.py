@@ -447,7 +447,9 @@ def test_web_reads_live_targets_and_drains_due_retries(job, monkeypatch, capsys)
     job.clock.start = at('20T04:15')
     _targets(path, A, name='Seed Spa A', venue_id='sample', venue_key='sample', official_urls=[A, B, C])
     replace(path.parent / 'promotion_policy.json', json_bytes({'schema_version': 1, 'approvals': [approval(A)]}))
-    connect(job.metrics.active_path).close()
+    with closing(connect(job.metrics.active_path)) as active, active:
+        active.execute('''INSERT INTO venues(venue_id,venue_key,name,type,state,website)
+                          VALUES ('sample','sample','Seed Spa A','sauna','active',?)''', (A,))
     job.write_stamp('wide_collect', 'ok', at('20T03:20'))
     job.write_stamp('active', 'ok', at('20T03:36'))
     monkeypatch.setattr(job, 'start_payload', lambda name, slot, fds:
@@ -1019,3 +1021,10 @@ def test_reject_invalid_promotion_metrics(job, path, bad):
     job.clock.start = at('20T23:30')
     metrics.run()
     assert not metrics.output.exists()
+
+
+def test_collection_timeout_is_distinct_and_does_not_mark_success(job, monkeypatch):
+    monkeypatch.setattr(job, 'start_payload', lambda *_: Wait(lambda: 124))
+    job.clock.start = at('20T06:18')
+    assert job.run_job('daily_collect') == (124, 'collection_timeout')
+    assert not (job.stamps / 'daily_collect.ok').exists()

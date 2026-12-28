@@ -372,3 +372,17 @@ def test_glm_quota_and_historical_provider_counts(job):
         assert job.metrics._valid_line(row)
     row['provider_calls']['other'] = 1
     assert not job.metrics._valid_line(row)
+
+
+def test_scheduled_progress_preserves_historical_metrics_and_filters_private_values():
+    from hanset_active.collect.service import public_result
+
+    counts = dict(reconfirm_attempted=3, reconfirm_confirmed=1, reconfirm_mismatch=1,
+                  reconfirm_failed_by_reason={'source_changed': 1})
+    assert dm.metrics_valid(counts, dm.RECONFIRM_KEYS)
+    progress = {**counts, 'stop': 'empty', 'cohort_confirmed': 1, 'changed_fragment': 1, 'reserved': 0}
+    result = public_result({'reconfirm': {**progress, 'approved_due': False, 'claim_id': 'private'}})
+    assert result['reconfirm'] == progress
+    assert dm.metrics_valid(result['reconfirm'], dm.RECONFIRM_KEYS)
+    for obsolete in ('daily_budget', 'run_cap'):
+        assert 'reconfirm' not in public_result({'reconfirm': {**progress, 'stop': obsolete}})

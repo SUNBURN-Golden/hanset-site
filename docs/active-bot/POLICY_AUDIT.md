@@ -47,7 +47,20 @@ python3 -m hanset_active collect policy diagnose --dry-run
 | `diagnose` | 기본 정책이 없으면 경고와 함께 미승인 상태로 평가합니다. `totals`와 `by_field`는 수집기 전체와 필드별 자격·충돌·독립성 결과입니다. |
 | `pairs_rejected` | 거절된 근거 쌍을 한 번씩 셉니다. `pair_vetoes`와 `exclusions`는 한 쌍 또는 한 주장에 복수 사유를 집계할 수 있습니다. |
 | `current_official` | 내부 판정 중 직접 근거, 최근 관측, 현재 승인 및 동일한 요청·최종 URL 조건을 추가로 만족하는 수입니다. `official_review`에서 충돌, 보류, 독립 근거만 있는 경우를 구분합니다. |
-| `rules_backlog` | 모델 대기, 출처 변경, 처리 완료 후 불일치, 검토 필요로 분류합니다. `rules_receipt_status`는 같은 자료를 처리 상태별로 셉니다. |
+| `rules_backlog` | 예약 수집과 동일한 기준으로 미확인 주장을 한 번씩 분류합니다. `awaiting_model`은 지금 선택할 수 있는 주장 수입니다. |
+| `rules_backlog_legacy` | 이전 분류와 비교할 때 사용합니다. 이전 `awaiting_model`은 공식 출처 등 추가 요건을 만족한 일부 규칙 전용 주장만 포함했습니다. |
+| `rules_receipt_status`, `rules_latest_attempt` | 페이지 처리 상태와 주장별 마지막 시도 결과를 각각 집계합니다. 페이지 처리가 끝나도 모델이 누락한 주장은 재확인할 수 있습니다. |
+| `approved_evidence` | 승인 수, 차단 수, 최근 직접 근거가 있는 주소 수, 근거 공백과 갱신 시점에 도달한 주소 수를 표시합니다. |
 | `confirmations` | 동일한 자체 사이트에서 같은 필드 값을 다시 관측한 건수와 확인 기록 연결 여부를 대조합니다. 기존 활성 필드와 값 해시가 일치하는 관측만 포함합니다. |
 
 모든 집계는 검토용입니다. 후보·확인 기록 생성, 기존 근거 재분류, 모델 재확인, 사이트 반영은 수행하지 않습니다. 실제 출처가 독립적인지, 미등록 업장이 같은 운영 주체인지 등은 로컬 기록만으로 확정할 수 없습니다.
+
+
+예약 수집과 기본 진단은 한국 날짜 기준으로 `HANSET_COLLECT_PROMOTION_POLICY`를 우선합니다. 별도 경로가 없으면 `settings.data_dir/promotion_policy.json`만 확인합니다. 기본 파일이 없으면 일반 수집을 계속하며 잘못된 정책은 우선 수집 권한을 부여하지 않습니다.
+
+- `reserved`는 유효한 예약, `retry_pending`은 재시도 대기입니다. 만료된 예약은 메모리에서만 재평가합니다.
+- `binding_revoked`는 현재 권한이 없는 경우입니다. `binding_restore_pending`은 원래 권한과 최종 목적지를 다시 확인해야 합니다.
+- `source_changed`는 기존 근거 버전이 달라진 경우입니다. `grounding_quarantined`는 근거 검증이나 파싱 재시도를 소진한 경우입니다.
+- `value_mismatch`는 독립 추출 값이 다른 경우이며 나머지 검토 보류는 `review_required`입니다.
+
+`snapshot_unavailable`은 SQLite 읽기 작업을 완료할 수 없다는 뜻입니다. 임시 저장 공간과 동시 기록 여부를 확인한 뒤 다시 진단합니다.

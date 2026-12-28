@@ -139,12 +139,11 @@ def scope_allowed(url, scope_domains):
 
 
 def reconfirm_limits():
-    """Claim attempts per invocation/day and documents per request. Fail closed."""
+    """Documents per reconfirmation request. Fail closed."""
     from .deepseek import MAX_BATCH_ITEMS
 
     def limit(name, default):
         raw = os.environ.get('HANSET_COLLECT_RECONFIRM_' + name, str(default))
         return int(raw) if re.fullmatch(r'[0-9]{1,9}', raw) else 0
 
-    return (limit('RUN_CAP', 60), limit('DAILY_BUDGET', 240),
-            min(MAX_BATCH_ITEMS, limit('BATCH_SIZE', MAX_BATCH_ITEMS)))
+    return min(MAX_BATCH_ITEMS, limit('BATCH_SIZE', MAX_BATCH_ITEMS))

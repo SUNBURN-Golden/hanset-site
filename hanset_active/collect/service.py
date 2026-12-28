@@ -22,7 +22,7 @@ from hanset_active.util.urls import registrable_domain
 from hanset_twin.daemon import AlreadyRunning as CollectorBusy
 from hanset_twin.daemon import ProcessLock
 
-from . import CollectError, codex_exec, published_priority, reconfirm, runtime
+from . import CollectError, codex_exec, published_priority, reconfirm, runtime, store
 from .config import IG_READ_MAX, SUBPAGE_MAX, CollectSettings, domain_allowed
 from .deepseek import DeepSeek, Policy, credentials_present
 from .ground import SUMMARY_INSTRUCTION, parse_items, secrets, summary_items
@@ -34,7 +34,7 @@ from .store import (digest, record, prune_web_target_blocks, recent_web_target_b
                     validated_authorization, web_target_history)
 from .targets import LINK_IDENTITY, canonical_requested_url, eligible_jobs, fetch_url_allowed, resolve_jobs, search_specs
 from .web import classify_page, select_subpages
-from .web_extraction import WebExtraction, batches_fit
+from .web_extraction import WebExtraction, batches_fit, page_text
 from .web_grants import WebGrants
 from ..crawl_policy import COLLECTION
 from .plan import assemble_targets, ensure_daily_plan, identity, load_targets, local_target_order, order_targets
@@ -102,6 +102,9 @@ def public_result(result):
         if (RECONFIRM_KEYS <= summary.keys() and metrics_valid(summary, RECONFIRM_KEYS)
                 and isinstance(summary.get('stop'), str) and summary['stop'] in reconfirm.STOPS):
             out['reconfirm'] = {key: summary[key] for key in (*RECONFIRM_KEYS, 'stop')}
+            for key in reconfirm.PROGRESS:
+                if type(summary.get(key)) is int and summary[key] >= 0:
+                    out['reconfirm'][key] = summary[key]
             if summary.get('mapping_unavailable') is True:
                 out['reconfirm']['mapping_unavailable'] = True
     providers = result.get('provider')
@@ -230,8 +233,17 @@ def run_web(settings, *, targets_path=None, clock=None, session=None, qwen_sessi
             if not collector_lock_held:
                 stack.enter_context(ProcessLock(settings.data_dir / 'daemon.lock'))
             codex_exec.schedule_recovery(settings.active_dir)
+            now = kst_now(clock)
+            resolution = None
+            if admission is not None and not targets_path:
+                try:
+                    resolution = automatic_policy(settings, today=now.date())
+                except CollectError as error:
+                    # Preserve ordinary collection and fail closed for reviewed priorities.
+                    resolution = ({'approvals': []}, {'reason': error.reason})
+            resolved = resolution[0] if resolution else None
             # Materialize authorization before opening a writable active DB.
-            assembled = assemble_targets(settings, now=kst_now(clock), testing=testing,
+            assembled = assemble_targets(settings, now=now, testing=testing, resolved=resolved,
                                          include_watchlist=not targets_path)
             active = None
             if assembled['db_status'] == 'ok':
@@ -241,12 +253,13 @@ def run_web(settings, *, targets_path=None, clock=None, session=None, qwen_sessi
                     # The database can disappear after the read-only snapshot.
                     assembled['db_status'] = 'unreadable'
                     if not targets_path:
-                        assembled = assemble_targets(settings, now=kst_now(clock), testing=testing)
+                        assembled = assemble_targets(settings, now=now, testing=testing, resolved=resolved)
+            assembled.update(resolved=resolved, assessment_at=now)
             audit = active if active is not None else stack.enter_context(closing(open_audit(settings.active_dir)))
             fallback = (assembled['authorization'] if not targets_path and active is None
                         and assembled['targets_status'] == 'ok' else None)
             recovery = _change_cycle(settings, targets_path=targets_path, testing=testing, export=False,
-                                     clock=clock, fallback=fallback)
+                                     clock=clock, fallback=fallback, resolved=resolved, now=now)
             try:
                 result = _run_web(settings, targets_path=targets_path, clock=clock, session=session, search=search,
                                   testing=testing, planner=planner, planner_session=planner_session,
@@ -254,11 +267,12 @@ def run_web(settings, *, targets_path=None, clock=None, session=None, qwen_sessi
                                   facts_only=admission is not None)
             finally:
                 changes = _change_cycle(settings, targets_path=targets_path, testing=testing, clock=clock,
-                                        fallback=fallback)
+                                        fallback=fallback, resolved=resolved, now=now)
             result['changes'] = changes
             if recovery.get('reason') not in ('ok', 'no_events'):
                 result['changes']['recovery_reason'] = recovery['reason']
-            result['promotion'] = _promote_after_web(settings, clock, targets_path=targets_path, testing=testing)
+            result['promotion'] = _promote_after_web(settings, clock, targets_path=targets_path, testing=testing,
+                                                      resolution=resolution, now=now if resolution else None)
             # Persist only fixed side diagnostics, never exception strings.
             status = settings.data_dir / 'status.json'
             if status.exists():
@@ -306,6 +320,7 @@ def _run_web(settings, *, targets_path, clock, session, search, testing, planner
 
 
 def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, testing, planner, planner_session, active, audit, assembled, facts_only):
+    router.scheduled = facts_only
     gaps = {} if targets_path else assembled['published_gaps']
     state.proxy_heal = web_proxy.new_heal_status()
     path = Path(targets_path) if targets_path else settings.data_dir / 'web_targets.json'
@@ -348,11 +363,49 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
     blocked = None
     fetched_pages = {}
     answers = {}
+    approved, due, offered, deferred_approved = set(), set(), set(), set()
+    progress = {}
+    cohort = set()
+
+    def evidence_row(key, job, page):
+        auth = page['source_authorization']
+        return {**job, 'requested_url': key, 'source_authorization': auth,
+                'source_type': 'own_site' if auth else 'third_party', 'text': page['text'],
+                'seen_at': page['seen_at'], 'final_url': page['final_url'], '_testing': testing,
+                '_facts_only': facts_only, '_refresh': (key, *identity(job)) in due}
+
+    def extract_approved():
+        for key, (job, page) in fetched_pages.items():
+            if (key not in offered and (key, *identity(job)) in approved
+                    and page['disposition'] == 'ready'):
+                if not extraction.offer(evidence_row(key, job, page)):
+                    deferred_approved.add(key)
+                offered.add(key)
+        extraction.flush()
+
+    def sample(url, disposition):
+        if len(pages) < PAGE_SAMPLE:
+            pages.append({'url': url, 'disposition': disposition})
 
     def finish_web(body):
         # Fetch/extraction results take precedence over cooldown notes in the
         # bounded public page list; the aggregate retains the full skip count.
         if summary is not None:
+            remaining, incoming, confirmed = 0, 0, 0
+            for claim in store.read_claims(history, include_superseded=True):
+                if claim['extraction_method'] != 'rules':
+                    continue
+                if claim['claim_id'] in cohort:
+                    confirmed += int(claim['model_confirmed'])
+                    remaining += int(not claim['model_confirmed'] and not claim['superseded'])
+                elif not claim['model_confirmed'] and not claim['superseded']:
+                    incoming += 1
+            summary.update(progress, cohort_size=len(cohort), cohort_remaining=remaining,
+                           cohort_confirmed=confirmed, incoming_unconfirmed=incoming,
+                           bindings_restored=len(grants.restored), bindings_rejected=len(grants.rejected),
+                           approved_refreshed=extraction.counts.get('approved_refreshed', 0))
+            if router.quota:
+                summary['stop'] = 'quota'
             body['reconfirm'] = summary
         body['pages'].extend({'url': url, 'disposition': 'recent_block_skipped'} for url in skipped)
         rejections = {**(body.get('rejections') or {}), **{k: v for k, v in reopened.items() if v}}
@@ -445,7 +498,7 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
     def fetch_evidence(key, job):
         # Reconfirmation runs before normal extraction. Drain higher tiers
         # through the same cache first so a historical claim cannot jump them.
-        while priority:
+        while priority and (key, *identity(job)) not in approved:
             first = next(iter(priority))
             if published_priority.tier(priority[first], gaps) >= published_priority.tier(job, gaps):
                 break
@@ -492,28 +545,47 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
         notes.extend({'url': '', 'disposition': note['code']} for note in planning_notes)
         completed = runtime.web_completed(ledger, state, testing=testing)
         scheduled = {}
-        waiting = {tuple(row) for row in ledger.execute(
-            # Hash-based holds still need a guarded fetch to detect new content.
-            '''SELECT requested_url,venue_id,venue_key FROM extraction_retries
-               WHERE retry_at>? AND retry_state='pending' ''',
-            (kst_now(clock).isoformat(),))} if facts_only else set()
+        waiting, reviews = reconfirm.holds(ledger, kst_now(clock)) if facts_only else (set(), set())
         eligible, eligibility_notes, unsafe_jobs = eligible_jobs(jobs, grant_scope=scope_id, testing=testing)
         notes.extend(eligibility_notes)
         unsafe += unsafe_jobs
-        grants.reconcile(eligible)
+        grants.reconcile(eligible, assembled if facts_only and not targets_path else None, reviews)
+        if facts_only:
+            from .official_review import evidence_gaps
+            from .promotion import revalidate_bindings
+
+            initial = store.read_claims(history)
+            cohort = {c['claim_id'] for c in initial if c['extraction_method'] == 'rules' and not c['model_confirmed']}
+            if complete and assembled.get('resolved'):
+                revalidate_bindings(initial, assembled['authorization'], testing=testing)
+                approved, due, assessment = evidence_gaps(history, assembled, initial, assembled['resolved'],
+                                                          assembled['assessment_at'])
+                progress = {'approved_total': assessment['approved'], 'approved_blocked': assessment['blocked'],
+                            'approved_gaps': len(approved), 'approved_due': len(due)}
+        pages = list(notes[:PAGE_SAMPLE])
+        extraction = WebExtraction(history, ledger, state, router, sample)
+        extraction.answers = answers
+        if facts_only and not targets_path:
+            extraction.grants = grants
         # The complete inventory still backs existing receipts. Only approved
         # roots may enter dispatch, including retry and reconfirmation parents.
-        eligible = [j for j in eligible if identity(j) not in gaps or
-                    (j['source_authorization'] and published_priority.allowed(j, j['url'], gaps))]
-        eligible.sort(key=lambda j: published_priority.tier(j, gaps))
+        eligible = published_priority.dispatch_jobs(eligible, gaps)
+        eligible.sort(key=lambda j: ((j['requested_url'], *identity(j)) not in approved,
+                                     published_priority.tier(j, gaps)))
         for job in eligible:
             url = job['requested_url']
             if not job['dispatchable']:
                 continue
-            if cooling(url) or url in completed or (url, job['venue_id'], job['venue_key']) in waiting:
+            key = (url, *identity(job))
+            if key in approved and not job['source_authorization']:
+                continue
+            if key in due or key in grants.pending:
+                completed.discard(url)
+            if cooling(url) or url in completed or key in waiting:
                 continue
             if url in scheduled:
-                if (published_priority.tier(scheduled[url], gaps) < published_priority.tier(job, gaps)
+                if ((url, *identity(scheduled[url])) in approved
+                        or published_priority.tier(scheduled[url], gaps) < published_priority.tier(job, gaps)
                         or job['seed_url'] or not scheduled[url]['seed_url']):
                     continue
                 # A manual or gap URL owns this fetch even if the seed ranked first.
@@ -560,8 +632,28 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
         pending = priority | _rotate_seed_jobs(queues[2, False], last_fetched)
         deferred = _rotate_seed_jobs(queues[2, True], last_fetched)
         if facts_only:
+            roots = [(url, job) for url, job in scheduled.items() if (url, *identity(job)) in approved]
+            for url, job in roots:
+                page = cached_fetch(url, job)
+                if page and page.get('stop'):
+                    break
             summary = reconfirm.run(history, ledger, grants, targets, eligible, waiting, settings.data_dir,
-                                    clock, router, fetch_evidence, answers, gaps)
+                                    clock, router, fetch_evidence, answers, gaps,
+                                    approved=approved, before_bulk=extract_approved)
+            fetched_approved = {url for url, (j, page) in fetched_pages.items()
+                                if (url, *identity(j)) in approved and 'fetched' in page}
+            progress['approved_scheduled'] = len(fetched_approved.union(url for url, _ in roots))
+            progress['approved_fetched'] = len(fetched_approved)
+            progress['approved_deferred'] = len(approved) - len(offered - deferred_approved)
+            # Even a completed root or discovered child can change during recovery.
+            for url, (job, page) in fetched_pages.items():
+                if page['disposition'] != 'ready' or url in pending or url in deferred or url in offered:
+                    continue
+                content = digest(page_text(page['text']).replace('\n', ' '))
+                prior = store.stored_receipt(history, 'web', job['url'], content)
+                if not prior or prior['final_url'] != page['final_url']:
+                    completed.discard(url)
+                    pending[url] = {**job, 'depth': int(bool(job.get('parent_url')))}
         if not targets:
             return finish_web(_base('no_targets', 'no_targets', success=False, collected=False, mode='web'))
         if not pending and not deferred and skipped:
@@ -575,22 +667,14 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
             return finish_web(_base('stopped', reason, success=False, collected=False, mode='web', pages=notes))
         if resolve_egress():
             return finish_web(_base('stopped', blocked, success=False, collected=False, mode='web', pages=notes))
-        pages = list(notes[:PAGE_SAMPLE])
         proposal_evidence = []
         stop_reason = None
-
-        def sample(url, disposition):
-            if len(pages) < PAGE_SAMPLE:
-                pages.append({'url': url, 'disposition': disposition})
-
-        extraction = WebExtraction(history, ledger, state, router, sample)
         try:
             with ExitStack() as stack:
                 if not facts_only:
                     leases = stack.enter_context(closing(open_leases(settings.active_dir)))
                     stack.enter_context(RunLock(leases, active_settings.data_dir, 'collect-web', clock=clock))
                 open_fetcher()
-                extraction.answers = answers
                 try:
                     attempted, children = set(), {}
                     while pending or deferred:
@@ -606,8 +690,8 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
                         if page.get('stop') == 'active_body_cap':
                             stop_reason = 'active_body_cap'
                             break
-                        fetched, disposition, text = page['fetched'], page['disposition'], page['text']
-                        authorization, final, seen_at = page['source_authorization'], page['final_url'], page['seen_at']
+                        fetched, disposition = page['fetched'], page['disposition']
+                        authorization, seen_at = page['source_authorization'], page['seen_at']
                         transient = page['transient']
                         proxy_outage = page.get('stop') == 'proxy_unavailable'
                         target_key = (job['venue_id'], job['venue_key'])
@@ -658,13 +742,11 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
                                 runtime.complete_web(ledger, state.data['day'], job_key, disposition, venue=target_key)
                             sample(job['url'], disposition)
                             continue
-                        row = {**job, 'requested_url': job_key, 'source_authorization': authorization,
-                               'source_type': 'own_site' if authorization else 'third_party',
-                               'text': text, 'seen_at': seen_at, 'final_url': final, '_testing': testing,
-                               '_facts_only': facts_only}
+                        row = evidence_row(job_key, job, page)
                         proposal_evidence.extend(inspect_page(
                             row, fetched, observed_at=seen_at, disposition=disposition))
-                        extraction.offer(row)
+                        if job_key not in offered:
+                            extraction.offer(row)
                     extraction.flush()
                 finally:
                     fetcher.close()
@@ -841,15 +923,17 @@ def _persist_review(settings, policy, clock, *, inventory=None, testing=False):
     return report, changed
 
 
-def _promote_after_web(settings, clock, *, targets_path, testing):
+def _promote_after_web(settings, clock, *, targets_path, testing, resolution=None, now=None):
     # An ad hoc target file cannot authorize or retire candidates for other scopes.
     if targets_path is not None:
         return {'reason': 'promotion_adhoc_targets'}
     diagnostic = {}
-    now = kst_now(clock)
+    now = now or kst_now(clock)
     try:
-        policy, diagnostic = automatic_policy(settings, today=now.date())
-        inventory = current_inventory(settings, now=now, testing=testing)
+        policy, diagnostic = resolution or automatic_policy(settings, today=now.date())
+        if 'reason' in diagnostic:
+            return diagnostic
+        inventory = current_inventory(settings, now=now, testing=testing, resolved=policy)
     except CollectError as error:
         return {**diagnostic, 'reason': error.reason}
     try:
@@ -959,10 +1043,10 @@ def load_settings(**kwargs):
     return CollectSettings(**kwargs)
 
 
-def _change_targets(settings, targets_path=None, *, testing=False, clock=None):
+def _change_targets(settings, targets_path=None, *, testing=False, clock=None, resolved=None, now=None):
     from .targets import parse_targets
     if not targets_path:
-        assembled = assemble_targets(settings, now=kst_now(clock), testing=testing, include_watchlist=False)
+        assembled = assemble_targets(settings, now=now or kst_now(clock), testing=testing, include_watchlist=False, resolved=resolved)
         if assembled['targets_status'] == 'invalid' or assembled['db_status'] != 'ok':
             return None
         return assembled['authorization']
@@ -972,14 +1056,14 @@ def _change_targets(settings, targets_path=None, *, testing=False, clock=None):
         return None
 
 
-def _change_cycle(settings, *, targets_path=None, testing=False, export=True, rebaseline=False, clock=None, fallback=None):
+def _change_cycle(settings, *, targets_path=None, testing=False, export=True, rebaseline=False, clock=None, fallback=None, resolved=None, now=None):
     """Caller holds daemon.lock. Side failures never invalidate collection."""
     from . import changes
     from .change_feeds import export_changes
     db = None
     try:
         db = claim_connect(settings.data_dir)
-        targets = _change_targets(settings, targets_path, testing=testing, clock=clock)
+        targets = _change_targets(settings, targets_path, testing=testing, clock=clock, resolved=resolved, now=now)
         if targets is None and fallback is not None:
             result = changes.process_pending(db, fallback, testing=testing, complete=False)
         elif changes.needs_rebaseline(db) and not rebaseline:

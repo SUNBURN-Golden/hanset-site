@@ -114,6 +114,7 @@ class WebExtraction:
         self.rejections = {}
         self.added = 0
         self.reason = None
+        self.grants = None
 
     def _review_binding(self, row, hold):
         # Exact request identity only. Never infer a grant from a redirect, a
@@ -125,10 +126,13 @@ class WebExtraction:
             (key, FULL_HASH_VERSION, row['content_hash'])).fetchone()
         if previous is None:
             return hold == 'review'
-        if (previous['disposition'] == 'empty_extraction' and previous['content_hash'] == row['content_hash']
+        if (not self.grants and previous['disposition'] == 'empty_extraction'
+                and previous['content_hash'] == row['content_hash']
                 and hold != 'review'):
             # No evidence to reuse. _stored still retires stale authorizations.
             return False
+        if self.grants and previous['receipt_id'] in self.grants.rejected:
+            return True
         same_venue = (row['venue_id'], row['venue_key']) == (previous['venue_id'], previous['venue_key'])
         stored = json.loads(previous['authorization_json']) if previous['authorization_json'] else None
         current = validated_authorization(row['url'], row['final_url'], row['source_authorization'],
@@ -152,6 +156,7 @@ class WebExtraction:
         return True
 
     def offer(self, row):
+        """Return true when accepted for extraction or valid cached coverage."""
         text = row.pop('text')
         layout = page_text(text)
         row['content_hash'] = digest(layout.replace('\n', ' '))
@@ -164,6 +169,8 @@ class WebExtraction:
             self.counts['binding_review'] = self.counts.get('binding_review', 0) + 1
             self.observe_page(row['url'], 'binding_review')
             return
+        if self.grants:
+            self.grants.verify(row)
         if hold in ('cooldown', 'quarantined'):
             self.counts[hold] = self.counts.get(hold, 0) + 1
             self.observe_page(row['url'], hold)
@@ -184,9 +191,16 @@ class WebExtraction:
                 (index[0], key, FULL_HASH_VERSION, text_hash)).fetchone()
         if receipt is None:
             receipt = web_receipt(self.db, key, text_hash, legacy_hash)
-        if receipt is not None:
+        if (receipt is not None and row.get('_refresh') and row['source_authorization']
+                and key == row['final_url'] and receipt['hash_version'] == FULL_HASH_VERSION
+                and receipt['source_url'] == row['url'] and receipt['authorization_json']
+                and json.loads(receipt['authorization_json']) == row['source_authorization']
+                and receipt['venue_id'] == row['venue_id'] and receipt['venue_key'] == row['venue_key']
+                and receipt['binding_current']):
+            self.counts['approved_refreshed'] = self.counts.get('approved_refreshed', 0) + 1
+        elif receipt is not None:
             self._stored(row, receipt, 'unchanged')
-            return
+            return True
         remember_web_target_observation(self.db, row['url'], 'pending_extraction', content_hash=text_hash,
                                         observed_at=row['seen_at'], testing=row['_testing'],
                                         identity_mode=row.get('identity_mode'))
@@ -198,7 +212,7 @@ class WebExtraction:
             return
         if not documents:
             self._commit(row, [])
-            return
+            return True
         page = {'row': row, 'documents': documents, 'remaining': len(documents), 'claims': [], 'errors': [],
                 'grounding_rejected': False}
         for document in documents:
@@ -208,6 +222,7 @@ class WebExtraction:
             self.batch.append((page, document))
             if len(self.batch) == MAX_BATCH_ITEMS:
                 self.flush()
+        return True
 
     def flush(self):
         if not self.batch:
@@ -271,7 +286,11 @@ class WebExtraction:
             final_url=row['final_url'], authorization=row['source_authorization'], domains=row['domains'],
             hash_version=FULL_HASH_VERSION, testing=row['_testing'], facts_only=row.get('_facts_only', False),
             identity_mode=row.get('identity_mode'), grant_scope=row.get('grant_scope'), parent_url=row.get('parent_url'),
-            rules_complete=rules_complete, rules_input_hash=rules_input_hash, grounding_rejected=grounding_rejected)
+            rules_complete=rules_complete, rules_input_hash=rules_input_hash, grounding_rejected=grounding_rejected,
+            refresh=row.get('_refresh', False))
+        if disposition == 'rules_only' and stored_as == 'duplicate' and row.get('_refresh'):
+            self._pending(row, reason)
+            return
         if stored_as == 'binding_changed':
             self._pending(row, 'source_binding_changed')
             return
@@ -315,6 +334,8 @@ class WebExtraction:
             # Legacy receipts rely on their immutable claim venue IDs.
             same_binding = all((claim['venue_id'], claim['venue_key']) == venue for claim in claims)
         auth_json = json.dumps(authorization) if authorization else None
+        if self.grants and receipt['receipt_id'] in self.grants.rejected:
+            same_binding = False
         with self.db:
             self.db.execute('''UPDATE receipts SET binding_current=0
                 WHERE source_kind='web' AND requested_url=? AND binding_current=1

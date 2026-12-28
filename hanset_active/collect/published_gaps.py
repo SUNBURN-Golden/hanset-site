@@ -178,19 +178,19 @@ def _duplicates(identities, twin):
             {branch for branch, count in branches.items() if branch and count > 1})
 
 
-def _sources(settings, inventory, mapped, today):
+def _sources(settings, inventory, mapped, today, *, resolved=None, now=None):
     from .official_review import OfficialReview, public_evidence
-    from .policy_audit import audit_approvals
+    from .official_review import audit_approvals
     focus = [t for t in inventory['authorization'] if identity(t) in mapped]
     # Inspect all owners for collisions but only the mapped targets for coverage.
     claims = public_evidence(settings, focus)
-    review = OfficialReview(inventory, claims=claims, now=min(kst_now(), datetime.combine(today, time.max, KST)))
+    review = OfficialReview(inventory, claims=claims, now=now or min(kst_now(), datetime.combine(today, time.max, KST)))
     candidates = {}
     for target in focus:
         candidates[identity(target)] = sum(bool(review.reason(target, url)) for url in target['official_urls'])
     approved = defaultdict(set)
     try:
-        policy = configured_policy(settings, today=today)
+        policy = resolved if resolved is not None else configured_policy(settings, today=today)
     except CollectError:
         return candidates, approved, 'invalid'
     if policy is None:
