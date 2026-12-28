@@ -20,14 +20,18 @@ Run Q1: `python3 -m hanset_twin ask --date YYYY-MM-DD`. Summary: `python3 -m han
 - Editorial roundups require the venue name in the quote’s own section (within 600 preceding characters); other sections yield `roundup_other_section`. Bath tokens merge within a page section.
 - Privacy/terms pages yield no hours (`policy_page`); 24시간 requires a same-clause operation cue and no retention cue. Portal and policy URLs cannot be venue websites (`not_venue_website`).
 
-- **Day-pass classification (Q1/Q2).** A curated CSV `price_krw` becomes a `day_pass` only when the
-  amount itself appears in `price_note` next to a general/adult single-admission cue (정상가 1인,
-  일반/일반객, 대인, 성인/adult, 종일권, 일일, 입장료/입장권/admission/entry, day pass, `day (…)`,
-  1인/1 person timed session), with qualifiers `scope=weekday` (주중/평일/weekday next to the amount),
-  `audience=adult|child` and `duration_hours` when stated. Hotel-guest-only rates, add-ons and
-  guests-only notes become `guest_rate`; spa courses (시수/코스/treatment), memberships and packages
-  stay `listed_price`. Q1 keeps requiring a `day_pass`/`drop_in` price **and** non-guest access, so
-  guest-only hotels still answer "no".
+- **Day-pass classification (Q1/Q2).** The curated `price_krw` must match an amount with an
+  admission cue in `price_note`. Guest rates stay `guest_rate`, courses and memberships stay
+  `listed_price`. Q1 still requires non-guest access and a `day_pass` or `drop_in` price.
+  Twin reads weekday/weekend scope, adult/child audience and duration from the matching tier.
+  For example, `평일 소인 입장 7,000원` is a weekday child admission. Only explicit restrictions
+  such as `소인 전용` trigger `day_pass_child_only`. An audience alone cannot establish admission.
+  Rental, parking, extension, recurring time rates and add-ons are excluded from day passes.
+  Included amenities are allowed. A session under two hours needs explicit entry wording such
+  as `입장`, `이용권`, `찜질 이용`, admission, entry, day pass or day use. There is no minimum price.
+  Structured evidence retains its validation requirements and supplies no inferred quote.
+  Unresolved tiers and provisional prices remain unverified. CSV and directory claims cannot
+  become facts through classification.
 - **Active-store relevance gate.** Stored HTML must be available; assets and stale feed hours,
   closures and prices are rejected. Other-domain pages must name the venue in their title.
   Evidence quotes must occur in main text or table cells after visitor reviews/comments are removed.
@@ -98,7 +102,7 @@ evidence in the history. A missing file is treated as empty.
 themselves. After changing the deterministic rules (classifier or `fields.py`), run once:
 
 ```bash
-python3 -m hanset_twin reextract [--twin-dir DIR] [--csv saunas.csv] [--snippets PATH]
+python3 -m hanset_twin reextract [--twin-dir DIR] [--active-db PATH] [--csv PATH] [--snippets PATH]
 ```
 
 It re-runs extraction for `verified_csv` work items matching the supplied current CSV, the current official snippets, and, when the active store is available, every `active_store` work item through the current relevance gate. It re-verifies the
@@ -106,6 +110,28 @@ re-derived candidates and applies them through the normal state machine: superse
 **closed** (`value_change`, or `evidence_removed` when the new rules no longer produce the value)
 with `corrections` history. Historical CSV snapshots remain in the history. The extraction update is atomic and uses the current time for corrections. Repeated runs with the same inputs and rules preserve fact periods. Re-extraction requires the CSV file and takes the
 same process lock as the daemon so it cannot race `run`.
+
+The shared host policy suppresses new `ambiguous_extraction` reviews across all fields while
+retaining the evidence. In the same transaction, `reextract` resolves open shared-host reviews
+with `non_official_source`. It follows a day-pass amount across qualifier changes by work item,
+origin reference, field, amount and source URL. It records `resolution_reason` and `resolved_at`
+on resolved reviews. Unmatched and still-ambiguous reviews stay open. The result includes
+`ambiguous_reviews.before_by_field`, `after_by_field` and `resolved_by_reason`.
+
+For a comparison, use SQLite backups of both databases and matching copies of the CSV, snippets
+and local HTML. Rewrite blob paths **only in the copied active database**. Check that every
+input exists, resolves under a fresh isolated directory and is independent of operational files.
+A missing `--active-db` path silently skips active processing. Run the command twice with all
+four paths explicit. Require successful JSON each time, with `origins.active_store.items` equal
+to the nonzero count of copied `active_store` work items. Check open counts before and after
+each run with the query below. The second run should resolve nothing and preserve fact periods.
+
+```sql
+SELECT coalesce(json_extract(details, '$.field'), 'unknown') AS field, count(*) AS open_count
+FROM review_queue
+WHERE kind = 'ambiguous_extraction' AND state = 'open'
+GROUP BY 1 ORDER BY 1;
+```
 
 ## Purging closed branch facts
 

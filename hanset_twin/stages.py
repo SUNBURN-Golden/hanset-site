@@ -3,12 +3,13 @@ import csv
 import hashlib
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from functools import cached_property
 from pathlib import Path
 from posixpath import normpath
 from urllib.parse import unquote, urlsplit
 from hanset_active.collect.config import official_site
+from hanset_active.collect.promotion_policy import domain_host
 from hanset_active.collect.shared_hosts import excluded_host
 from hanset_active.config import load_profile
 from hanset_active.crawl_policy import is_korean_news, is_naver
@@ -21,13 +22,16 @@ from hanset_active.util.urls import is_collect_denied, is_denied, registrable_do
 from hanset_active.extract.validation import (ACTIVE_VALIDATION_VERSION, _roundup_section,
                                               page_verdict, portals as _portals)
 
+from . import ontology as onto
+from . import prices
+from . import snippets as snippet_input
+from .store import dumps
+
+
 def _own_site(url):
     if url and not (is_naver(url) or is_korean_news(url) or registrable_domain(url) in _portals()):
         return url
     return ''
-from . import ontology as onto
-from . import snippets as snippet_input
-from .store import dumps
 
 CSV_COLUMNS_TEXT = ('notable', 'notes', 'price_note')
 SUPPORTED_NOTE = {
@@ -254,13 +258,8 @@ def _access(type_text):
 # rates/add-ons become 'guest_rate'; spa courses, treatments and memberships stay 'listed_price'.
 _ADMIT_CUE = re.compile(r'정상가|일반|대인|성인|adults?|종일권|일일|입장료|입장권|1회\s*이용권|1회권|day.?pass|admission|single\s*entry|\bentry\b|\b1\s*person\b|1인|day\s*\(', re.I)
 _GUEST_CUE = re.compile(r'투숙객|숙박객|게스트|guests?[-\s]only|guest\s*rate|add-?on|애드온', re.I)
-_COURSE_CUE = re.compile(r'시수|코스|\bcourse\b|treatment|membership|멤버십|회원권|패키지|package|프로그램|세신', re.I)
+_COURSE_CUE = re.compile(r'시수|체험권|코스|\bcourse\b|treatment|membership|멤버십|회원권|패키지|package|프로그램|세신', re.I)
 _GUESTS_ONLY_NOTE = re.compile(r'guests?[-\s]only|투숙객\s*전용|숙박객\s*전용|게스트\s*전용', re.I)
-_WEEKDAY_CUE = re.compile(r'주중|평일|weekdays?', re.I)
-_ADULT_CUE = re.compile(r'성인|대인|adults?', re.I)
-_CHILD_CUE = re.compile(r'소인|어린이|소아|children?|kids?', re.I)
-_DURATION = re.compile(r'(\d+)\s*(시간|hours?|hrs?|h(?![a-z])|분|minutes?|min\b)', re.I)
-_MONEY_IN_PAREN = re.compile(r'₩\s*[\d,]|[\d,]+\s*원|\bKRW\b', re.I)
 
 def classify_price_note(note, amount_krw):
     """Classify the curated CSV price from its note. Deterministic string rules only.
@@ -273,38 +272,20 @@ def classify_price_note(note, amount_krw):
         return 'listed_price', {}
     if not note or amount <= 0 or field_rules._UNCONFIRMED.search(note):
         return 'listed_price', {}
-    occurrences = re.compile(r'(?<![\d])' + r'[,.]?'.join(re.escape(d) for d in str(amount)) + r'(?![\d])')
-    guests_only = bool(_GUESTS_ONLY_NOTE.search(note))
-    result = None
-    prices = list(re.finditer(r'₩\s*[\d,]+|[\d,]+\s*(?:원|KRW)', note, re.I))
-    prev_end = 0
-    for m in occurrences.finditer(note):
-        preceding = [p.end() for p in prices if p.end() <= m.start()]
-        prev_end = max([prev_end] + preceding)
-        window = note[max(prev_end, m.start() - 60):m.start()]  # cues must precede their amount
-        prev_end = m.end()
-        paren = re.match(r'\s*[\(（][^\)）]{0,60}', note[m.end():])  # qualifier attached after the amount
-        post = paren.group(0) if paren and not _MONEY_IN_PAREN.search(paren.group(0)) else ''  # a paren with its own price is another tier, not this one
-        if _GUEST_CUE.search(window) or _GUEST_CUE.search(post) or guests_only:
-            ticket = 'guest_rate'
-        elif _COURSE_CUE.search(window):
-            ticket = 'listed_price'
-        elif _ADMIT_CUE.search(window):
-            ticket = 'day_pass'
-        else:
-            ticket = 'listed_price'
-        if result is None or (result[0] != 'guest_rate' and ticket == 'guest_rate'):
-            quals = {}
-            if ticket == 'day_pass':
-                if _WEEKDAY_CUE.search(window): quals['scope'] = 'weekday'
-                if _ADULT_CUE.search(window): quals['audience'] = 'adult'
-                elif _CHILD_CUE.search(window): quals['audience'] = 'child'
-                d = _DURATION.search(window + ' ' + post)
-                if d:
-                    hours = int(d[1]) / (60 if d[2].lower().startswith(('분', 'min')) else 1)
-                    quals['duration_hours'] = int(hours) if hours == int(hours) else hours
-            result = (ticket, quals)
-    return result or ('listed_price', {})
+    matches = [text for _, n, text in prices.contexts(note, bare=True) if n == amount]
+    if matches and (_GUESTS_ONLY_NOTE.search(note) or any(_GUEST_CUE.search(t) for t in matches)):
+        return 'guest_rate', {}
+    if len(matches) == 1:
+        text = matches[0]
+        if not _COURSE_CUE.search(text):
+            decision = prices.classify_context({}, text)
+            admission = _ADMIT_CUE.search(text) or prices.ENTRY.search(text)
+            if not admission and decision.value.get('audience') == 'child':
+                # A plain child tariff may share an explicit adult admission heading.
+                admission = prices.classify_day_pass({'amount': amount}, note).clear_tier
+            if admission and not decision.reason:
+                return 'day_pass', decision.value
+    return 'listed_price', {}
 
 def _read_csv_rows(path):
     if path.exists():
@@ -339,12 +320,13 @@ def _extract_csv_item(db, w, line, row):
         add('website', row['website'], None, 'fact', row['website'][:240], {**base, 'column': 'website'}, f'csv:{line}:website')
     if (row.get('price_krw') or '').strip().isdigit() and not field_rules._UNCONFIRMED.search(row.get('price_note') or ''):
         note = strip_pii(row.get('price_note') or '')
-        ticket, quals = classify_price_note(note, int(row['price_krw']))
-        # Repeated matching amounts with different tiers cannot be assigned safely.
-        digits = str(int(row['price_krw']))
-        matches = list(re.finditer(r'(?<![\d])' + r',?'.join(digits) + r'(?![\d])', note))
-        label = 'unverified' if len(matches) > 1 else 'fact'
-        add('price_day_pass', {'amount': int(row['price_krw']), 'ticket': ticket, 'scope': 'unspecified', **quals}, 'KRW', label,
+        amount = int(row['price_krw'])
+        ticket, quals = classify_price_note(note, amount)
+        value = {'amount': amount, 'ticket': ticket, 'scope': 'unspecified', **quals}
+        # Check the full note before shortening the stored evidence.
+        repeated = sum(n == amount for _, n, _ in prices.contexts(note, bare=True)) > 1
+        label = 'unverified' if repeated or prices.classify_day_pass(value, note).ambiguous else 'fact'
+        add('price_day_pass', value, 'KRW', label,
             note[:240], {**base, 'column': 'price_krw'}, f'csv:{line}:price')
     acc = _access(row.get('type'))
     if acc:
@@ -360,8 +342,33 @@ def _extract_csv_item(db, w, line, row):
             add('min_age', age, 'years', 'fact', quote, {**base, 'column': col, **locator},
                 f"csv:{line}:{col}:age:{locator['char_offsets'][0]}")
 
-def _snippet_matches(text):
-    yield from field_rules.extract(text)
+def _snippet_matches(text, *, official=False):
+    seen = []
+    for match in field_rules.extract(text):
+        if match['field'] != 'price_day_pass':
+            yield match
+            continue
+        seen.append(match['locator']['char_offsets'])
+        if match['value']['ticket'] != 'day_pass':
+            yield match
+            continue
+        # The collector assigns sentence-wide qualifiers. Rebuild them locally
+        # from the original snippet before grouping equal values.
+        value = {'ticket': 'day_pass', 'amount': match['value']['amount'], 'scope': 'unspecified'}
+        if 'facility' in match['value']:
+            value['facility'] = match['value']['facility']
+        yield {**match, 'value': value, 'quote': text}
+    if official and prices.ENTRY.search(text) and not field_rules._UNCONFIRMED.search(text):
+        for m, amount, context in prices.contexts(text):
+            if any(a < m.end() and b > m.start() for a, b in seen):
+                continue
+            if not prices.classify_context({}, context).reason and (
+                    not prices.ENTRY.search(context) or _COURSE_CUE.search(context)
+                    or _GUEST_CUE.search(context) or field_rules.RESTRICTION_CUE.search(context)):
+                continue
+            yield dict(field='price_day_pass', unit='KRW', quote=text, ambiguous=False,
+                       value={'ticket': 'day_pass', 'scope': 'unspecified', 'amount': amount},
+                       locator={'char_offsets': list(m.span())}, rule_id='price_day_pass.explicit.v1')
     for age, quote, locator in _age_matches(text):
         yield dict(field='min_age', value=age, unit='years', quote=quote, locator=locator,
                    rule_id='age', ambiguous=False)
@@ -383,6 +390,8 @@ def _extract_snippet_item(ctx, w, item, branch_index):
         _add_candidate(db, w, subject, match['field'], match['value'], match['unit'], label, source_type,
                        url, match['quote'], locator, ref, observed)
 
+    official = source_type == 'own_site' and not _excluded_review_source(url)
+    tiers = defaultdict(set)
     matches = {}
     baths = {False: [], True: []}
     for snippet in item.snippets:
@@ -401,17 +410,28 @@ def _extract_snippet_item(ctx, w, item, branch_index):
                        (reason, candidate_id))
             continue
         quote = snippet.quote
-        for match in _snippet_matches(quote):
+        for match in _snippet_matches(quote, official=official):
+            if match['field'] == 'price_day_pass' and match['value']['ticket'] == 'day_pass':
+                decision = prices.classify_day_pass(match['value'], quote)
+                match['value'] = decision.value
+                match['ambiguous'] = decision.ambiguous or (match['ambiguous'] and not (official and decision.clear_tier))
+                match['reason'] = decision.reason
+                if not decision.reason:
+                    tier = tuple(decision.value.get(k) for k in ('scope', 'audience', 'duration_hours'))
+                    tiers[tier].add(decision.value['amount'])
+                    match['tier'] = tier
             locator = {**base, **match['locator']}
             if match['field'] == 'bath_composition':
                 baths[match['ambiguous']].append(({**match, 'quote': quote}, locator, observed))
                 continue
-            key = (match['field'], dumps(match['value']))
+            key = (match['field'], dumps(match['value']), match.get('reason'))
             previous = matches.get(key)
             if previous is None or (not match['ambiguous'], observed) > (not previous[0]['ambiguous'], previous[2]):
                 matches[key] = (match, locator, observed)
 
     for match, locator, observed in matches.values():
+        if 'tier' in match and len(tiers[match['tier']]) > 1:
+            match['ambiguous'] = True
         add(match, locator, observed, locator)
     # Keep ambiguous bath matches out of the verified union.
     if bath_matches := baths[False] or baths[True]:
@@ -475,11 +495,10 @@ def _extract_structured_item(ctx, w, observations):
         if field == 'hours' and isinstance(value, dict) and value.get('hours') == 'open_every_day':
             field, value = 'closures', '연중무휴'
         locator = {'validation': validation}
-        _add_candidate(ctx.db, w, 'active:' + obs['venue_key'], field, value, obs['unit'],
+        cid = _add_candidate(ctx.db, w, 'active:' + obs['venue_key'], field, value, obs['unit'],
                        obs['label_status'], obs['source_type'], obs['source_url'], None, locator,
                        obs['obs_id'], w['fetched_at'])
         if validation['reason']:
-            cid = deterministic_id('cand', w['item_id'], obs['obs_id'], field, value)
             ctx.db.execute("UPDATE candidates SET verdict='rejected', verdict_reason=? WHERE cand_id=?",
                            (validation['reason'], cid))
             if validation['reason'] == 'validation_missing':
@@ -524,13 +543,19 @@ def _extract_active_item(ctx, w):
         source_url = o['source_url']
         source_type = ('third_party' if source_url and (is_naver(source_url) or is_korean_news(source_url))
                        else o['source_type'])
-        _add_candidate(ctx.db, w, 'active:' + o['venue_key'], field, value, o['unit'], o['label_status'],
+        label = o['label_status']
+        if field == 'price_day_pass':
+            decision = prices.classify_day_pass(value, o['quote'])
+            value = decision.value
+            if decision.ambiguous:
+                label = 'unverified'
+        cid = _add_candidate(ctx.db, w, 'active:' + o['venue_key'], field, value, o['unit'], label,
                        source_type, source_url, o['quote'], json.loads(o['locator']) if o['locator'] else None, o['obs_id'], w['fetched_at'])
         venue = ctx.active.execute('SELECT * FROM venues WHERE venue_key=?', (o['venue_key'],)).fetchone()
         reason = _active_obs_verdict(ctx, o, raw, venue)
         if reason:
             ctx.db.execute("UPDATE candidates SET verdict='rejected', verdict_reason=? WHERE cand_id=?",
-                           (reason, deterministic_id('cand', w['item_id'], o['obs_id'], field, value)))
+                           (reason, cid))
 
 def extract(ctx, cursor):
     """Reuse hanset_active observations (rule extractor fields.py) and run the same deterministic
@@ -654,6 +679,19 @@ def _make_branch(db, c, clock):
     return bid
 
 # 6. evidence verify --------------------------------------------------------
+def _excluded_review_source(url):
+    """Only valid source hosts can veto reviews. Missing evidence stays open."""
+    if not isinstance(url, str) or re.search(r'[\\\s]', url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or '').removesuffix('.')
+        return (parsed.scheme in ('http', 'https') and parsed.username is None
+                and parsed.port != 0 and '.' in host and domain_host(host) and excluded_host(host))
+    except ValueError:
+        return False
+
+
 def evidence_verify(ctx, cursor):
     db, n = ctx.db, 0
     for c in db.execute('SELECT * FROM candidates WHERE verdict IS NULL AND branch_id IS NOT NULL ORDER BY seq LIMIT ?', (ctx.batch * 20,)).fetchall():
@@ -664,11 +702,19 @@ def evidence_verify(ctx, cursor):
         elif not (c['quote'] or '').strip() and not _has_validated_evidence(c['locator']):
             reason = 'no_quote'
         elif not c['locator'] or c['locator'] in ('{}', 'null'): reason = 'no_locator'
-        elif onto.status_for(c['label'], c['source_type']) is None: reason = 'ambiguous_or_unverified_label'
-        elif c['value_json'] is None: reason = 'no_value'
+        elif c['field'] == 'price_day_pass':
+            decision = prices.classify_day_pass(json.loads(c['value_json'] or 'null'), c['quote'])
+            reason = decision.reason or ('ambiguous_or_unverified_label' if decision.ambiguous else None)
+        if not reason:
+            if onto.status_for(c['label'], c['source_type']) is None:
+                reason = 'ambiguous_or_unverified_label'
+            elif c['value_json'] is None:
+                reason = 'no_value'
         verdict = 'rejected' if reason else 'accepted'
         db.execute('UPDATE candidates SET verdict=?, verdict_reason=? WHERE cand_id=?', (verdict, reason, c['cand_id']))
-        if reason == 'ambiguous_or_unverified_label':
+        if (reason == 'ambiguous_or_unverified_label' and not _excluded_review_source(c['source_url'])
+                and not db.execute("SELECT 1 FROM review_queue WHERE kind='ambiguous_extraction' AND ref=?",
+                                   (c['cand_id'],)).fetchone()):
             db.execute('INSERT OR IGNORE INTO review_queue VALUES (?,?,?,?,?,?)', (deterministic_id('rq', 'ambig', c['cand_id']), 'ambiguous_extraction', c['cand_id'],
                        json.dumps({'field': c['field'], 'value': json.loads(c['value_json']) if c['value_json'] else None, 'source_url': c['source_url']}, ensure_ascii=False), 'open', onto.now_iso(ctx.clock)))
         n += 1
@@ -785,6 +831,73 @@ def _item_slots(db, w, clock, *, accepted_only=True, excluded_ids=()):
             out.add((onto.subject_entity(db, c['branch_id'], etype, kind, q, clock), attr, c['source_url']))
     return out
 
+def _review_counts(db):
+    return dict(db.execute("""
+        SELECT coalesce(json_extract(details, '$.field'), 'unknown'), count(*)
+        FROM review_queue WHERE kind='ambiguous_extraction' AND state='open'
+        GROUP BY 1 ORDER BY 1"""))
+
+
+def _resolve_review(db, review_id, reason, at, counts):
+    changed = db.execute("""
+        UPDATE review_queue SET state='resolved',
+            details=json_set(details, '$.resolution_reason', ?, '$.resolved_at', ?)
+        WHERE review_id=? AND state='open' AND kind='ambiguous_extraction'""", (reason, at, review_id))
+    if changed.rowcount:
+        counts[reason] += 1
+
+
+def _capture_reviews(db, at, counts):
+    pending = []
+    for row in db.execute("""
+        SELECT r.review_id, r.ref, coalesce(nullif(c.source_url,''),json_extract(r.details,'$.source_url')) url,
+               c.item_id, c.origin_ref, c.field, json_extract(c.value_json,'$.amount') amount,
+               json_extract(c.value_json,'$.ticket') ticket
+        FROM review_queue r LEFT JOIN candidates c ON r.ref=c.cand_id
+        WHERE r.kind='ambiguous_extraction' AND r.state='open'""").fetchall():
+        if _excluded_review_source(row['url']):
+            _resolve_review(db, row['review_id'], 'non_official_source', at, counts)
+        elif row['field'] == 'price_day_pass' and row['ticket'] == 'day_pass':
+            pending.append(row)
+    return pending
+
+
+def _relink_reviews(db, pending, item_ids):
+    # Qualifiers change candidate IDs. Relink before verification so a still
+    # ambiguous amount keeps its original review and creation time.
+    for old in pending:
+        if old['item_id'] not in item_ids:
+            continue
+        rows = db.execute("""
+            SELECT cand_id, value_json FROM candidates WHERE item_id=? AND origin_ref=? AND field=?
+              AND json_extract(value_json,'$.amount')=? AND source_url=?""",
+            (old['item_id'], old['origin_ref'], old['field'], old['amount'], old['url'])).fetchall()
+        if len(rows) != 1:
+            continue
+        cid, value = rows[0]
+        if cid != old['ref']:
+            db.execute("""UPDATE review_queue SET ref=?, details=json_set(details,
+                          '$.original_value',coalesce(json_extract(details,'$.original_value'),json_extract(details,'$.value')),
+                          '$.value',json(?)) WHERE review_id=? AND state='open'""",
+                       (cid, value, old['review_id']))
+        yield old['review_id'], cid
+
+
+def _reconcile_reviews(db, linked, at, counts):
+    for review_id, cid in linked:
+        c = db.execute('SELECT * FROM candidates WHERE cand_id=?', (cid,)).fetchone()
+        reason = c['verdict_reason'] or ''
+        if reason.startswith('day_pass_'):
+            _resolve_review(db, review_id, reason, at, counts)
+        elif c['verdict'] == 'accepted':
+            value = json.loads(c['value_json'])
+            decision = prices.classify_day_pass({**value, 'ticket': 'day_pass'}, c['quote'])
+            if decision.reason and value['ticket'] == 'listed_price':
+                _resolve_review(db, review_id, decision.reason, at, counts)
+            elif value['ticket'] == 'day_pass' and decision.clear_tier and not decision.ambiguous:
+                _resolve_review(db, review_id, 'day_pass_scope_resolved', at, counts)
+
+
 def reextract(ctx):
     ctx.db.execute('SAVEPOINT reextract')
     try:
@@ -809,6 +922,9 @@ def _reextract(ctx):
     snippets = snippet_input.load(ctx.snippets_path)
     branches = _csv_branches(csv_rows)
     at = onto.now_iso(ctx.clock)
+    before = _review_counts(db)
+    resolutions = Counter()
+    pending = _capture_reviews(db, at, resolutions)
     _register_snippets(db, snippets, at)
     if snippets:
         _discover_csv_branches(db, branches, at)
@@ -834,8 +950,10 @@ def _reextract(ctx):
         elif w['origin'] == 'active_store':
             _extract_active_item(ctx, w)
     entity_resolution(ctx, None)
+    linked = list(_relink_reviews(db, pending, {w['item_id'] for w in items}))
     while evidence_verify(ctx, None)[1]:
         pass  # verify in batches until every re-derived candidate has a verdict
+    _reconcile_reviews(db, linked, at, resolutions)
     _close_inapplicable_facts(db, at, exclusions=exclusions)
     # Re-derive every historical item, but apply only the latest snapshot feeding each
     # active source slot. Replaying old snapshots at today's time would resurrect history.
@@ -869,6 +987,8 @@ def _reextract(ctx):
             'candidates': sum(db.execute('SELECT count(*) FROM candidates WHERE item_id=?', (w['item_id'],)).fetchone()[0] for w in items if w['origin'] == origin)}
             for origin in ('verified_csv', 'active_store', 'official_snippet')}
         result['active_rejections'] = dict(db.execute("SELECT verdict_reason, count(*) FROM candidates JOIN work_items USING(item_id) WHERE origin='active_store' AND verdict='rejected' GROUP BY verdict_reason").fetchall())
+    result['ambiguous_reviews'] = {'before_by_field': before, 'after_by_field': _review_counts(db),
+                                   'resolved_by_reason': dict(resolutions)}
     return result
 
 
