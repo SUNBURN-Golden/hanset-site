@@ -45,6 +45,7 @@ def inventory(website, *urls, **overrides):
     'fonts.googleapis.com', 'cdn.sample.test', 'api.sample.test', 'tavily.com',
     'en.wikipedia.org', 'facebook.com', 'www.instagram.com', 'search.naver.com',
     'listing.example', 'medium.com', 'sample.tistory.com', 'pstatic.net',
+    'm.nomadotravel.app', 'lemon8-app.com', 'en.creatrip.co.kr', 'mytravelnotes.com',
 ])
 def test_platform_cannot_become_official_by_being_recorded(host):
     from hanset_active.collect.shared_hosts import excluded_host

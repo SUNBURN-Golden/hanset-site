@@ -74,7 +74,7 @@ def open_facts(twin, bid, etype, kind, attribute):
     ('일반(중학생 이상) 주중 ₩15,000·토/일/공휴일 ₩18,000', 15000, 'day_pass', {'scope': 'weekday'}),
     ('대인 주중/평일·주말 — 사우나 ₩15,000/₩18,000', 15000, 'day_pass', {'scope': 'weekday', 'audience': 'adult'}),
     ('day (05-23) ₩28,000, night (23-05) ₩35,000. Men only.', 28000, 'day_pass', {}),
-    ("women's room 1 person 60 min ₩45,000~", 45000, 'day_pass', {'duration_hours': 1}),
+    ("women's room 1 person 60 min ₩45,000~", 45000, 'listed_price', {}),
     ('entry from ₩23,000 (10h)', 23000, 'day_pass', {'duration_hours': 10}),
     ('day pass ₩20,000; monthly all-access ₩250,000', 20000, 'day_pass', {}),
     ('adult from ₩10,000, senior ₩8,000, child ₩5,000', 10000, 'day_pass', {'audience': 'adult'}),

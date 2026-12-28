@@ -25,6 +25,7 @@ SHARED = re.compile(
 _PLATFORM_LABELS = frozenset({
     'booking', 'feverup', 'hotelincn', 'interpark', 'interparktriple', 'kkday',
     'yeogi', 'tmon', 'wemakeprice', 'yelp', 'openstreetmap',
+    'nomadotravel', 'lemon8-app', 'creatrip', 'mytravelnotes',
 })
 
 
