@@ -247,6 +247,7 @@ def decode_answer(content):
 
 class DeepSeek:
     """A run-scoped router shared by ranking and extraction."""
+    scheduled = False
 
     def __init__(self, state, *, model=DEFAULT_MODEL, session=None, qwen_session=None, codex=None):
         self.state = state
@@ -255,6 +256,7 @@ class DeepSeek:
         self.qwen_session = qwen_session
         self._owned = []
         self.codex = codex if codex is not None else codex_exec.CodexExec()
+        self.quota = {}
         self._balance_latched = False
         self._glm_balance_latched = False
         self._legacy_export_pending = False
@@ -320,7 +322,7 @@ class DeepSeek:
             health = None
         if health is None and key:
             health = self._probe(db, key)
-            if health in _TRANSIENT and not single:
+            if health in _TRANSIENT and not single and not (self.scheduled and health == 'rate_limited'):
                 self.state.clock.sleep(1)
                 health = self._probe(db, key)
             self._remember_health(db, health, confirmed=health in _TRANSIENT)
@@ -379,7 +381,8 @@ class DeepSeek:
         try:
             return self._complete(db, 'deepseek', key, *batch)
         except CollectError as error:
-            if policy is Policy.RANKING or error.reason.removeprefix('model_') not in _TRANSIENT:
+            if (policy is Policy.RANKING or error.reason.removeprefix('model_') not in _TRANSIENT
+                    or (self.scheduled and error.reason == 'model_rate_limited')):
                 raise
         self.state.clock.sleep(1)
         return self._complete(db, 'deepseek', key, *batch, retried=True)
@@ -498,6 +501,8 @@ class DeepSeek:
         batch = content, instruction, OUTPUT_TOKENS_PER_ITEM * count, validate
         self.channel, self.split_child = policy.value, split_child
         only = model_only()
+        if self.scheduled and only in self.quota:
+            raise CollectError(self.quota[only])
         single = reconfirm_provider is not None
         if single and (not only or only != reconfirm_provider):
             raise CollectError('model_unavailable')
@@ -522,6 +527,10 @@ class DeepSeek:
                 if policy is Policy.RANKING:
                     return self._rank(db, batch, qwen, deepseek)
                 return self._extract(db, batch, qwen, deepseek)
+            except CollectError as error:
+                if (self.scheduled and only and error.reason in ('model_rate_limited', 'model_insufficient_balance')):
+                    self.quota[only] = error.reason
+                raise
             finally:
                 if runtime.usage_index_ready(db):
                     runtime.export_usage(self.state.active_dir, db, limit=8)

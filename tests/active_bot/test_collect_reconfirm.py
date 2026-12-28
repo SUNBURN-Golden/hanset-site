@@ -75,7 +75,7 @@ def complete(settings, clock, urls):
             runtime.complete_web(ledger, kst_now(clock).date().isoformat(), url, 'duplicate')
 
 
-def test_priority_and_shared_budget(tmp_path, monkeypatch):
+def test_priority_and_retired_budgets(tmp_path, monkeypatch):
     settings, clock, collect, urls, pages, fetched = workset(tmp_path, monkeypatch, 3)
     complete(settings, clock, urls)
     monkeypatch.setenv('HANSET_COLLECT_RECONFIRM_DAILY_BUDGET', '2')
@@ -88,16 +88,12 @@ def test_priority_and_shared_budget(tmp_path, monkeypatch):
     assert reconfirm.published(settings.data_dir) == {('spa-0002', 'spa-0002')}
     runner = model()
     result = collect(runner)
-    assert result['state'] == 'already_complete' and fetched == [urls[2]]
-    assert result['reconfirm']['reconfirm_confirmed'] == 1
-    assert collect(runner)['reconfirm']['reconfirm_confirmed'] == 1
-    assert collect(runner)['reconfirm']['stop'] == 'daily_budget'
-    assert len(fetched) == len(runner.calls) == 2
+    assert result['state'] == 'already_complete' and fetched[0] == urls[2]
+    assert result['reconfirm']['reconfirm_confirmed'] == 3
+    assert collect(runner)['reconfirm']['stop'] == 'empty'
+    assert len(fetched) == 3 and len(runner.calls) == 1
     with closing(store.connect(settings.data_dir)) as db:
         assert {c['receipt_disposition'] for c in store.read_claims(db)} == {'rules_only'}
-    clock.sleep(4 * 3600)
-    complete(settings, clock, urls)
-    assert collect(runner)['reconfirm']['reconfirm_confirmed'] == 1
 
 
 @pytest.mark.parametrize('probe,fail_at', [(True, 1), (False, 1), (False, 2)])
@@ -143,6 +139,8 @@ def test_partial_batch_changed_source_and_metrics(tmp_path, monkeypatch):
     pages[urls[0]] += ' Changed'
 
     def respond(items, _):
+        if len(items) == 1:
+            return _hours_answer(items)  # Fresh extraction of the changed page.
         rows = json.loads(_hours_answer(items)._body)['choices'][0]['message']['content']
         rows = json.loads(rows)['items']
         rows[0]['claims'] = []
@@ -168,11 +166,13 @@ def test_reservation_recovery_and_revocation(tmp_path, monkeypatch):
     with closing(store.connect(settings.data_dir)) as db, closing(store.connect(settings.data_dir)) as second:
         scope = db.execute('SELECT scope FROM web_receipt_scopes').fetchone()[0]
         queue = list(store.reconfirm_candidates(db, scope, now))
-        assert len(store.reserve_reconfirm(db, iter(queue), 'daily', now, 1, 2)) == 1
-        assert not store.reserve_reconfirm(second, iter(queue), 'wide', now, 1, 2)
+        assert len(store.reserve_reconfirm(db, iter(queue), 'daily', now, 1)) == 1
+        assert not store.reserve_reconfirm(second, iter(queue), 'wide', now, 1)
         now += timedelta(hours=1)
         retry = list(store.reconfirm_candidates(second, scope, now))
-        attempt, claim = store.reserve_reconfirm(second, iter(retry), 'wide', now, 1, 2)[0]
+        assert second.execute("SELECT outcome FROM reconfirm_attempts").fetchone()[0] == 'reserved'
+        store.expire_reconfirm(second, now)
+        attempt, claim = store.reserve_reconfirm(second, iter(retry), 'wide', now, 1)[0]
         with db:
             db.execute('UPDATE web_receipt_scopes SET binding_current=0')
         store.finish_reconfirm(second, attempt, claim, None, now, None)
@@ -182,11 +182,11 @@ def test_reservation_recovery_and_revocation(tmp_path, monkeypatch):
 
 
 def test_limits(monkeypatch):
-    assert config.reconfirm_limits() == (60, 240, 6)
+    assert config.reconfirm_limits() == 6
     monkeypatch.setenv('HANSET_COLLECT_RECONFIRM_RUN_CAP', '-2')
     monkeypatch.setenv('HANSET_COLLECT_RECONFIRM_DAILY_BUDGET', 'bad')
     monkeypatch.setenv('HANSET_COLLECT_RECONFIRM_BATCH_SIZE', '10')
-    assert config.reconfirm_limits() == (0, 0, 6)
+    assert config.reconfirm_limits() == 6
 
 
 def test_qualified_mismatch_on_applied_receipt(tmp_path, monkeypatch):
@@ -194,11 +194,11 @@ def test_qualified_mismatch_on_applied_receipt(tmp_path, monkeypatch):
         return '평일 운영시간 06:00-22:00\n주말 운영시간 06:00-22:00\n타투 입장 불가\n' + 'Visitor information. ' * 8
 
     settings, clock, collect, urls, pages, fetched = workset(tmp_path, monkeypatch, source=source)
-    monkeypatch.setenv('HANSET_COLLECT_RECONFIRM_RUN_CAP', '0')
+    monkeypatch.setenv('HANSET_COLLECT_RECONFIRM_BATCH_SIZE', '0')
     tattoo = {'field': 'tattoo_policy', 'value': 'not_allowed', 'quote': '타투 입장 불가'}
     first = model(lambda *_: _envelope({'items': [{'index': 0, 'claims': [tattoo]}]}))
     assert collect(first)['reconfirm']['stop'] == 'disabled'
-    monkeypatch.setenv('HANSET_COLLECT_RECONFIRM_RUN_CAP', '2')
+    monkeypatch.setenv('HANSET_COLLECT_RECONFIRM_BATCH_SIZE', '2')
     weekend = {'field': 'hours', 'value': {'hours': '06:00-22:00', 'scope': 'weekend'},
                'quote': '주말 운영시간 06:00-22:00'}
     runner = model(lambda *_: _envelope({'items': [{'index': 0, 'claims': [weekend]}]}))
@@ -248,7 +248,7 @@ def test_mapping_ambiguity_and_multi_provider_disabled(tmp_path, monkeypatch):
     assert not fetched
 
 
-def test_scheduled_daily_and_wide_share_allowance(tmp_path, monkeypatch, capsys):
+def test_scheduled_daily_and_wide_do_not_repeat(tmp_path, monkeypatch, capsys):
     from hanset_active.collect.promotion import assess
     from hanset_active.collect.promotion_policy import load_policy
     from hanset_active.db import connect
@@ -262,14 +262,14 @@ def test_scheduled_daily_and_wide_share_allowance(tmp_path, monkeypatch, capsys)
     monkeypatch.setattr(scheduled, 'run_web', lambda *a, **kw: run_web(*a, session=runner, **kw))
     day = kst_now(clock).date()
     assert job.collect('daily_collect', kst_now(clock), object())
-    assert json.loads(capsys.readouterr().out)['reconfirm']['reconfirm_confirmed'] == 1
+    assert json.loads(capsys.readouterr().out)['reconfirm']['reconfirm_confirmed'] == 2
     assert job.collect('wide_collect', kst_now(clock), object())
-    assert json.loads(capsys.readouterr().out)['reconfirm']['stop'] == 'daily_budget'
-    assert len(fetched) == len(runner.calls) == 1
+    assert json.loads(capsys.readouterr().out)['reconfirm']['stop'] == 'empty'
+    assert len(fetched) == 2 and len(runner.calls) == 1
     job.metrics._capture(day)
     report = job.metrics._report(day, day)
     assert job.metrics._valid_line(report)
-    assert report['reconfirm_attempted'] == report['reconfirm_confirmed'] == 1
+    assert report['reconfirm_attempted'] == report['reconfirm_confirmed'] == 2
     assert report['claims_new'] == 2
     with closing(store.connect(settings.data_dir)) as db:
         claims = assess(store.read_claims(db), [], load_policy(), now=kst_now(clock))['claims']
@@ -389,3 +389,318 @@ def test_glm_reconfirm_single_completion(tmp_path, monkeypatch, quota):
     assert result['reconfirm']['reconfirm_confirmed'] == (0 if quota else 2)
     if quota:
         assert result['reconfirm']['stop'] == 'quota'
+
+
+def official(tmp_path, monkeypatch, *, historical=False):
+    from hanset_active.db import connect
+    from tests.active_bot.test_collect_targets import eligible
+    from tests.active_bot.test_collect_published_priority import register
+
+    if historical:
+        settings, clock, _, _, pages, fetched = workset(tmp_path, monkeypatch)
+    else:
+        settings, _, _, pages, fetched = _fake_workset(tmp_path, monkeypatch, 0)
+        clock = FakeClock(datetime.fromisoformat('2026-12-22T20:00:00+09:00'))
+    with closing(connect(settings.active_dir / 'active.sqlite3')) as db:
+        target = eligible(db, 3)
+        register((settings, clock, db), (target, 'unused'))
+        if historical:
+            other = eligible(db, 4, website='https://venue4.example/hours')
+            pages[other['urls'][0]] = '운영시간 06:00-20:00. ' + 'Visitor information. ' * 9
+    (settings.data_dir / 'site_slug_map.json').unlink()
+    url = target['urls'][0]
+    pages[url] = '운영시간 06:00-18:00. ' + 'Visitor information. ' * 9
+
+    def collect(runner):
+        return run_web(settings, clock=clock, testing=True, admission=object(), session=runner,
+                       qwen_session=Session())
+
+    return settings, clock, collect, url, pages, fetched
+
+
+def diagnostic(settings, clock):
+    from hanset_active.collect.policy_audit import diagnose
+    result = diagnose(settings, clock=clock, testing=True)
+    assert result['state'] == 'ok' and not result['auto_publish_to_site'], result
+    return result
+
+
+def test_scheduled_approved_missing_evidence_fetches_before_ordinary_jobs(tmp_path, monkeypatch):
+    settings, clock, collect, url, _, fetched = official(tmp_path, monkeypatch, historical=True)
+    assert diagnostic(settings, clock)['approved_evidence']['missing'] == 1
+    runner = model()
+    summary = collect(runner)['reconfirm']
+    assert fetched[0] == url and len(set(fetched)) == len(fetched) == 3
+    assert summary['approved_scheduled'] == summary['approved_fetched'] == 1
+    assert summary['cohort_confirmed'] == 1
+    assert '06:00-18:00' in runner.items[0][0]['text']
+    result = diagnostic(settings, clock)
+    assert result['totals']['current_official'] == result['totals']['fact_candidates'] == 1
+    assert collect(runner)['reconfirm']['approved_gaps'] == 0
+    assert fetched.count(url) == 1
+
+
+def empty_answer(items, _):
+    return _envelope({'items': [{'index': x['index'], 'claims': []} for x in items]})
+
+
+@pytest.mark.parametrize('status', ['rules_only', 'applied', 'empty_extraction'])
+def test_approved_rule_becomes_eligible(tmp_path, monkeypatch, status):
+    settings, clock, collect, url, pages, fetched = official(tmp_path, monkeypatch)
+    collect(Session(probe=Response(200, b'{"is_available":false}')))
+    with closing(runtime.connect(settings.active_dir)) as ledger, ledger:
+        ledger.execute('DELETE FROM provider_health')
+    assert diagnostic(settings, clock)['rules_backlog'] == {'retry_pending': 1}
+    clock.sleep(601)
+    if status != 'rules_only':
+        if status == 'empty_extraction':
+            with monkeypatch.context() as patch:
+                patch.setenv('HANSET_COLLECT_RECONFIRM_BATCH_SIZE', '0')
+                collect(model(empty_answer))
+        else:
+            with closing(store.connect(settings.data_dir)) as db, db:
+                db.execute('UPDATE receipts SET disposition=?', (status,))
+            complete(settings, clock, [url])
+        assert diagnostic(settings, clock)['rules_receipt_status'] == {status: 1}
+    before = diagnostic(settings, clock)
+    assert before['exclusions']['model_confirmation_required'] == 1
+    assert before['rules_backlog'] == {'awaiting_model': 1}
+    runner = model()
+    report = collect(runner)['reconfirm']
+    assert report['selected'] == report['reconfirm_confirmed'] == report['cohort_confirmed'] == 1
+    assert report['cohort_remaining'] == 0
+    after = diagnostic(settings, clock)
+    assert not after['exclusions'].get('model_confirmation_required')
+    assert after['totals']['claims_eligible'] == after['totals']['current_official'] == 1
+    assert collect(runner)['reconfirm']['reconfirm_attempted'] == 0
+    assert len(runner.calls) == 1
+    with closing(store.connect(settings.data_dir)) as db:
+        assert db.execute('SELECT count(*) FROM claim_reconciliations').fetchone()[0] == 1
+
+
+@pytest.mark.parametrize('status', ['applied', 'empty_extraction'])
+@pytest.mark.parametrize('answer', ['success', 'empty', 'rejected'])
+def test_scheduled_approved_due_refresh_reextracts_unchanged_receipt(tmp_path, monkeypatch, status, answer):
+    settings, clock, collect, url, pages, fetched = official(tmp_path, monkeypatch)
+    collect(model() if status == 'applied' else model(empty_answer))
+    if status == 'applied':
+        clock.sleep(91 * 86400)
+    else:
+        assert collect(model())['reconfirm']['approved_due'] == 0
+        clock.sleep(86401)
+    with closing(store.connect(settings.data_dir)) as db:
+        original = list(db.execute('SELECT * FROM claims'))
+        receipt = db.execute('SELECT * FROM receipts').fetchone()
+        assert receipt['disposition'] == status
+    complete(settings, clock, [url])
+
+    def respond(items, n):
+        if answer == 'success':
+            return _hours_answer(items)
+        if answer == 'empty':
+            return empty_answer(items, n)
+        bad = dict(field='hours', value={'hours': '06:00-18:00', 'scope': 'unspecified'}, quote='absent')
+        return _envelope({'items': [{'index': 0, 'claims': [bad]}]})
+
+    runner = model(respond)
+    report = collect(runner)['reconfirm']
+    assert report['approved_refreshed'] == report['approved_fetched'] == 1
+    assert diagnostic(settings, clock)['totals']['current_official'] == int(answer == 'success')
+    collect(runner)
+    assert len(runner.calls) == 1
+    with closing(store.connect(settings.data_dir)) as db:
+        assert list(db.execute('SELECT * FROM receipts')) == [receipt]
+        assert all(row in list(db.execute('SELECT * FROM claims')) for row in original)
+        assert len(store.read_claims(db)) == int(bool(original) or answer == 'success')
+        assert db.execute('SELECT count(*) FROM verified_observations').fetchone()[0] == int(
+            bool(original) and answer == 'success')
+
+
+def test_uncapped_batches_and_quota_across_phases(tmp_path, monkeypatch):
+    settings, clock, collect, urls, pages, fetched = workset(
+        tmp_path, monkeypatch, 241, source=lambda _: '운영시간 06:00-18:00. ' + 'Visitor information. ' * 9)
+    monkeypatch.setenv('HANSET_COLLECT_RECONFIRM_RUN_CAP', '1')
+    monkeypatch.setenv('HANSET_COLLECT_RECONFIRM_DAILY_BUDGET', '2')
+    limited = model(lambda *_: Response(429, b'{}'))
+    assert collect(limited)['reconfirm']['stop'] == 'quota'
+    assert len(limited.calls) == 1
+    clock.sleep(3601)
+    with closing(runtime.connect(settings.active_dir)) as ledger, ledger:
+        ledger.execute('DELETE FROM provider_health')
+    fetched.clear()
+    runner = model()
+    report = collect(runner)['reconfirm']
+    assert report['reconfirm_confirmed'] == report['cohort_size'] == 241
+    assert report['cohort_remaining'] == 0 and report['stop'] == 'empty'
+    assert len(fetched) == len(set(fetched)) == 241
+    assert max(map(len, runner.items)) <= 6
+
+
+def test_interruption_commits_and_resumes_after_lease(tmp_path, monkeypatch):
+    from hanset_active.db import connect
+
+    settings, clock, collect, urls, _, _ = workset(tmp_path, monkeypatch, 3)
+    connect(settings.active_dir / 'active.sqlite3').close()
+    complete(settings, clock, urls)
+    monkeypatch.setenv('HANSET_COLLECT_RECONFIRM_BATCH_SIZE', '1')
+
+    def interrupt(items, n):
+        if n == 2:
+            raise KeyboardInterrupt
+        return _hours_answer(items)
+
+    with pytest.raises(KeyboardInterrupt):
+        collect(model(interrupt))
+    assert diagnostic(settings, clock)['rules_backlog'] == {'reserved': 1, 'awaiting_model': 1}
+    clock.sleep(1801)
+    assert diagnostic(settings, clock)['rules_backlog'] == {'awaiting_model': 2}
+    with closing(store.connect(settings.data_dir)) as db:
+        assert db.execute("SELECT count(*) FROM reconfirm_attempts WHERE outcome='reserved'").fetchone()[0] == 1
+    assert collect(model())['reconfirm']['cohort_confirmed'] == 2
+    with closing(store.connect(settings.data_dir)) as db:
+        assert db.execute('SELECT count(*) FROM claim_reconciliations').fetchone()[0] == 3
+        assert db.execute("SELECT count(*) FROM reconfirm_attempts WHERE reason='interrupted'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize('mode', ['default', 'override', 'both', 'active', 'absent', 'invalid', 'midnight'])
+def test_scheduled_and_diagnose_resolve_same_promotion_policy(tmp_path, monkeypatch, mode):
+    from hanset_active.collect.policy_audit import diagnose
+
+    settings, clock, collect, url, _, _ = official(tmp_path, monkeypatch)
+    default = settings.data_dir / 'promotion_policy.json'
+    override = tmp_path / 'override.json'
+    monkeypatch.delenv('HANSET_COLLECT_PROMOTION_POLICY', raising=False)
+    if mode in ('override', 'both', 'invalid'):
+        default.rename(override)
+        monkeypatch.setenv('HANSET_COLLECT_PROMOTION_POLICY', str(override))
+        if mode == 'both':
+            default.write_text('{"schema_version":1,"approvals":[]}')
+        if mode == 'invalid':
+            override.write_text('{}')
+    elif mode == 'absent':
+        default.unlink()
+    elif mode == 'active':
+        default.rename(settings.active_dir / default.name)
+    elif mode == 'midnight':
+        data = json.loads(default.read_text())
+        data['approvals'][0]['approved_at'] = '2026-12-23'
+        default.write_text(json.dumps(data))
+        assert diagnose(settings, clock=clock, testing=True)['reason'] == 'promotion_policy_invalid'
+        clock.sleep(4 * 3600)
+    before = diagnose(settings, clock=clock, testing=True)
+    result = collect(model())
+    summary = result['reconfirm']
+    if mode == 'invalid':
+        assert result['promotion']['reason'] == before['reason'] == 'promotion_policy_invalid'
+        assert summary['approved_scheduled'] == 0
+    else:
+        expected = int(mode not in ('active', 'absent'))
+        assert summary['approved_total'] == before['policy']['approvals'] == expected
+        assert summary['approved_gaps'] == before['approved_evidence']['gaps'] == expected
+        assert summary['approved_scheduled'] == expected
+        assert summary['approved_blocked'] == before['policy']['blocked'] == 0
+        assert result['promotion'].get('warning') == before.get('warning')
+
+
+@pytest.mark.parametrize('mode', ['cooldown', 'quarantined', 'content', 'version', 'blocked', 'removed'])
+def test_approved_guarded_recovery(tmp_path, monkeypatch, mode):
+    from hanset_active.db import connect
+    from hanset_active.collect.web_extraction import page_text
+
+    settings, clock, collect, url, pages, fetched = official(tmp_path, monkeypatch)
+    if mode == 'removed':
+        with closing(connect(settings.active_dir / 'active.sqlite3')) as db, db:
+            db.execute("UPDATE venues SET state='closed'")
+    elif mode == 'blocked':
+        with closing(store.connect(settings.data_dir)) as db:
+            store.remember_web_target_block(db, url, 'blocked', status=403, final_url=url, clock=clock, testing=True)
+    else:
+        row = dict(requested_url=url, url=url, venue_id='v003', venue_key='key003',
+                   content_hash=store.digest(page_text(pages[url])))
+        with closing(runtime.connect(settings.active_dir)) as ledger:
+            for _ in range(1 if mode == 'cooldown' else 3):
+                runtime.retry_web(ledger, row, clock, 'model_grounding_rejected')
+        if mode == 'content':
+            pages[url] += 'New evidence.'
+        if mode == 'version':
+            monkeypatch.setattr(runtime, 'extractor_version', lambda: 'updated')
+    runner = model()
+    result = collect(runner)
+    assert fetched == ([] if mode in ('blocked', 'removed') else [url])
+    assert len(runner.calls) == int(mode in ('content', 'version'))
+    assert result['reconfirm']['approved_blocked'] == int(mode == 'removed')
+
+
+@pytest.mark.parametrize('mode', ['retired', 'legacy', 'review', 'redirect', 'missing_authorization'])
+def test_exact_binding_recovery(tmp_path, monkeypatch, mode):
+    from hanset_active.collect.web_grants import WebGrants
+    from hanset_active.fetcher import FetchResult
+
+    settings, clock, collect, url, pages, fetched = official(tmp_path, monkeypatch)
+    collect(Session(probe=Response(200, b'{"is_available":false}')))
+    clock.sleep(601)
+    with closing(runtime.connect(settings.active_dir)) as ledger, ledger:
+        ledger.execute('DELETE FROM provider_health')
+    with closing(store.connect(settings.data_dir)) as db, db:
+        if mode == 'retired':
+            WebGrants(db, 'default', complete=True, disabled=set(), testing=True).reconcile([])
+        else:
+            db.execute('UPDATE receipts SET binding_current=0')
+            if mode == 'legacy':
+                db.execute('UPDATE web_receipt_scopes SET binding_current=0')
+            if mode == 'missing_authorization':
+                db.execute('UPDATE receipts SET authorization_json=NULL')
+    if mode in ('review', 'redirect'):
+        with closing(runtime.connect(settings.active_dir)) as ledger:
+            runtime.retry_web(ledger, dict(requested_url=url, url=url, venue_id='v003', venue_key='key003'),
+                              clock, runtime.BINDING_CHANGED)
+    if mode == 'redirect':
+        monkeypatch.setattr('hanset_active.collect.service.Fetcher.fetch', lambda *_a, **_kw: FetchResult(
+            url + '/other', 'ok', status=200, content=f'<main>{pages[url]}</main>'.encode(), content_type='text/html'))
+    state = 'awaiting_model' if mode == 'retired' else (
+        'binding_revoked' if mode == 'missing_authorization' else 'binding_restore_pending')
+    assert diagnostic(settings, clock)['rules_backlog'] == {state: 1}
+    with closing(store.connect(settings.data_dir)) as db:
+        assert store.read_claims(db)[0]['binding_current'] == 0
+    result = collect(model())
+    restored = mode not in ('redirect', 'missing_authorization')
+    assert result['reconfirm']['bindings_restored'] == int(restored)
+    with closing(store.connect(settings.data_dir)) as db:
+        assert store.read_claims(db)[0]['binding_current'] == int(restored)
+    if restored:
+        collect(model())
+    assert diagnostic(settings, clock)['totals']['current_official'] == int(restored)
+
+
+def test_scheduled_approved_redirect_cannot_qualify(tmp_path, monkeypatch):
+    from hanset_active.fetcher import FetchResult
+
+    settings, clock, collect, url, pages, fetched = official(tmp_path, monkeypatch)
+
+    def redirect(_self, requested, **kwargs):
+        fetched.append(requested)
+        return FetchResult(requested + '/moved', 'ok', status=200, content_type='text/html',
+                           content=f'<main>{pages[url]}</main>'.encode())
+
+    monkeypatch.setattr('hanset_active.collect.service.Fetcher.fetch', redirect)
+    assert collect(model())['reconfirm']['approved_fetched'] == 1
+    assert fetched == [url]
+    result = diagnostic(settings, clock)
+    assert result['totals']['current_official'] == result['totals']['fact_candidates'] == 0
+
+
+def test_changed_version_is_extracted_without_confirming_history(tmp_path, monkeypatch):
+    from hanset_active.db import connect
+
+    settings, clock, collect, urls, pages, fetched = workset(tmp_path, monkeypatch)
+    connect(settings.active_dir / 'active.sqlite3').close()
+    complete(settings, clock, urls)
+    pages[urls[0]] += ' Changed information.'
+    report = collect(model())['reconfirm']
+    assert report['changed_content'] == report['cohort_remaining'] == 1
+    assert report['cohort_confirmed'] == 0 and fetched == urls
+    assert diagnostic(settings, clock)['rules_backlog'] == {'source_changed': 1}
+    with closing(store.connect(settings.data_dir)) as db:
+        claims = store.read_claims(db)
+        assert len({row['content_hash'] for row in claims}) == 2
+        assert {row['extraction_method']: row['model_confirmed'] for row in claims} == {'rules': False, 'model': True}

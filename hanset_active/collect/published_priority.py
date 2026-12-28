@@ -56,13 +56,13 @@ def load(settings, today, notes):
     return gaps
 
 
-def authorize(settings, today, gaps, authorization, venues, notes):
+def authorize(settings, today, gaps, authorization, venues, notes, *, resolved=None, now=None):
     """Revalidate approvals against all owners before narrowing execution."""
     if not gaps:
         return {}
     inventory = {'authorization': authorization, 'recorded_venues': venues}
     try:
-        _, approved, status = _sources(settings, inventory, gaps, today)
+        _, approved, status = _sources(settings, inventory, gaps, today, resolved=resolved, now=now)
     except _INPUT_ERRORS:
         approved, status = {}, 'invalid'
     if status == 'invalid':
@@ -85,3 +85,9 @@ def tier(row, gaps):
 def allowed(row, url, gaps):
     gap = gaps.get(identity(row))
     return gap is None or bool(gap.urls and _canonical(url) in gap.urls)
+
+
+def dispatch_jobs(jobs, gaps):
+    """Narrow the complete grant inventory to permitted Finder roots."""
+    return [job for job in jobs if identity(job) not in gaps or
+            (job['source_authorization'] and allowed(job, job['url'], gaps))]

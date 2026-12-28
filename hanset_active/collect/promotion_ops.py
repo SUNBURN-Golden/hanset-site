@@ -31,13 +31,13 @@ def automatic_policy(settings, *, today):
 
 
 def current_inventory(settings, *, now, testing=False, committed_snapshot=False,
-                      bounded=False, allow_missing=False):
+                      bounded=False, allow_missing=False, resolved=None):
     path = settings.active_dir / 'active.sqlite3'
     try:
         if path.is_symlink():
             raise ValueError
         assembled = assemble_targets(settings, now=now, testing=testing, include_watchlist=False,
-                                     committed_snapshot=committed_snapshot, bounded=bounded)
+                                     committed_snapshot=committed_snapshot, bounded=bounded, resolved=resolved)
         if assembled['targets_status'] != 'invalid':
             if assembled['db_status'] == 'ok':
                 return assembled
@@ -56,7 +56,7 @@ def assessment_inputs(inventory, *, testing):
             'testing': testing}
 
 
-def snapshot_assessment_inputs(db, inventory, *, clock, testing):
+def snapshot_assessment_inputs(db, inventory, *, clock, testing, work=None, reviews=()):
     """Apply current default grants to a private in-memory snapshot before reading claims."""
     if db is not None and db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='web_receipt_scopes'").fetchone():
@@ -66,7 +66,14 @@ def snapshot_assessment_inputs(db, inventory, *, clock, testing):
             jobs, _ = resolve_jobs(inventory['authorization'], search=None, db=None, clock=clock,
                                    testing=testing, lead_cache=grants.search_urls)
             eligible, _, _ = eligible_jobs(jobs, grant_scope=grants.scope, testing=testing)
-            grants.reconcile(eligible)
+            grants.reconcile(eligible, inventory, reviews)
+            if work is not None:
+                from .published_priority import dispatch_jobs
+                # Reuse saved leads without searching or granting first-party status.
+                gaps = inventory['published_gaps']
+                jobs = dispatch_jobs(eligible, gaps)
+                work.update(grants=grants, jobs=[{**job, 'dispatchable': True} for job in jobs
+                                                if job['dispatchable'] or identity(job) not in gaps])
         finally:
             db.execute('PRAGMA query_only=ON')
     return assessment_inputs(inventory, testing=testing)

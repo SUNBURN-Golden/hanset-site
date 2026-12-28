@@ -161,6 +161,22 @@ def assess(claims, existing, policy, *, now, authorization=None, venues=(), test
     if automatic:
         claims = [dict(claim) for claim in claims]
         revalidate_bindings(claims, authorization, testing=testing)
+    # Scheduled facts-only observations have no retained text. Use the same
+    # current approval and direct-evidence checks as the scheduled gap scan.
+    from .official_review import OfficialReview, audit_approvals, direct_evidence
+    reviewed = set()
+    if automatic and policy['approvals'] and any(not c.get('quote') for c in claims):
+        review = OfficialReview({'authorization': authorization, 'recorded_venues': venues},
+                                claims=claims, now=now)
+        _, reviewed = audit_approvals(policy['approvals'], review)
+
+    def official(item):
+        if not _official(item):
+            return False
+        if automatic and not item.get('quote'):
+            return item['requested_url'] in reviewed and direct_evidence(item, now)
+        return True
+
     independence = Independence(policy, targets=authorization or (), venues=venues, testing=testing)
     for raw in sorted(claims, key=lambda item: item['claim_id']):
         item = dict(raw)
@@ -233,7 +249,7 @@ def assess(claims, existing, policy, *, now, authorization=None, venues=(), test
                     counts['independent_pairs'] += int(rationale is not None)
                     counts['pairs_rejected'] += int(bool(vetoes))
                     counts['pair_vetoes'].update(vetoes)
-            official_ids = sorted(item['claim_id'] for item in eligible if _official(item))
+            official_ids = sorted(item['claim_id'] for item in eligible if official(item))
             if include_diagnostics:
                 counts['value_groups_assessed'] += 1
                 counts['value_groups_without_official_source'] += int(not official_ids)

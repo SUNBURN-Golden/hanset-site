@@ -186,7 +186,7 @@ def snapshot(settings, targets, watchlist, *, now):
 
 
 def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bounded=False,
-                     committed_snapshot=False):
+                     committed_snapshot=False, resolved=None):
     """One materialized authorization/evidence snapshot, closed before ranking/I/O.
 
     Planning may fall back to manual input on a DB failure. Change detection
@@ -267,7 +267,7 @@ def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bo
             for venue in venues
         ]
         restrictions = published_priority.authorize(settings, now.date(), published, authorization,
-                                                     recorded_venues, notes)
+                                                     recorded_venues, notes, resolved=resolved, now=now)
         # Keep held sources in reconciliation, but reserve plan slots for usable targets.
         ordered = [t for t in authorization
                    if (gap := restrictions.get(identity(t))) is None or gap.urls]

@@ -272,19 +272,44 @@ already completed URLs. This includes restored claims and omissions on
 receipts already processed by a model. Manual collection has no separate
 backlog phase.
 
-| Environment setting | Default | Unit |
-| --- | ---: | --- |
-| `HANSET_COLLECT_RECONFIRM_RUN_CAP` | 60 | Claim reservations per invocation |
-| `HANSET_COLLECT_RECONFIRM_DAILY_BUDGET` | 240 | Claim reservations across all invocations per KST calendar day |
-| `HANSET_COLLECT_RECONFIRM_BATCH_SIZE` | 6 | Documents per request, capped at six |
+The selected provider processes a finite snapshot in transactional batches.
+`HANSET_COLLECT_RECONFIRM_BATCH_SIZE` defaults to six and cannot exceed six.
+Zero or invalid batch size disables the pass. The old run and daily reservation
+settings are ignored. There is no claim or monetary budget. Model usage and
+costs still go to the usage ledger. Successful matches append reconciliations
+without inserting another claim. Each finalized attempt survives a timeout.
+An expired 30-minute reservation becomes `interrupted` on the next scheduled
+pass. Diagnosis evaluates expiry on private copies without releasing a lease.
 
-Zero or invalid settings disable the pass. Every reserved claim consumes
-one unit, even on failure or when several claims share a fragment. A crash
-leaves the charge intact. A subsequent pass marks expired 30-minute leases
-as `interrupted` and can reserve those claims again. The private
-`reconfirm_attempts` table stores references, timestamps and outcome codes.
+Scheduled startup resolves the reviewed policy once for the KST date using
+`automatic_policy()`. An explicit `HANSET_COLLECT_PROMOTION_POLICY` wins.
+Otherwise the only default is `settings.data_dir/promotion_policy.json`
+(typically `HANSET_IG_DIR`). A missing default allows ordinary collection.
+Invalid input reports a promotion error and grants no priority.
 
-Published identities take precedence. The collector matches exact venue ID
+Approved evidence gaps come first, including sources outside the Finder map.
+Only current unambiguous inventory jobs can run. Approval never creates a
+target or bypasses a published hold, refusal, cooldown or extraction quarantine.
+The scheduler first fetches missing pages and checks outstanding rules against
+the exact source. It reuses those fetches and grounded answers for extraction.
+A qualifying direct observation must have the same requested and final URL,
+a valid binding and grounding, and a nonfuture observation within 90 days.
+
+An approved completed page without direct evidence can be extracted again
+after 24 hours. Stale observations are due immediately. A successful empty
+refresh starts another 24-hour interval. The collector records this separately
+from evidence freshness. Only newly grounded results can add a claim or append
+a verified observation for the same deterministic claim. Original claim rows,
+receipts and confirmations remain available. Changed content or an updated
+extractor can clear the corresponding version hold under the usual retry rules.
+
+Default grants retired solely by a recorded inventory change can recover on
+an exact original authorization match in complete inventory. An uncertain
+retirement, inactive receipt or binding review needs a guarded destination
+check. Missing authorization, ambiguous or reassigned owners, removed roots
+and third-party listings cannot acquire first-party status through recovery.
+
+Within the remaining backlog, published identities take precedence. The collector matches exact venue ID
 and key pairs from the external `site_slug_map.json` against unique published
 slugs in `site/content/venues.json`. If no usable mapping exists, the run
 reports `mapping_unavailable` and continues. Within each group, admission
@@ -303,7 +328,10 @@ fetch and fragment results and still requires complete page coverage.
 
 Legacy multi-provider mode disables this phase with `single_provider_required`.
 A rate limit, exhausted balance or unavailable provider stops the phase
-without fallback. See [daily metrics](RUNBOOK.md#cron) for retry timing.
+without fallback. Quota and insufficient balance also stop further requests
+to that provider during ordinary extraction. Changed historical evidence
+stays quarantined. A new page version can be extracted independently from the
+same guarded fetch. See [daily metrics](RUNBOOK.md#cron) for retry timing.
 
 ### Information subpages and URL cooldowns
 

@@ -283,9 +283,30 @@ runs. Dates before metrics initialization are outside the report.
 The scheduled result includes a `reconfirm` summary with these four counters
 and a `stop` code. Confirmed, mismatched and all failed counts sum to
 attempted. Daily reports use completion time through the usual 23:30 KST
-cutoff. The shared budget charges at reservation time and resets at KST
-midnight. `run_cap` and `daily_budget` are normal phase stops. A reconciliation
-does not add to `claims_new`. Provider usage still comes from `model_usage`.
+cutoff. Historical daily lines remain valid. No run or daily reservation
+budget applies. A reconciliation does not add to `claims_new`. Provider usage
+and costs still come from `model_usage`.
+
+Read `stop=empty` as traversal of the selected workset. Other phase stops are
+`disabled`, `single_provider_required`, `quota`, `model_unavailable`,
+`active_body_cap` and `proxy_unavailable`. Daily and wide jobs retain the
+25-minute supervisor timeout. Exit 124 reports `collection_timeout` without
+a success stamp. A killed payload may have no final summary. Check the
+attempt ledger and `rules_backlog.reserved` before retrying. Finalized
+batches persist, and the next pass recovers expired 30-minute leases.
+
+For an authorized cycle, capture `collect policy audit --dry-run` and
+`collect policy diagnose --dry-run` immediately before and after collection.
+Compare `rules_backlog` and `rules_backlog_legacy` separately. The scheduled
+summary tracks the starting claim IDs privately. Compare `cohort_size`,
+`cohort_confirmed`, `cohort_remaining` and `incoming_unconfirmed`.
+Superseded claims leave the outstanding population without a confirmation.
+`selected` and `never_attempted` describe the initial workset. Check
+`bindings_restored`, `bindings_rejected`, the `approved_*` counts and
+`changed_destination`, `changed_content`, `changed_fragment` (per historical
+receipt and rules input). An increased immediate queue can reflect improved
+classification. Check current official evidence and provider costs separately.
+Collection does not publish candidates.
 
 | Outcome | Next opportunity |
 | --- | --- |
