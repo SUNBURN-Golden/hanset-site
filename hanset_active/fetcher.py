@@ -99,6 +99,7 @@ class Fetcher:
         self.settings=settings or Settings()
         self.public_scope=public_scope
         self.discover_links = False
+        self.dispatch_guard = None
         if egress is None:
             proxy = configured({'HANSET_WEB_PROXY': proxy})
             egress = Egress(mode='proxy', proxy=proxy) if proxy else Egress()
@@ -187,6 +188,8 @@ class Fetcher:
             return
         with self._guard:
             delay = self.host_policy.delay(url, self._delay.get(hostname(url), 0))
+        if self.dispatch_guard and not self.dispatch_guard(delay):
+            return 'cap_reached'
         self.clock.sleep(delay)
         with self._guard:
             self.host_policy.dispatch(url)
@@ -230,7 +233,8 @@ class Fetcher:
                 cap=self.settings.aux_cap if kind!='body' else self.settings.body_cap
                 if self.policy.use_daily_budgets and not consume_budget(self.db,'aux' if kind!='body' else 'bodies',cap,self.clock):
                     return None,b'', 'cap_reached', None
-            self._wait(url)
+            if reason := self._wait(url):
+                return None, b'', reason, None
             status=None
             body=b''
             response=None

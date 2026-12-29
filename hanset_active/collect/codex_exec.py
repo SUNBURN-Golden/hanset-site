@@ -1,9 +1,10 @@
-"""Non-interactive Codex extraction with detached Linux process supervision."""
+"""Non-interactive Codex completions with detached Linux process supervision."""
 import ctypes
 import fcntl
 import json
 import logging
 import os
+import re
 import select
 import selectors
 import shutil
@@ -21,11 +22,12 @@ from pathlib import Path
 
 from ..config import REPO_ROOT
 from ..util.timeutil import kst_now
-from . import CollectError, codex_profile, private_io, runtime
+from . import CollectError, ModelInvalid, codex_profile, private_io, runtime
 from .config import outside
 
 CLI = Path('/home/box/.local/bin/codex')
-MODEL = 'sol62-high'
+MODEL = codex_profile.LEGACY.model
+ASTRA_SECONDS = 120
 LOCK_SECONDS = 5
 RUN_SECONDS = 90
 TERM_SECONDS = 2
@@ -119,7 +121,22 @@ def _receive(reader):
     return json.loads(line)
 
 
-def decode_events(data, status=0):
+def _limit_reason(event):
+    """Classify CLI diagnostics only, never the model text or a source document."""
+    kind = event.get('type')
+    error = event.get('error') if kind == 'turn.failed' else event.get('item') if kind == 'item.completed' else event
+    if not isinstance(error, dict) or (kind != 'turn.failed' and error.get('type') != 'error'):
+        return None
+    detail = ' '.join(str(error.get(key, '')) for key in ('code', 'type', 'status', 'message')).lower()
+    detail = detail.replace('_', ' ').replace('-', ' ')
+    if any(s in detail for s in ('quota', 'usage limit', 'usage exhausted', 'out of credits',
+                                 'insufficient credits', 'insufficient balance', 'billing hard limit')):
+        return 'model_insufficient_balance'
+    if 'rate limit' in detail or 'too many requests' in detail or re.search(r'\b429\b', detail):
+        return 'model_rate_limited'
+
+
+def decode_events(data, status=0, *, astra=False):
     """Return eligible answer text, allowlisted usage, and the transport outcome."""
     phase = 'new'
     thread_id = turn_id = None
@@ -131,6 +148,9 @@ def decode_events(data, status=0):
         try:
             event = json.loads(line)
             kind = event['type']
+            if astra and (limit := _limit_reason(event)):
+                failure = limit
+                rejected = True
             # Keep tracking the original turn even when the answer is ineligible.
             if kind == 'thread.started':
                 if phase != 'new':
@@ -171,11 +191,15 @@ def decode_events(data, status=0):
             if rejected:
                 continue
             if kind == 'item.completed' and event['item']['type'] == 'error':
-                # CLI 0.169.1 uses this item for both notices and model reroutes.
+                # The CLI uses this item for both notices and model reroutes.
                 message = event['item']['message']
                 if not isinstance(message, str):
                     raise ValueError
-                rejected = message.startswith('model rerouted:')
+                if astra:
+                    notice = message.lower()
+                    rejected = any(word in notice for word in ('rerout', 'model', 'effort', 'reasoning', 'gpt-'))
+                else:
+                    rejected = message.startswith('model rerouted:')
                 continue
             if item_event and phase == 'turn':
                 item = event['item']
@@ -279,21 +303,22 @@ def _run(control, command, cwd, env, prompt, timeout):
             _reap(process)
 
 
-def _dispatch(control, reader, db, executable, verify, timeout, work_root, auth_home, auth, attempt_fd):
+def _dispatch(control, reader, db, executable, verify, timeout, work_root, auth_home, auth, attempt_fd, pin):
     run = partial(_run, control)
-    if verify:
+    decode = partial(decode_events, astra=pin == codex_profile.ASTRA)
+    if verify or pin == codex_profile.ASTRA:
         check = work_root / 'check'
         check.mkdir(mode=0o700)
         try:
-            if not codex_profile.verify(executable, check, run, decode_events):
+            if not codex_profile.verify(executable, check, run, decode, pin):
                 raise CollectError('model_unavailable')
         except CollectError:
             raise CollectError('model_unavailable') from None
 
     launch = work_root / 'launch'
     launch.mkdir(mode=0o700)
-    command = codex_profile.profile(executable, launch) + ['-']
-    env = codex_profile.environment(launch, auth_home, auth)
+    command = codex_profile.profile(executable, launch, pin) + ['-']
+    env = codex_profile.environment(launch, auth_home, auth, pin)
     _send(control, {'ready': True})
     request = _receive(reader)
     prompt = (request['instruction'] + '\n\n' + request['content']).encode()
@@ -306,15 +331,16 @@ def _dispatch(control, reader, db, executable, verify, timeout, work_root, auth_
         except BrokenPipeError:
             pass  # The supervisor still owns the inference lock.
 
-    attempt = runtime.dispatched_at(db, 'codex', MODEL, 'completion', request['at'],
+    attempt = runtime.dispatched_at(db, 'codex', pin.model, 'completion', request['at'],
                                     request['chars'], estimated_output_tokens=request['estimated_output_tokens'],
                                     on_insert=notify_reaper)
     usage = {}
+    ack = {}
     outcome = 'model_interrupted'
     try:
         _send(control, {'attempt': attempt})
         try:
-            text, usage, reason = decode_events(*run(command, launch / 'work', env, prompt, timeout))
+            text, usage, reason = decode(*run(command, launch / 'work', env, prompt, timeout))
         except CollectError as error:
             reason = error.reason
         runtime.record_codex_usage(db, attempt, **usage)
@@ -326,14 +352,19 @@ def _dispatch(control, reader, db, executable, verify, timeout, work_root, auth_
             result['text'] = text
         _send(control, result)
         control.settimeout(ACK_SECONDS)
-        ack = _receive(reader)['outcome']
-        if reason is None and (ack == 'ok' or ack in _OUTCOMES):
-            outcome = ack
+        ack = _receive(reader)
+        if reason is None and (ack['outcome'] == 'ok' or ack['outcome'] in _OUTCOMES):
+            outcome = ack['outcome']
     finally:
-        runtime.finish_codex(db, attempt, outcome)
+        if pin == codex_profile.ASTRA:
+            runtime.finished(db, attempt, outcome, **usage, channel=request['channel'],
+                             split_child=request['split_child'], invalid_reason=ack.get('invalid_reason'),
+                             isolated_items=ack.get('isolated_items', 0))
+        else:
+            runtime.finish_codex(db, attempt, outcome)
 
 
-def _supervise(control_fd, lock_fd, attempt_fd, work_root, directory, executable, verify, timeout):
+def _supervise(control_fd, lock_fd, attempt_fd, work_root, directory, executable, verify, timeout, model):
     lock_fd, attempt_fd = int(lock_fd), int(attempt_fd)
     auth_home = Path(os.environ['CODEX_HOME'])
     auth = {key: os.environ[key] for key in codex_profile.AUTH_ENV if key in os.environ}
@@ -343,8 +374,9 @@ def _supervise(control_fd, lock_fd, attempt_fd, work_root, directory, executable
             try:
                 _become_subreaper()
                 with closing(runtime.connect(directory)) as db:
+                    pin = {p.model: p for p in (codex_profile.LEGACY, codex_profile.ASTRA)}[model]
                     _dispatch(control, reader, db, Path(executable), verify == '1',
-                              float(timeout), Path(work_root), auth_home, auth, attempt_fd)
+                              float(timeout), Path(work_root), auth_home, auth, attempt_fd, pin)
                     # The CLI tree is gone and the outcome is durable. Unlock
                     # both copies of the shared descriptor before draining JSONL.
                     fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -365,7 +397,7 @@ def _supervise(control_fd, lock_fd, attempt_fd, work_root, directory, executable
             os.close(lock_fd)
 
 
-def _reaper(control_fd, lock_path, directory, executable, verify, timeout):
+def _reaper(control_fd, lock_path, directory, executable, verify, timeout, model):
     os.umask(0o077)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM, 0, fileno=int(control_fd)) as control:
         try:
@@ -382,7 +414,7 @@ def _reaper(control_fd, lock_path, directory, executable, verify, timeout):
                         with os.fdopen(read_fd, 'rb') as receipt, os.fdopen(write_fd, 'wb') as notification:
                             # Both holders share the flock through process cleanup.
                             supervisor = _spawn('_supervise', control_fd, lock_fd, write_fd, work_root,
-                                                directory, executable, verify, timeout,
+                                                directory, executable, verify, timeout, model,
                                                 pass_fds=(control.fileno(), lock_fd, write_fd), process_group=0)
                             notification.close()
                             control.close()
@@ -429,9 +461,13 @@ class CodexExec:
         self.verify = verify
         self.timeout = timeout
 
-    def complete(self, state, content, instruction, estimated_output_tokens, validate):
+    def complete(self, state, content, instruction, estimated_output_tokens, validate, *,
+                 astra=False, channel=None, split_child=False):
         if not available(self.executable):
             raise CollectError('missing_credentials')
+        model = codex_profile.ASTRA.model if astra else MODEL
+        timeout = ASTRA_SECONDS if astra else self.timeout
+        verify = astra or self.verify
         chars = len(content) + len(instruction)
         reaper = None
         try:
@@ -443,17 +479,18 @@ class CodexExec:
             control, child = socket.socketpair()
             with control, child, control.makefile('rb') as reader:
                 reaper = _spawn('_reaper', child.fileno(), lock_path, state.active_dir, self.executable,
-                                int(self.verify), self.timeout, env=env, pass_fds=(child.fileno(),),
+                                int(verify), timeout, model, env=env, pass_fds=(child.fileno(),),
                                 start_new_session=True)
                 child.close()
-                control.settimeout(LOCK_SECONDS + (20 if self.verify else 2))
+                control.settimeout(LOCK_SECONDS + (20 if verify else 2))
                 ready = _receive(reader)
                 if ready.get('ready') is not True:
                     raise CollectError(ready['reason'])
                 _send(control, {'at': kst_now(state.clock).isoformat(), 'chars': chars,
                                 'estimated_output_tokens': estimated_output_tokens,
-                                'content': content, 'instruction': instruction})
-                control.settimeout(self.timeout + TERM_SECONDS + ACK_SECONDS)
+                                'content': content, 'instruction': instruction,
+                                'channel': channel, 'split_child': split_child})
+                control.settimeout(timeout + TERM_SECONDS + ACK_SECONDS)
                 started = _receive(reader)
                 if 'attempt' not in started:
                     raise CollectError(started['reason'])
@@ -463,17 +500,24 @@ class CodexExec:
                 state.reconcile_output(estimated_output_tokens, result['usage'].get('completion'))
                 outcome = result.get('reason', 'ok')
                 answer = None
+                invalid = None
+                metrics = {}
                 if outcome == 'ok':
                     try:
                         answer = validate(result['text'])
                     except CollectError as error:
                         outcome = error.reason
+                        if astra and isinstance(error, ModelInvalid):
+                            invalid = error
+                            metrics['invalid_reason'] = error.detail
+                            if error.partial is not None:
+                                metrics['isolated_items'] = error.partial.count(None)
                 control.settimeout(ACK_SECONDS)
-                _send(control, {'outcome': outcome})
+                _send(control, {'outcome': outcome, **metrics})
                 if _receive(reader).get('finished') is not True:
                     raise CollectError('model_unavailable')
                 if outcome != 'ok':
-                    raise CollectError(outcome)
+                    raise invalid or CollectError(outcome)
                 return answer
         except TimeoutError:
             raise CollectError('model_timeout') from None

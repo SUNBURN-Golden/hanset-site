@@ -250,7 +250,33 @@ zero recorded items. A nullable field is `null` when evidence is unavailable.
 | `promotion` | `policy_status` is `promotion_policy_absent` for a missing default, `promotion_policy_invalid` for an unreadable or invalid registry or missing override, and `ok` for a valid registry. `approved_url_count` counts distinct canonical URLs in validated approvals (zero for absent or empty, `null` for invalid). This count alone establishes no claim authorization. Invalid policy grants no approvals in the diagnostic assessment. |
 | `publish_deploy` | `last_auto_publish_result` is the latest known `deployed`, `no_change`, `failed` or observed `pending`. `last_auto_publish_at` is the KST event time. For `pending` it records when waiting was observed. Upload start time is unknown. A terminal outcome may predate the reporting day. Receipts must be completed and recorded before cutoff. |
 | `publish_deploy` | `last_successful_release_id` and `release_source` require a validated upload pointer (`last_uploaded`) or verified deployment pointer and manifest (`managed_release`). `site_output_changed` compares confirmed file names and bytes with the immediately preceding KST date, independent of release ID and append order. |
-| `model_usage` | `deepseek_calls` counts DeepSeek dispatches including balance probes. `quota_stops` counts DeepSeek and GLM insufficient-balance and rate-limit outcomes by dispatch time. Cached holds that prevent dispatch leave no usage row and cannot be counted. |
+| `model_usage` | `deepseek_calls` counts DeepSeek dispatches including balance probes. `quota_stops` counts DeepSeek, GLM and Codex insufficient-balance and rate-limit outcomes by dispatch time. Cached holds that prevent dispatch leave no usage row and cannot be counted. |
+
+For temporary Codex-only collection, set `HANSET_COLLECT_MODEL_ONLY=codex`
+in the private collector environment. Restore the previous value to roll back.
+Ranking, extraction, reconfirmation and Instagram summaries use only
+`/home/box/.local/bin/codex` version `0.180.0` exactly, with `gpt-6.3-astra` and `xhigh`.
+Each launch must pass the tool-free loopback check. A missing or disabled CLI,
+failed check or timeout stops model dispatch. Frozen plans retain their original
+model. Check `collect health --json` for `model_only=codex` and the Astra-only
+`latest_100`. Usage rows have `provider=codex` and `model=gpt-6.3-astra-xhigh`.
+Daily Codex totals include historical `sol62-high` rows.
+
+Calls run serially with a 120-second inference timeout. New work stops after
+24 calls or 18 minutes per run, including web preparation and crawling.
+If a mandatory news-host wait would reach the deadline, the fetcher defers
+the request through the existing `active_body_cap` stop. A `partial` result,
+including `model_budget_exhausted`, spends the scheduled attempt without a
+success stamp or publication handoff. Unfinished pages remain eligible for
+the next run. Buffered pages use the extraction retry queue and may retain
+rules-only evidence. Reconfirmation stops reserving claims and failed
+Instagram batches stay in the inbox.
+Provider usage and rate limits stop the run and hold Codex for six hours.
+
+Before extraction, Astra checks how many batches the page needs on its own.
+Pages requiring more than six stay pending with `model_input_limit` and use
+no extraction calls. Other URLs can proceed. A later run can extract the page
+if it shrinks or the operator switches back to the previous mode.
 
 After selecting GLM, run `python3 -m hanset_active collect health --json`
 with the same environment as the scheduled collector. Check that `model_only`
@@ -288,7 +314,7 @@ budget applies. A reconciliation does not add to `claims_new`. Provider usage
 and costs still come from `model_usage`.
 
 Read `stop=empty` as traversal of the selected workset. Other phase stops are
-`disabled`, `single_provider_required`, `quota`, `model_unavailable`,
+`disabled`, `single_provider_required`, `quota`, `model_unavailable`, `model_budget_exhausted`,
 `active_body_cap` and `proxy_unavailable`. Daily and wide jobs retain the
 25-minute supervisor timeout. Exit 124 reports `collection_timeout` without
 a success stamp. A killed payload may have no final summary. Check the

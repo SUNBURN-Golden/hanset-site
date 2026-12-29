@@ -22,7 +22,7 @@ from .web_extraction import batches_fit, fragments, page_text
 
 PRIORITY = {'price_day_pass', 'hours', 'closures', 'tattoo_policy', 'foreigner_policy', 'drop_in_available'}
 STOPS = {'disabled', 'single_provider_required', 'empty', 'quota',
-         'model_unavailable', 'active_body_cap', 'proxy_unavailable'}
+         'model_unavailable', 'model_budget_exhausted', 'active_body_cap', 'proxy_unavailable'}
 PROGRESS = {'selected', 'never_attempted', 'changed_destination', 'changed_content', 'changed_fragment',
             'approved_total', 'approved_blocked', 'approved_gaps', 'approved_due', 'approved_scheduled',
             'approved_fetched', 'approved_refreshed', 'approved_deferred', 'bindings_restored',
@@ -284,6 +284,9 @@ def run(db, ledger, grants, targets, jobs, waiting, directory, clock, router, fe
     store.expire_reconfirm(db, kst_now(clock))
 
     def finish(stop):
+        # Keep the existing retryable model_unavailable claim outcome in the ledger.
+        if stop == 'model_unavailable' and router.dispatch_stop() == 'model_budget_exhausted':
+            stop = 'model_budget_exhausted'
         summary['reserved'] = db.execute(
             "SELECT count(*) FROM reconfirm_attempts WHERE outcome='reserved'").fetchone()[0]
         return {**summary, **store.reconfirm_counts(db, run_id=run_id), 'stop': stop}
@@ -311,6 +314,8 @@ def run(db, ledger, grants, targets, jobs, waiting, directory, clock, router, fe
     evidence = {}
     bulk = False
     while True:
+        if router.dispatch_stop():
+            return finish('quota' if provider in router.quota else 'model_unavailable')
         reserved = store.reserve_reconfirm(db, queue, run_id, kst_now(clock), size)
         if not reserved:
             if bulk:
@@ -333,6 +338,9 @@ def run(db, ledger, grants, targets, jobs, waiting, directory, clock, router, fe
                 page = fetch(claim['requested_url'], claim['job'])
                 if page:
                     stop = page.get('stop')
+                    if stop == 'model_unavailable':
+                        pending.append((attempt, claim, None, None))
+                        continue
                 evidence[rid] = recover(claim, page, summary)
             documents, reason = evidence[rid]
             doc = locate(claim, documents)
