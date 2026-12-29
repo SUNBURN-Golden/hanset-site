@@ -285,15 +285,18 @@ class Scheduled:
 
         result = run_web(with_settings(settings, model=configured_model()), clock=clock,
                          admission=guard, testing=self.testing, collector_lock_held=collector_lock_held)
+        if result.get('state') == 'partial' and result.get('reason') == 'model_budget_exhausted':
+            # A planned stop completes only this slot. Failed detection can leave no export.
+            publishes = name == 'wide_collect' or self.publishes_daily(name)
+            if not publishes or result.get('changes', {}).get('reason') in ('ok', 'no_events'):
+                result = {**result, 'success': True}
         print(json.dumps(public_result(result), ensure_ascii=False))
-        # A planned stop leaves retryable work and a normal change export for this slot.
-        complete = (result.get('success') is True or result.get('state') == 'no_targets'
-                    or (result.get('state') == 'partial' and result.get('reason') == 'model_budget_exhausted'))
+        complete = result.get('success') is True or result.get('state') == 'no_targets'
         if complete and (name == 'wide_collect' or self.publishes_daily(name)):
             changes = result['changes']
+            export = {'reason': 'no_events'} if changes['reason'] == 'no_events' else changes['export']
             if changes['reason'] not in ('ok', 'no_events') or changes.get('recovery_reason'):
                 return False
-            export = {'reason': 'no_events'} if changes['reason'] == 'no_events' else changes['export']
             request = self.outbox.prepare(settings.data_dir, export, slot, job=name)
             path = self.checkpoint if name == 'wide_collect' else self.daily_checkpoint
             replace(path, json_bytes({'slot': slot.isoformat(), 'request': request,

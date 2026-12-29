@@ -5,13 +5,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from hanset_active.collect.codex_profile import ASTRA
 from hanset_active.config import REPO_ROOT, load_profile
 from hanset_active.crawl_policy import NAVER_DOMAINS, is_korean_news
 from hanset_active.util import followups
 from hanset_active.util.urls import is_collect_denied, is_denied, is_excluded, registrable_domain
 
 from . import CollectError
-from .codex_profile import ASTRA
 
 DEEPSEEK_MODELS = frozenset({'deepseek-flash', 'deepseek-v4-pro'})
 QWEN_MODEL = 'qwen4-max-preview'
