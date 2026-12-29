@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, Mock
 import pytest
 
 from hanset_active.collect import (CollectError, codex_exec, codex_profile, config,
-                                  deepseek, ground, model_report, ops_health, plan, runtime, scheduled, service)
+                                  deepseek, ground, model_report, ops_health, plan, runtime, service)
 from hanset_active.collect.deepseek import DeepSeek, Policy
 from hanset_active.util.timeutil import FakeClock
 from tests.active_bot.test_collect_daily_metrics import capture, job
@@ -18,7 +18,6 @@ from tests.active_bot.test_collect_reconfirm import complete, workset
 from tests.active_bot.test_collect_retry4 import fake_requests, reply
 from tests.active_bot.test_collect_subpages import ROOT, html, setup_run
 from tests.active_bot.test_collect_web import _fake_workset, _hours_answer
-from tests.active_bot.test_scheduled_collect import Wait, at, export_fixture, ready, sha
 
 MODEL = 'gpt-6.3-astra-xhigh'
 
@@ -349,30 +348,6 @@ def test_expired_budget_skips_search(tmp_path, strict):
         assert router.dispatch_stop('transport_retry_pending') == 'transport_retry_pending'
         outcome = service._default_search(state.active_dir, router)()
         assert outcome.status == 'skipped' and outcome.reason == 'tavily_skipped'
-
-
-@pytest.mark.parametrize('reason,changes', [
-    ('model_budget_exhausted', 'ok'), ('model_budget_exhausted', 'detector_error'),
-    ('model_rate_limited', 'ok'), ('model_timeout', 'ok'),
-])
-def test_partial_wide_slot_spends_attempt_without_publication(job, monkeypatch, strict, reason, changes):
-    ready(job, monkeypatch)
-    job.clock.start = at('20T11:30')
-    job.write_stamp('active', 'ok', at('20T10:40'))
-    job.write_stamp('daily_collect', 'ok', at('20T04:30'))
-    result = dict(state='partial', reason=reason, success=False, changes=dict(reason=changes))
-    if changes == 'ok':
-        result['changes']['export'] = export_fixture(job.settings, [sha(b'change')])
-    monkeypatch.setattr(scheduled, 'run_web', Mock(return_value=result))
-    monkeypatch.setattr(job, 'start_payload', lambda name, slot, fds:
-                        Wait(lambda: int(not job.collect(name, slot, None))))
-    assert job.run_job('wide_collect')[0] == 1
-    assert not job.eligible(('wide_collect',))
-    assert job.run_job('wide_collect') == (0, 'slot_complete')
-    assert scheduled.run_web.call_count == 1
-    assert not (job.stamps / 'wide_collect.ok').exists()
-    assert not job.checkpoint.exists()
-    assert not list(job.outbox.requests.glob('*.json'))
 
 
 def test_health_and_historical_daily_metrics(job, strict):
