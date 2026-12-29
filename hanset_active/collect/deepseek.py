@@ -415,14 +415,14 @@ class DeepSeek:
         runtime.remember_health(db, 'glm', self.state.clock, 'healthy')
         return result
 
-    def dispatch_stop(self, prior_failure=None):
-        """Stop new work without masking an earlier failure as a planned checkpoint."""
+    def dispatch_stop(self, prior_failure=None, *, delay=0):
+        """Check admission after any mandatory wait, preserving earlier failures."""
         if model_only() != 'codex':
             return None
         if self._astra_stop:
             return self._astra_stop
         if (self._astra_calls >= ASTRA_MAX_CALLS
-                or self.state.clock.monotonic() - self._started >= ASTRA_DISPATCH_SECONDS):
+                or self.state.clock.monotonic() - self._started + delay >= ASTRA_DISPATCH_SECONDS):
             return prior_failure or 'model_budget_exhausted'
 
     def _ask_astra(self, db, batch):

@@ -18,12 +18,26 @@ from .store import (FULL_HASH_VERSION, digest, read_claims, record,
 from .web_grants import record_receipt_scope
 
 _SENTENCE_END = re.compile(r'\n|[.!?。](?=\s|[가-힣])')
+ASTRA_PAGE_BATCHES = 6
 
 
 def page_text(text):
     # Newlines occupy one offset, just like spaces in the normalized hash input.
     clean = redact(unicodedata.normalize('NFKC', text))
     return '\n'.join(line for raw in clean.splitlines() if (line := ' '.join(raw.split())))
+
+
+def _check_astra_page(documents):
+    # Count batches for the page alone before sending any fragment.
+    batch = []
+    batches = 1
+    for doc in documents:
+        if batch and not batches_fit(payload_items(batch + [doc])):
+            batches += 1
+            if batches > ASTRA_PAGE_BATCHES:
+                raise CollectError('model_input_limit')
+            batch.clear()
+        batch.append(doc)
 
 
 def fragments(text):
@@ -207,6 +221,8 @@ class WebExtraction:
         runtime.retry_web(self.ledger, row, self.state.clock, 'pending_extraction')
         try:
             documents = list(fragments(layout))
+            if model_only() == 'codex':
+                _check_astra_page(documents)
         except CollectError as error:
             self._pending(row, error.reason)
             return

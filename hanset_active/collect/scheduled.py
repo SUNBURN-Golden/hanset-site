@@ -285,11 +285,6 @@ class Scheduled:
 
         result = run_web(with_settings(settings, model=configured_model()), clock=clock,
                          admission=guard, testing=self.testing, collector_lock_held=collector_lock_held)
-        if result.get('state') == 'partial' and result.get('reason') == 'model_budget_exhausted':
-            # A planned stop completes only this slot. Failed detection can leave no export.
-            publishes = name == 'wide_collect' or self.publishes_daily(name)
-            if not publishes or result.get('changes', {}).get('reason') in ('ok', 'no_events'):
-                result = {**result, 'success': True}
         print(json.dumps(public_result(result), ensure_ascii=False))
         complete = result.get('success') is True or result.get('state') == 'no_targets'
         if complete and (name == 'wide_collect' or self.publishes_daily(name)):

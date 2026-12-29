@@ -264,12 +264,19 @@ Daily Codex totals include historical `sol62-high` rows.
 
 Calls run serially with a 120-second inference timeout. New work stops after
 24 calls or 18 minutes per run, including web preparation and crawling.
-The web result stays `partial` on `model_budget_exhausted`. The scheduler
-accounts for the slot and passes completed changes through the usual publication
-checks. Unfinished pages remain eligible for the next run. Buffered pages use
-the extraction retry queue and may retain rules-only evidence. Reconfirmation
-stops reserving claims and failed Instagram batches stay in the inbox.
+If a mandatory news-host wait would reach the deadline, the fetcher defers
+the request through the existing `active_body_cap` stop. A `partial` result,
+including `model_budget_exhausted`, spends the scheduled attempt without a
+success stamp or publication handoff. Unfinished pages remain eligible for
+the next run. Buffered pages use the extraction retry queue and may retain
+rules-only evidence. Reconfirmation stops reserving claims and failed
+Instagram batches stay in the inbox.
 Provider usage and rate limits stop the run and hold Codex for six hours.
+
+Before extraction, Astra checks how many batches the page needs on its own.
+Pages requiring more than six stay pending with `model_input_limit` and use
+no extraction calls. Other URLs can proceed. A later run can extract the page
+if it shrinks or the operator switches back to the previous mode.
 
 After selecting GLM, run `python3 -m hanset_active collect health --json`
 with the same environment as the scheduled collector. Check that `model_only`

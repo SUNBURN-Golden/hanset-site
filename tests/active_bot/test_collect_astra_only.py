@@ -15,6 +15,8 @@ from tests.active_bot.test_collect_deepseek import _state
 from tests.active_bot.test_collect_ingest import _batch, _clock, _settings, _watch
 from tests.active_bot.test_collect_plan import env, venue
 from tests.active_bot.test_collect_reconfirm import complete, workset
+from tests.active_bot.test_collect_retry4 import fake_requests, reply
+from tests.active_bot.test_collect_subpages import ROOT, html, setup_run
 from tests.active_bot.test_collect_web import _fake_workset, _hours_answer
 from tests.active_bot.test_scheduled_collect import Wait, at, export_fixture, ready, sha
 
@@ -276,6 +278,50 @@ def test_web_stops_fetching_and_resumes(tmp_path, monkeypatch, calls):
     assert sorted(fetched) == urls and len(calls) == 2
 
 
+def test_oversized_page_spends_no_calls_and_next_url_completes(tmp_path, monkeypatch, calls):
+    settings, path, urls, pages, fetched = _fake_workset(tmp_path, monkeypatch, 2, distinct=False)
+    clock = FakeClock()
+    # Five full fragments fit per batch by encoded size, despite the six-item limit.
+    fragment = 'info ' * 800
+    pages[urls[0]] = fragment * 31
+    result = service.run_web(settings, clock=clock, testing=True, targets_path=path)
+    assert fetched == urls and result['reason'] == 'model_input_limit'
+    assert result['counts']['committed'] == result['counts']['pending'] == len(calls) == 1
+    with closing(runtime.connect(settings.active_dir)) as db:
+        assert db.execute('SELECT requested_url,reason FROM extraction_retries').fetchall() == [
+            (urls[0], 'model_input_limit')]
+        assert db.execute('SELECT requested_url FROM web_completions').fetchall() == [(urls[1],)]
+
+    pages[urls[0]] = fragment * 30
+    retry = service.run_web(settings, clock=clock, testing=True, targets_path=path)
+    assert retry['success'] and fetched == urls + [urls[0]] and len(calls) == 7
+
+
+def test_crawl_delay_defers_body_until_a_run_can_wait_in_full(tmp_path, monkeypatch, calls):
+    settings, path = setup_run(tmp_path, monkeypatch)
+    clock = FakeClock()
+    fetch = service.Fetcher.fetch
+    elapsed = deepseek.ASTRA_DISPATCH_SECONDS - 1
+
+    def late_fetch(*args, **kwargs):
+        clock.sleep(elapsed)
+        return fetch(*args, **kwargs)
+
+    monkeypatch.setattr('hanset_active.fetcher.is_korean_news', lambda url: True)
+    requests = fake_requests(monkeypatch, settings.active_dir, {
+        ROOT + '/robots.txt': reply(body=b'User-agent: *\nCrawl-delay: 600\n'),
+        ROOT: reply(body=html()),
+    }.__getitem__)
+    with monkeypatch.context() as patch:
+        patch.setattr(service.Fetcher, 'fetch', late_fetch)
+        result = service.run_web(settings, clock=clock, testing=True, targets_path=path)
+    assert result['state'] == 'partial' and result['reason'] == 'active_body_cap'
+    assert requests == [ROOT + '/robots.txt'] and clock.elapsed == elapsed and not calls
+    retry = service.run_web(settings, clock=clock, testing=True, targets_path=path)
+    assert retry['success'] and len(calls) == 1
+    assert requests == [ROOT + '/robots.txt', ROOT] and clock.elapsed == elapsed + 600
+
+
 def test_elapsed_budget_defers_buffered_pages(tmp_path, monkeypatch, calls):
     settings, path, urls, _, _ = _fake_workset(tmp_path, monkeypatch, 2)
     clock = FakeClock()
@@ -305,11 +351,11 @@ def test_expired_budget_skips_search(tmp_path, strict):
         assert outcome.status == 'skipped' and outcome.reason == 'tavily_skipped'
 
 
-@pytest.mark.parametrize('reason,changes,expected', [
-    ('model_budget_exhausted', 'ok', True), ('model_budget_exhausted', 'detector_error', False),
-    ('model_rate_limited', 'ok', False), ('model_timeout', 'ok', False),
+@pytest.mark.parametrize('reason,changes', [
+    ('model_budget_exhausted', 'ok'), ('model_budget_exhausted', 'detector_error'),
+    ('model_rate_limited', 'ok'), ('model_timeout', 'ok'),
 ])
-def test_wide_slot_and_publication_handoff(job, monkeypatch, strict, reason, changes, expected):
+def test_partial_wide_slot_spends_attempt_without_publication(job, monkeypatch, strict, reason, changes):
     ready(job, monkeypatch)
     job.clock.start = at('20T11:30')
     job.write_stamp('active', 'ok', at('20T10:40'))
@@ -320,12 +366,13 @@ def test_wide_slot_and_publication_handoff(job, monkeypatch, strict, reason, cha
     monkeypatch.setattr(scheduled, 'run_web', Mock(return_value=result))
     monkeypatch.setattr(job, 'start_payload', lambda name, slot, fds:
                         Wait(lambda: int(not job.collect(name, slot, None))))
-    assert job.run_job('wide_collect')[0] == (0 if expected else 1)
+    assert job.run_job('wide_collect')[0] == 1
     assert not job.eligible(('wide_collect',))
     assert job.run_job('wide_collect') == (0, 'slot_complete')
     assert scheduled.run_web.call_count == 1
-    assert (job.stamps / 'wide_collect.ok').exists() == expected
-    assert len(list(job.outbox.requests.glob('*.json'))) == int(expected)
+    assert not (job.stamps / 'wide_collect.ok').exists()
+    assert not job.checkpoint.exists()
+    assert not list(job.outbox.requests.glob('*.json'))
 
 
 def test_health_and_historical_daily_metrics(job, strict):

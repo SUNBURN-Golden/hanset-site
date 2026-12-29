@@ -444,6 +444,7 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
         nonlocal fetcher
         if fetcher is None:
             fetcher = Fetcher(active_settings, audit, clock, egress=egress, public_scope=True, policy=COLLECTION)
+            fetcher.dispatch_guard = lambda delay: not router.dispatch_stop(delay=delay)
             fetcher.discover_links = True
             if facts_only:
                 fetcher.facts_only = True
