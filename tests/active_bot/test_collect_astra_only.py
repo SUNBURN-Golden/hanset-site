@@ -91,7 +91,7 @@ def success(text):
 
 
 @pytest.mark.parametrize('override', [
-    {'version': b'codex-cli 0.169.1'},
+    {'version': b'codex-cli 0.169.1'}, {'version': b'codex-cli 0.180.1'},
     {'model': 'gpt-6.2-sol'}, {'reasoning': {'effort': 'high'}}, {'tools': [{'type': 'shell'}]},
     {'input': [{'type': 'additional_tools'}]}, {'instructions': 'HANSET_ISOLATION_FIXTURE'}, {},
 ])
@@ -110,7 +110,7 @@ def test_supervised_check_before_receiving_input(tmp_path, monkeypatch, override
 
     def run(control, command, cwd, env, prompt, timeout):
         if '--version' in command:
-            return override.get('version', b'codex-cli 0.177.3'), 0
+            return override.get('version', b'codex-cli 0.180.0'), 0
         assert command[command.index('--model') + 1] == 'gpt-6.3-astra'
         assert command[command.index('--sandbox') + 1] == 'read-only'
         assert {'--ignore-user-config', '--ignore-rules', '--ephemeral', '--strict-config',

@@ -255,7 +255,7 @@ zero recorded items. A nullable field is `null` when evidence is unavailable.
 For temporary Codex-only collection, set `HANSET_COLLECT_MODEL_ONLY=codex`
 in the private collector environment. Restore the previous value to roll back.
 Ranking, extraction, reconfirmation and Instagram summaries use only
-`/home/box/.local/bin/codex` 0.177.3 with `gpt-6.3-astra` and `xhigh`.
+`/home/box/.local/bin/codex` version `0.180.0` exactly, with `gpt-6.3-astra` and `xhigh`.
 Each launch must pass the tool-free loopback check. A missing or disabled CLI,
 failed check or timeout stops model dispatch. Frozen plans retain their original
 model. Check `collect health --json` for `model_only=codex` and the Astra-only
