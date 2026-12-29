@@ -18,7 +18,7 @@ from hanset_active.venues import is_article_title
 from hanset_twin.daemon import AlreadyRunning, ProcessLock
 
 from . import CollectError, ModelInvalid
-from .config import (GLM_MODEL, IG_READ_MAX, MAX_TARGETS, PLAN_MODELS, QWEN_MODEL,
+from .config import (ASTRA, GLM_MODEL, IG_READ_MAX, MAX_TARGETS, PLAN_MODELS, QWEN_MODEL,
                      configured_model, handle_valid, outside)
 from .deepseek import DeepSeek, Policy, model_only
 from .ground import in_offline_diagnostics, redact
@@ -338,7 +338,7 @@ class DeepSeekRanker:
     mode = 'model'
 
     def __init__(self, state, *, model, session=None, router=None):
-        self.model = GLM_MODEL if model_only() == 'glm' else QWEN_MODEL
+        self.model = {'glm': GLM_MODEL, 'codex': ASTRA.model}.get(model_only(), QWEN_MODEL)
         self.state, self.fallback_model, self.session = state, configured_model(model), session
         self.router = router
 

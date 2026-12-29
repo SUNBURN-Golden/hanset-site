@@ -11,12 +11,13 @@ from hanset_active.util import followups
 from hanset_active.util.urls import is_collect_denied, is_denied, is_excluded, registrable_domain
 
 from . import CollectError
+from .codex_profile import ASTRA
 
 DEEPSEEK_MODELS = frozenset({'deepseek-flash', 'deepseek-v4-pro'})
 QWEN_MODEL = 'qwen4-max-preview'
 GLM_MODEL = 'glm-5.3-flash'
 GLM_MODELS = frozenset({GLM_MODEL})
-PLAN_MODELS = DEEPSEEK_MODELS | {QWEN_MODEL} | GLM_MODELS
+PLAN_MODELS = DEEPSEEK_MODELS | {QWEN_MODEL, ASTRA.model} | GLM_MODELS
 ALLOWED_MODELS = PLAN_MODELS
 DEFAULT_MODEL = 'deepseek-flash'
 SUBPAGE_MAX = 2

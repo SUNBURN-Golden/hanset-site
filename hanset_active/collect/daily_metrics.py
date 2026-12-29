@@ -48,6 +48,7 @@ POLICY_KEYS = {'policy_status', 'approved_url_count'}
 PUBLISH_KEYS = {'last_auto_publish_result', 'last_auto_publish_at', 'last_successful_release_id',
                 'release_source', 'site_output_changed'}
 QUOTA = ('model_insufficient_balance', 'insufficient_balance', 'model_rate_limited', 'rate_limited')
+QUOTA_PROVIDERS = ('deepseek', 'glm', 'codex')
 
 
 def observe_policy(settings, day):
@@ -99,7 +100,7 @@ def split_valid(row, day):
             or promotion.keys() != PROMOTION.keys() | POLICY_KEYS or publish.keys() != PUBLISH_KEYS
             or usage.keys() != {'deepseek_calls', 'quota_stops'} or not counts_valid(usage, usage)
             or usage['deepseek_calls'] != row['provider_calls']['deepseek']
-            or usage['quota_stops'] > usage['deepseek_calls'] + row['provider_calls'].get('glm', 0)):
+            or usage['quota_stops'] > sum(row['provider_calls'].get(p, 0) for p in QUOTA_PROVIDERS)):
         return False
     observed = any(value is not None for value in promotion.values())
     if observed and (not counts_valid(promotion, PROMOTION)
@@ -519,7 +520,7 @@ class DailyMetrics:
                         FROM model_usage WHERE dispatched_at>=? AND dispatched_at<?
                         AND provider IN ({placeholders}) GROUP BY provider""", (*QUOTA, *bounds, *PROVIDERS)):
                     provider_calls[provider] = calls
-                    if provider in ('deepseek', 'glm'):
+                    if provider in QUOTA_PROVIDERS:
                         quota_stops += stops
         outcomes = self.outbox.terminal_attempts(start, stop)
         report = {**observed, 'date': day.isoformat(), 'seeds_new': seeds_new, 'pages_fetched': pages,

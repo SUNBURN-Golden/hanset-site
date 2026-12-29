@@ -13,7 +13,7 @@ from ..locks import host_lock, hostname
 from ..util.timeutil import KST, kst_now
 
 from . import CollectError, ModelInvalid, codex_exec, runtime
-from .config import DEFAULT_MODEL, GLM_MODEL, QWEN_MODEL, configured_model
+from .config import ASTRA, DEFAULT_MODEL, GLM_MODEL, QWEN_MODEL, configured_model
 from .credentials import qwen_key
 from .ground import INSTRUCTION
 
@@ -65,6 +65,10 @@ QWEN_RESUMES_AT = datetime(2026, 12, 12, tzinfo=KST)
 # HANSET_COLLECT_MODEL_ONLY=qwen restores the 12/14 Qwen-only mode;
 # HANSET_COLLECT_MODEL_ONLY='' (empty) restores the DeepSeek/Codex/Qwen chain.
 MODEL_ONLY_ENV = 'HANSET_COLLECT_MODEL_ONLY'
+# Serial admission leaves room for verification, a final turn and checkpointing
+# before the 25-minute scheduler deadline. These counters never span runs.
+ASTRA_MAX_CALLS = 24
+ASTRA_DISPATCH_SECONDS = 18 * 60
 
 
 def model_only():
@@ -72,7 +76,7 @@ def model_only():
     if raw == '':
         return ''  # explicit legacy opt-in only
     provider = raw.strip().lower()
-    return provider if provider in ('qwen', 'glm') else 'deepseek'
+    return provider if provider in ('qwen', 'glm', 'codex') else 'deepseek'
 
 
 _TRANSIENT = frozenset({'rate_limited', 'timeout', 'transport'})
@@ -85,7 +89,8 @@ class Policy(Enum):
     RANKING = 'ranking'
 
 
-AVAILABILITY_REASONS = frozenset({'model_rate_limited', 'model_insufficient_balance', 'model_unavailable'})
+AVAILABILITY_REASONS = frozenset({'model_rate_limited', 'model_insufficient_balance', 'model_unavailable',
+                                  'model_budget_exhausted'})
 
 
 def deepseek_key():
@@ -115,6 +120,8 @@ def _selected_key(only, clock):
 
 def credentials_present(clock):
     only = model_only()
+    if only == 'codex':
+        return codex_exec.available()
     if only:
         return bool(_selected_key(only, clock))
     return bool(deepseek_key() or eligible_qwen_key(clock) or codex_exec.available())
@@ -249,13 +256,16 @@ class DeepSeek:
     """A run-scoped router shared by ranking and extraction."""
     scheduled = False
 
-    def __init__(self, state, *, model=DEFAULT_MODEL, session=None, qwen_session=None, codex=None):
+    def __init__(self, state, *, model=DEFAULT_MODEL, session=None, qwen_session=None, codex=None, started=None):
         self.state = state
         self.model = configured_model(model)
         self.session = session
         self.qwen_session = qwen_session
         self._owned = []
         self.codex = codex if codex is not None else codex_exec.CodexExec()
+        self._started = state.clock.monotonic() if started is None else started
+        self._astra_calls = 0
+        self._astra_stop = None
         self.quota = {}
         self._balance_latched = False
         self._glm_balance_latched = False
@@ -405,6 +415,39 @@ class DeepSeek:
         runtime.remember_health(db, 'glm', self.state.clock, 'healthy')
         return result
 
+    def dispatch_stop(self, prior_failure=None):
+        """Stop new work without masking an earlier failure as a planned checkpoint."""
+        if model_only() != 'codex':
+            return None
+        if self._astra_stop:
+            return self._astra_stop
+        if (self._astra_calls >= ASTRA_MAX_CALLS
+                or self.state.clock.monotonic() - self._started >= ASTRA_DISPATCH_SECONDS):
+            return prior_failure or 'model_budget_exhausted'
+
+    def _ask_astra(self, db, batch):
+        if reason := self.dispatch_stop():
+            raise CollectError(reason)
+        health = runtime.health(db, 'codex', self.state.clock)
+        if health in ('insufficient_balance', 'rate_limited'):
+            self._astra_stop = 'model_' + health
+            raise CollectError(self._astra_stop)
+        content, instruction, output, validate = batch
+        self._astra_calls += 1
+        try:
+            result = self.codex.complete(self.state, content, instruction, output,
+                                         lambda answer: validate(decode_answer(answer)),
+                                         astra=True, channel=self.channel, split_child=self.split_child)
+        except CollectError as error:
+            if error.reason != 'model_invalid':
+                self._astra_stop = error.reason
+            if error.reason in ('model_rate_limited', 'model_insufficient_balance'):
+                runtime.remember_health(db, 'codex', self.state.clock, error.reason.removeprefix('model_'))
+            raise
+        runtime.remember_health(db, 'codex', self.state.clock, 'healthy')
+        self.last_model = ASTRA.model
+        return result
+
     def _ask_qwen(self, db, key, content, instruction, output, validate):
         if self.state.qwen_skipped is not None:
             raise CollectError('model_insufficient_balance')
@@ -501,13 +544,15 @@ class DeepSeek:
         batch = content, instruction, OUTPUT_TOKENS_PER_ITEM * count, validate
         self.channel, self.split_child = policy.value, split_child
         only = model_only()
-        if self.scheduled and only in self.quota:
+        if (self.scheduled or only == 'codex') and only in self.quota:
             raise CollectError(self.quota[only])
         single = reconfirm_provider is not None
         if single and (not only or only != reconfirm_provider):
             raise CollectError('model_unavailable')
         with closing(runtime.connect(self.state.active_dir)) as db:
             try:
+                if only == 'codex':
+                    return self._ask_astra(db, batch)
                 if only:
                     key = _selected_key(only, self.state.clock)
                     if not key:
@@ -528,7 +573,8 @@ class DeepSeek:
                     return self._rank(db, batch, qwen, deepseek)
                 return self._extract(db, batch, qwen, deepseek)
             except CollectError as error:
-                if (self.scheduled and only and error.reason in ('model_rate_limited', 'model_insufficient_balance')):
+                if ((self.scheduled or only == 'codex') and only
+                        and error.reason in ('model_rate_limited', 'model_insufficient_balance')):
                     self.quota[only] = error.reason
                 raise
             finally:

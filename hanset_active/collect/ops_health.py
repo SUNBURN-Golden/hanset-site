@@ -16,6 +16,7 @@ from hanset_active.config import REPO_ROOT
 from hanset_active.preflight import environment
 from hanset_active.util.timeutil import kst_now
 from . import CollectError, runtime
+from .codex_profile import ASTRA
 from .cron_install import FIELDS, valid_field
 from .deepseek import model_only
 from .diagnostic_db import ledger
@@ -46,7 +47,9 @@ def _database(name, path, clock):
                 return {'state': 'incompatible', 'missing_or_incomplete': missing}
             result = {'state': 'ok'}
             if name == 'runtime':
-                selected = 'glm' if model_only() == 'glm' else 'deepseek'
+                selected = model_only()
+                if selected not in ('glm', 'codex'):
+                    selected = 'deepseek'
                 for provider in dict.fromkeys(('deepseek', selected)):
                     observed, fresh = runtime.health_observation(db, provider, clock)
                     result[provider] = ('unknown' if not observed else 'recheck_due' if not fresh
@@ -54,12 +57,14 @@ def _database(name, path, clock):
                 result['diagnostic_columns'] = all(field in {row[1] for row in db.execute(
                     f'PRAGMA table_info({table})')} for table, field in (
                         ('model_usage', 'invalid_reason'), ('extraction_retries', 'retry_state')))
-                result['latest_100'] = dict(db.execute("""SELECT
+                model_filter = 'AND model=?' if selected == 'codex' else ''
+                params = (selected, ASTRA.model) if model_filter else (selected,)
+                result['latest_100'] = dict(db.execute(f"""SELECT
                     CASE WHEN outcome IN ('ok','model_invalid','model_insufficient_balance',
-                    'model_rate_limited','model_timeout','model_transport','model_auth','dispatched')
+                    'model_rate_limited','model_timeout','model_transport','model_auth','model_budget_exhausted','dispatched')
                     THEN outcome ELSE 'other' END AS bucket,count(*) FROM
-                    (SELECT outcome FROM model_usage WHERE provider=? AND kind='completion'
-                    ORDER BY attempt_id DESC LIMIT 100) GROUP BY bucket""", (selected,)))
+                    (SELECT outcome FROM model_usage WHERE provider=? AND kind='completion' {model_filter}
+                    ORDER BY attempt_id DESC LIMIT 100) GROUP BY bucket""", params))
             if name == 'collector':
                 result['candidates'] = dict(db.execute("""SELECT review_state,count(*) FROM fact_candidates
                     WHERE review_state IN ('awaiting_review','needs_confirmation','evidence_hold')

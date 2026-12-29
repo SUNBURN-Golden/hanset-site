@@ -44,7 +44,7 @@ from .watchlist_proposals import inspect_page, write_proposals
 RETRYABLE = frozenset({
     'model_timeout', 'model_transport', 'model_rate_limited', 'model_invalid',
     'model_unavailable', 'model_auth', 'model_input_limit', 'missing_credentials',
-    'model_insufficient_balance', 'model_interrupted',
+    'model_insufficient_balance', 'model_interrupted', 'model_budget_exhausted',
 })
 PAGE_SAMPLE = 200
 PROMOTION_DIAGNOSTICS = (
@@ -208,13 +208,15 @@ def _extract_summaries(rows, *, settings, state, session, qwen_session, clock):
     return pages, claims
 
 
-def _default_search(host_dir):
-    from hanset_active.search import discover_known_venue
+def _default_search(host_dir, router=None):
+    from hanset_active.search import SearchOutcome, discover_known_venue
     from hanset_active.discover.seeds import TavilyRun
 
     run = TavilyRun()
 
     def search(*args, **kwargs):
+        if router and router.dispatch_stop():
+            return SearchOutcome('skipped', 'tavily_skipped')
         outcome = discover_known_venue(*args, dispatch_guard=run.search_allowed, host_dir=host_dir, public_source=True, **kwargs)
         if outcome.reason in ('tavily_provider_quota', 'tavily_access_blocked', 'tavily_rate_limited'):
             run.stop_on(outcome.reason)
@@ -226,6 +228,7 @@ def _default_search(host_dir):
 def run_web(settings, *, targets_path=None, clock=None, session=None, qwen_session=None, search=None, testing=False,
             planner=None, planner_session=None, admission=None, collector_lock_held=False):
     clock = clock or Clock()
+    started = clock.monotonic()
     mode = 'web'
     try:
         _prepare_dir(settings.data_dir)
@@ -254,7 +257,7 @@ def run_web(settings, *, targets_path=None, clock=None, session=None, qwen_sessi
                     assembled['db_status'] = 'unreadable'
                     if not targets_path:
                         assembled = assemble_targets(settings, now=now, testing=testing, resolved=resolved)
-            assembled.update(resolved=resolved, assessment_at=now)
+            assembled.update(resolved=resolved, assessment_at=now, started=started)
             audit = active if active is not None else stack.enter_context(closing(open_audit(settings.active_dir)))
             fallback = (assembled['authorization'] if not targets_path and active is None
                         and assembled['targets_status'] == 'ok' else None)
@@ -312,7 +315,7 @@ def _run_web(settings, *, targets_path, clock, session, search, testing, planner
              planner_session=None, qwen_session=None, active, audit, assembled, facts_only=False):
     state = State(settings.data_dir, clock, active_dir=settings.active_dir)
     with (closing(runtime.connect(settings.active_dir)) as ledger,
-          DeepSeek(state, model=settings.model, session=session,
+          DeepSeek(state, model=settings.model, session=session, started=assembled['started'],
                    qwen_session=qwen_session) as router):
         return _drain_web(settings, state, ledger, router, targets_path=targets_path, clock=clock,
                           search=search, testing=testing, planner=planner, planner_session=planner_session, active=active,
@@ -508,6 +511,8 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
         return cached_fetch(key, job)
 
     def cached_fetch(key, job):
+        if router.dispatch_stop():
+            return {'stop': 'model_unavailable', 'disposition': 'error'}
         if key in fetched_pages:
             prior, page = fetched_pages[key]
             return page if same_request(prior, job) else None
@@ -534,7 +539,7 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
         needs_search = active is not None and any(identity(t) not in gaps and search_specs(t) for t in targets)
         jobs, notes = resolve_jobs(
             targets,
-            search=search if search is not None or not needs_search else _default_search(active_settings.data_dir),
+            search=search if search is not None or not needs_search else _default_search(active_settings.data_dir, router),
             db=active if active is not None or search is None else audit,
             clock=clock,
             testing=testing,
@@ -656,6 +661,8 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
                     pending[url] = {**job, 'depth': int(bool(job.get('parent_url')))}
         if not targets:
             return finish_web(_base('no_targets', 'no_targets', success=False, collected=False, mode='web'))
+        if reason := router.dispatch_stop(extraction.reason):
+            return finish_web(_base('partial', reason, success=False, collected=extraction.added > 0, mode='web', pages=pages))
         if not pending and not deferred and skipped:
             return finish_web(_base('done', 'recent_block_skipped', success=True, collected=False, mode='web', pages=notes))
         if not pending and not deferred and unsafe and not eligible:
@@ -678,6 +685,9 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
                 try:
                     attempted, children = set(), {}
                     while pending or deferred:
+                        if halted := router.dispatch_stop(stop_reason or extraction.reason):
+                            stop_reason = halted
+                            break
                         job_key, job = (pending or deferred).popitem(last=False)
                         identity_mode = job.get('identity_mode')
                         if (job_key in completed or job_key in attempted

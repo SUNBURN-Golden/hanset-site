@@ -15,7 +15,7 @@ _REASONS = {
     'model_invalid', 'model_grounding_rejected', 'source_binding_changed',
     'model_insufficient_balance', 'transport_retry', 'model_timeout', 'model_input_limit',
     'pending_extraction', 'pending_fetch', 'model_rate_limited', 'model_transport',
-    'model_auth', 'model_unavailable', 'missing_credentials', 'model_interrupted',
+    'model_auth', 'model_unavailable', 'missing_credentials', 'model_interrupted', 'model_budget_exhausted',
 }
 
 
