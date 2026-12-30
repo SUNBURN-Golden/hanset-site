@@ -370,8 +370,9 @@ def test_approved_gap_skips_incomplete_claims_before_url_review(tmp_path, monkey
     review = Mock(wraps=published_priority.allowed)
     monkeypatch.setattr(published_priority, 'allowed', review)
     clock = FakeClock(datetime.fromisoformat('2026-12-22T20:00:00+09:00'))
-    with closing(runtime.connect(tmp_path)) as ledger:
-        selected = reconfirm.candidates(None, ledger, Mock(testing=True), [], [job], set(), clock, set(), gaps)
+    with closing(runtime.connect(tmp_path)) as ledger, closing(store.connect(tmp_path/'ig')) as history:
+        selected = reconfirm.candidates(history, ledger, Mock(testing=True, scope='default'),
+                                        [], [job], set(), clock, set(), gaps)
         assert [row['claim_id'] for row in selected] == ['valid']
     assert {call.args[0]['claim_id'] for call in review.call_args_list} == {'valid'}
 

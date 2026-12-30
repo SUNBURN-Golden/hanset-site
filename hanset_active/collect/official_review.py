@@ -254,6 +254,8 @@ class OfficialReview:
     """Match inventory records conservatively. No model, network or writes."""
 
     def __init__(self, inventory, *, claims=(), now=None, proposal=False):
+        self.directories = inventory.get('directory_domains', frozenset())
+        self.complete = inventory.get('db_status', 'ok') == 'ok'
         self.venues = {identity(v): v for v in inventory['recorded_venues']}
         self.targets = {identity(t): t for t in inventory['authorization']}
         self.owners = defaultdict(set)
@@ -311,7 +313,7 @@ class OfficialReview:
         if (not venue or venue['state'] == 'closed' or target.get('manual_identity_ambiguous')
                 or not target.get('enabled', True) or url not in target['official_urls']
                 or self.owners[source] != {key} or not venue_identity_safe(*key, self.credentials)
-                or not safe_text(source) or not source_authorization(target, source)):
+                or not safe_text(source) or registrable_domain(source) not in target['domains']):
             return silent
         # Derived additions use the registered name. Validate all manual aliases
         # before reporting a canonical URL, regardless of the input order.
@@ -360,7 +362,8 @@ class OfficialReview:
         venue = self.venues.get(key)
         name = (venue or target).get('name')
         source = _canonical(url)
-        if (not source or self.owners[source] != {key} or target.get('manual_identity_ambiguous')
+        if (not self.complete or not source or registrable_domain(source) in self.directories
+                or self.owners[source] != {key} or target.get('manual_identity_ambiguous')
                 or not venue_identity_safe(*key, self.credentials)
                 or not _safe_name(name, self.credentials) or is_article_title(name)
                 or is_excluded(name, key[1], target['name'])
@@ -503,6 +506,8 @@ def _read_evidence(settings, *, strict):
         if strict and db is not None and not db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='claims'").fetchone():
             raise CollectError('state_corrupt')
+        if db is not None:
+            db.audit_dir = settings.active_dir
         return read_claims(db)
 
 

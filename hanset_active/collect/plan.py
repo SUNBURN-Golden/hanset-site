@@ -13,7 +13,7 @@ from typing import Protocol
 from hanset_active.discover.candidates import promoted_rows
 from hanset_active.gaps import KEY_FIELDS, NEED_REASONS, project_needs
 from hanset_active.util.timeutil import Clock, kst_now
-from hanset_active.util.urls import is_excluded
+from hanset_active.util.urls import is_excluded, registrable_domain
 from hanset_active.venues import is_article_title
 from hanset_twin.daemon import AlreadyRunning, ProcessLock
 
@@ -137,13 +137,20 @@ def _snapshot_rows(db, targets, watchlist, *, now, ownership=()):
             notes.update(projected['diagnostics'])
             # Hash metadata only; never persist quotes or source pages.
             evidence = [dict(r) for r in db.execute(
-                'SELECT obs_id,field,value_hash,label_status,source_url,source_type,observed_at '
+                'SELECT obs_id,venue_key,field,value_hash,label_status,source_url,source_type,observed_at,raw_id,locator '
                 'FROM observations WHERE venue_key=? ORDER BY obs_id', (key[1],))]
+            from ..extract.validation import eligible_fact
+            evidence = [o for o in evidence if eligible_fact(db, o, venue)]
+            for obs in evidence:
+                obs.pop('locator')
+            eligible_ids = {o['obs_id'] for o in evidence}
             current = [dict(r) for r in db.execute(
                 'SELECT vf_id,field,value_hash,label_status,obs_id,valid_from,valid_to '
                 'FROM venue_fields WHERE venue_id=? ORDER BY vf_id', (key[0],))]
             gaps = [dict(r) for r in db.execute(
                 'SELECT field,state,obs_id,next_at,updated_at FROM gaps WHERE venue_id=? ORDER BY field', (key[0],))]
+            current = [r for r in current if r['obs_id'] in eligible_ids]
+            gaps = [g for g in gaps if not g['obs_id'] or g['obs_id'] in eligible_ids]
             fingerprints.append(digest([key, venue['type'], venue['state'], venue['website'],
                                         venue['domains'], evidence, current, gaps]))
     for row in candidates.values():
@@ -199,6 +206,11 @@ def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bo
                                   testing=testing, disabled=disabled)
     watchlist = _watchlist(settings, notes) if include_watchlist else []
     targets, authorization, db_status, db = manual, manual, 'ok', None
+    from .targets import restrict_targets
+    from ..source_revocations import snapshot as source_snapshot
+    from ..discover import listings
+    from ..util.source_policy import POLICY_VERSION
+    directories = frozenset()
     recorded_venues = []
     resources = ExitStack()
     try:
@@ -222,8 +234,11 @@ def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bo
             'SELECT * FROM seed_venues WHERE seed_id=? ORDER BY seed_venue_id', (seed_id,))]
         seed_domains = [dict(r) for r in db.execute(
             'SELECT * FROM seed_domains WHERE seed_id=? ORDER BY seed_domain_id', (seed_id,))]
+        directories = listings.snapshot(db)
+        _, revoked = source_snapshot(settings.active_dir)
+        manual = restrict_targets(manual, directories, recorded=venues, revoked=revoked)
         promoted = promoted_rows(db)
-        ownership = ownership_index(venues, aliases)
+        ownership = ownership_index(venues, aliases, directories)
         recorded_official_urls = defaultdict(set)
         derived = []
         if status != 'invalid':
@@ -236,16 +251,20 @@ def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bo
                 if (venue['state'] == 'closed' or is_article_title(venue['name'])
                         or is_excluded(venue['name'], venue['venue_key'])):
                     continue
-                gaps = {r['field'] for r in db.execute(
-                    "SELECT field FROM gaps WHERE venue_id=? AND state IN ('open','conflict')",
-                    (venue['venue_id'],))} & set(KEY_FIELDS)
+                gaps = {field: state for field, state in db.execute(
+                    "SELECT field,state FROM gaps WHERE venue_id=? AND state IN ('open','conflict','filled')",
+                    (venue['venue_id'],)) if field in KEY_FIELDS}
                 gap = published.get(identity(venue))
                 priority = gap and not gap.hold
                 if not priority and not gaps:
                     continue
                 projected = project_needs(db, venue['venue_id'], now=now)
                 # Missing unrelated fields must not revive stale-satisfied gaps.
-                if not priority and not gaps.intersection(f['field_id'] for f in projected['fields']):
+                # A historical filled flag cannot hide a newly invalidated source.
+                if not priority and not any(
+                        f['field_id'] in gaps and (gaps[f['field_id']] != 'filled'
+                        or f['reason'] in ('evidence_invalid', 'evidence_conflict'))
+                        for f in projected['fields']):
                     continue
                 target = derive_target(venue, ownership[2][venue['venue_id']], notes,
                                        seeds=seeds_by_identity.get(identity(venue), ()))
@@ -253,7 +272,8 @@ def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bo
                     derived.append((target, {**venue, **projected}))
             derived.sort(key=lambda pair: _local_key(pair[1]))
             promoted_targets = derive_promoted_targets(
-                promoted, recorded_official_urls=recorded_official_urls, testing=testing)
+                promoted, recorded_official_urls=recorded_official_urls, testing=testing,
+                directories=directories, revoked=revoked)
             authorization = merge_targets(
                 manual, [t for t, _ in derived], disabled, ownership, notes, seeds=seed_targets,
                 promoted=promoted_targets, testing=testing, complete=True)
@@ -261,9 +281,10 @@ def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bo
             # alphanumeric page title) would invalidate the whole daily plan.
             safe = [t for t in authorization if _ident(t)]
             notes['unsafe_identity_skipped'] += len(authorization) - len(safe)
-            authorization = safe
+            authorization = restrict_targets(safe, directories, recorded=venues, revoked=revoked)
         recorded_venues = [
-            {**venue, 'first_party_urls': tuple(sorted(recorded_official_urls.get(identity(venue), ())))}
+            {**venue, 'first_party_urls': tuple(sorted(u for u in recorded_official_urls.get(identity(venue), ())
+                                                        if registrable_domain(u) not in directories))}
             for venue in venues
         ]
         restrictions = published_priority.authorize(settings, now.date(), published, authorization,
@@ -282,16 +303,30 @@ def assemble_targets(settings, *, now, testing=False, include_watchlist=True, bo
         notes = Counter({k: v for k, v in notes.items() if k.startswith(('watchlist_', 'published_'))})
         notes['active_db_' + db_status] += 1
         restrictions = published  # No ownership proof during manual recovery.
-        authorization = manual
+        authorization = restrict_targets(manual, directories, complete=False)
         recorded_venues = []
-        targets = manual[:MAX_TARGETS]
+        targets = authorization[:MAX_TARGETS]
         materialized = _snapshot_rows(None, targets, watchlist, now=now)
     finally:
         resources.close()
     rows, fingerprint, snapshot_notes = materialized
     notes.update(snapshot_notes)
+    previous = []
+    prior_path = settings.data_dir / 'web_targets.before-policy.json'
+    if not prior_path.is_file():
+        prior_path = settings.data_dir / 'web_targets.json'
+    if db_status == 'ok' and status != 'invalid' and prior_path.is_file():
+        try:
+            prior = parse_targets(prior_path, testing=testing, historical=True)
+            # A complete pre-policy export, never a guessed superset of the current targets.
+            if len(set(map(identity, prior))) == len(prior):
+                previous = prior
+        except CollectError:
+            pass
     return {'targets': targets, 'authorization': authorization, 'targets_status': status, 'db_status': db_status,
+            'previous_authorization': previous,
             'disabled': disabled, 'watchlist': watchlist, 'snapshot': (rows, fingerprint, notes),
+            'directory_domains': directories, 'policy_version': POLICY_VERSION,
             'recorded_venues': recorded_venues, 'published_gaps': restrictions}
 
 
@@ -592,6 +627,27 @@ def _decision(path, candidates):
         return None
 
 
+def _ranking_hold(settings, targets):
+    """Do not send a venue to ranking on the strength of a retired page."""
+    from .diagnostic_db import ledger
+    from .revocations import available, target_key
+    from .targets import canonical_requested_url
+    from ..source_revocations import snapshot as decisions
+    try:
+        _, shared = decisions(settings.active_dir)
+        if any(target_key(u) in shared for t in targets for u in t['urls']):
+            return True
+        with ledger(settings.data_dir / 'collector.sqlite3') as db:
+            if db is None or not available(db):
+                return False
+            rejected = {r[0] for r in db.execute(
+                "SELECT subject_key FROM source_revocations WHERE subject_kind='target' AND scope IN ('*','default')")}
+            return bool(rejected) and any(target_key(canonical_requested_url(u)) in rejected
+                                          for t in targets for u in t['urls'])
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return True
+
+
 def ensure_daily_plan(settings, state, targets, targets_status, *, clock, day=None,
                       planner=None, planner_session=None, testing=False, ranking='model', assembled=None, router=None):
     now = kst_now(clock)
@@ -620,8 +676,9 @@ def ensure_daily_plan(settings, state, targets, targets_status, *, clock, day=No
     rows, snapshot_digest, snapshot_notes = (assembled['snapshot'] if assembled is not None
                                              else snapshot(settings, targets, watchlist, now=now))
     notes.update(snapshot_notes)
-    ranker = choose_ranker(settings, state, planner=planner, planner_session=planner_session,
-                           testing=testing, ranking=ranking, router=router)
+    ranker = LocalRanker() if targets_status == 'invalid' or _ranking_hold(settings, targets) else choose_ranker(
+        settings, state, planner=planner, planner_session=planner_session,
+        testing=testing, ranking=ranking, router=router)
     base = digest({'policy_version': POLICY, 'day': day, 'snapshot': snapshot_digest,
                    'watchlist': watchlist, 'targets': target_digest, 'targets_status': targets_status,
                    'fields': KEY_FIELDS})
@@ -643,7 +700,10 @@ def ensure_daily_plan(settings, state, targets, targets_status, *, clock, day=No
         order, producer = saved
         reason = 'decision_cached'
     else:
-        order, reason, *models = ranker.rank(candidates)
+        from .source_metrics import inputs
+        sources = {identity(t): t['urls'] for t in targets}
+        with inputs('ranking', [sources.get(identity(c), ()) for c in candidates]):
+            order, reason, *models = ranker.rank(candidates)
         producer = models[0] if models else ranker.model
         if (not valid_order({'order': order}, len(candidates)) or reason not in RANK_REASONS
                 or (reason == 'model_ranked' and producer not in PLAN_MODELS)):

@@ -175,7 +175,7 @@ def test_missing_active_stays_missing_and_escaped_child_has_its_own_identity(tmp
     settings = _settings(tmp_path)
     settings.data_dir.mkdir()
     path = settings.data_dir / 'web_targets.json'
-    _targets(path, ROOT, name='Seed Spa A')
+    _targets(path, ROOT, name='Seed Spa A', inventory=False)
     child = ROOT + '/guide/price%23weekend/'
     pages = {ROOT: html('<a href="/guide/price%23weekend/">Price</a>'), child: html()}
     calls = fake_requests(monkeypatch, settings.active_dir, lambda url: reply(body=pages[url]))

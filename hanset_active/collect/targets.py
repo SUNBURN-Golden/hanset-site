@@ -17,7 +17,7 @@ _TAVILY_REASON = re.compile(r'tavily_[a-z_]{1,40}')
 LINK_IDENTITY = 'escaped_path'
 
 
-def canonical_requested_url(url, *, testing=False, identity_mode=None, max_length=500):
+def canonical_requested_url(url, *, testing=False, identity_mode=None, max_length=500, historical=False):
     """Reject unsafe identities before canonicalization; never repair redactions."""
     from .ground import secrets
     from .safety import evidence_rejection
@@ -29,7 +29,7 @@ def canonical_requested_url(url, *, testing=False, identity_mode=None, max_lengt
     credential_keys = {'password', 'passwd', 'pwd', 'key', 'api_key', 'apikey', 'access_token',
                        'token', 'auth', 'authorization', 'cookie', 'session', 'sid', 'secret',
                        'signature', 'sig', 'servicekey', 'service_key'}
-    if (not _https_or_test(url, testing=testing) or strip_pii(decoded) != decoded
+    if (not _https_or_test(url, testing=testing, historical=historical) or strip_pii(decoded) != decoded
             or any(key.casefold() in credential_keys for key, _ in parse_qsl(urlsplit(decoded).query))
             or re.search(r'\[(?:token|phone|email|redacted[^\]]*)\]', decoded, re.I)
             or evidence_rejection(decoded, secrets())):
@@ -41,12 +41,12 @@ def canonical_requested_url(url, *, testing=False, identity_mode=None, max_lengt
     return canonicalize(url)
 
 
-def target_fingerprint(target):
+def target_fingerprint(target, *, historical=False):
     from .normalize import stable_json
     from .store import digest
     return digest(stable_json({
         'venue_id': target['venue_id'], 'venue_key': target['venue_key'],
-        'official_urls': sorted(canonical_requested_url(url, testing=target.get('_testing', False))
+        'official_urls': sorted(canonical_requested_url(url, testing=target.get('_testing', False), historical=historical)
                                 for url in target.get('official_urls', target['urls'])),
         'official_domains': sorted(target['domains']),
     }))
@@ -59,7 +59,13 @@ def source_authorization(target, requested_url, final_url=None, *, testing=False
         final = canonical_requested_url(final_url or requested_url, testing=testing)
         urls = {canonical_requested_url(url, testing=testing)
                 for url in target.get('official_urls', target['urls'])}
-        if requested not in urls or not domain_allowed(final, target['domains']):
+        if (target.get('policy_incomplete') or target.get('manual_identity_ambiguous')
+                or requested not in urls or not domain_allowed(requested, target['domains'])
+                or not domain_allowed(final, target['domains'])
+                or registrable_domain(requested) != registrable_domain(final)
+                or not official_site(requested, directories=target.get('directory_domains', ()))
+                or not official_site(final, directories=target.get('directory_domains', ()))
+                or not branch_destination(target, requested, final)):
             return None
         return {'source_identity': requested, 'requested_url': requested, 'final_url': final,
                 'target_fingerprint': target_fingerprint({**target, '_testing': testing})}
@@ -67,7 +73,13 @@ def source_authorization(target, requested_url, final_url=None, *, testing=False
         return None
 
 
-def _https_or_test(url, *, testing):
+def branch_destination(target, requested, final):
+    """Never transfer a property grant to an unverified path on a shared domain."""
+    return (requested == final or registrable_domain(requested) not in target.get('shared_domains', ())
+            or final in target.get('branch_urls', ()))
+
+
+def _https_or_test(url, *, testing, historical=False):
     parsed = urlsplit(url)
     loopback = parsed.hostname in ('127.0.0.1', '::1', 'localhost')
     if parsed.scheme == 'https':
@@ -80,19 +92,23 @@ def _https_or_test(url, *, testing):
         return False
     if literal_private(url) and not (testing and loopback):
         return False
+    if historical:
+        return True
     return not is_collect_denied(url)
 
 
-def parse_targets(path, *, testing, disabled=None):
+def parse_targets(path, *, testing, disabled=None, historical=False):
     from .ground import in_offline_diagnostics
 
     try:
-        if path.is_symlink() or not path.is_file():
+        from .promotion_policy import _policy_object
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 4_000_000:
             raise ValueError
-        data = json.loads(path.read_bytes().decode())
-        if data.get('schema_version') != 1 or not isinstance(data.get('targets'), list):
+        data = json.loads(path.read_bytes().decode(), object_pairs_hook=_policy_object)
+        if (type(data.get('schema_version')) is not int or data.get('schema_version') != 1
+                or not isinstance(data.get('targets'), list)):
             raise ValueError
-    except (OSError, UnicodeError, ValueError, TypeError, AttributeError, RecursionError):
+    except (OSError, UnicodeError, ValueError, TypeError, AttributeError, RecursionError, CollectError):
         raise CollectError('targets_invalid') from None
     targets = []
     for entry in data['targets']:
@@ -117,12 +133,14 @@ def parse_targets(path, *, testing, disabled=None):
                 raise ValueError
             unique = {}
             for url in urls:
-                unique.setdefault(canonical_requested_url(url, testing=testing), url)
+                unique.setdefault(canonical_requested_url(url, testing=testing, historical=True), url)
             urls = list(unique.values())
-            domains = official_domains(entry)
-            if not domains:
-                domains = {registrable_domain(url) for url in urls}
-            if any(not domain_allowed(url, domains) for url in urls):
+            from ..util.source_policy import normalized_host
+            raw_domains = entry.get('official_domains', ())
+            if any(not isinstance(d, str) or not normalized_host(d) or ':' in d or '/' in d for d in raw_domains):
+                raise ValueError
+            domains = {normalized_host(d) for d in raw_domains} or {registrable_domain(url) for url in urls}
+            if any(registrable_domain(url) not in domains for url in urls):
                 raise ValueError
             spec = entry.get('tavily')
             if spec is not None:
@@ -132,6 +150,11 @@ def parse_targets(path, *, testing, disabled=None):
                     raise ValueError
             if not urls and not spec:
                 raise ValueError
+            if not historical:
+                urls = [u for u in urls if not is_collect_denied(u) and official_site(u)]
+                domains = {d for d in domains if official_site('https://' + d)}
+                if not urls and (entry.get('official_urls') or entry.get('official_domains') and not domains):
+                    continue
         except (TypeError, ValueError, KeyError):
             raise CollectError('targets_invalid') from None
         targets.append({
@@ -151,7 +174,9 @@ def parse_targets(path, *, testing, disabled=None):
                 targets[-1]['declared_domains'] = set(domains)
             targets[-1]['review_inputs'] = {}
             for raw in entry.get('official_urls', ()):
-                source = canonical_requested_url(raw, testing=testing)
+                if not historical and (is_collect_denied(raw) or not official_site(raw)):
+                    continue
+                source = canonical_requested_url(raw, testing=testing, historical=historical)
                 targets[-1]['review_inputs'].setdefault(source, set()).add((entry['name'], raw))
     return targets
 
@@ -170,7 +195,7 @@ def _recorded_domains(value):
             and re.fullmatch(r'[A-Za-z0-9.-]{1,253}', d)}
 
 
-def ownership_index(venues, aliases):
+def ownership_index(venues, aliases, directories=()):
     """Index recorded venue identity and domain ownership."""
     from collections import defaultdict
     names, domains, resolution_domains, by_id = defaultdict(set), {}, {}, {}
@@ -180,9 +205,10 @@ def ownership_index(venues, aliases):
         for name in (venue.get('name'), venue.get('name_ko')):
             if name and normalize_name(name):
                 names[normalize_name(name)].add(vid)
-        domains[vid] = _recorded_domains(venue.get('domains'))
+        domains[vid] = {domain for domain in _recorded_domains(venue.get('domains'))
+                        if official_site('https://' + domain, directories=directories)}
         resolution_domains[vid] = set(domains[vid])
-        if venue.get('website'):
+        if venue.get('website') and official_site(venue['website'], directories=directories):
             try:
                 resolution_domains[vid].add(registrable_domain(venue['website']))
             except (ValueError, TypeError):
@@ -445,7 +471,43 @@ def merge_targets(manual, derived, disabled, ownership, notes, *, seeds=(), prom
     return list(effective.values())
 
 
-def derive_promoted_targets(rows, *, recorded_official_urls, testing=False):
+def _branch_scope(url):
+    """Path prefix identifying a branch, used to compare promoted evidence."""
+    from ..util.source_policy import decoded_path
+    return decoded_path(url).rstrip('/')
+
+
+def _promoted_evidence_matches(row, url, evidence, fields):
+    """A venue evidence row is misattributed only when a positive signal places it
+    outside the registered branch: a different path on the same domain, a foreign
+    location, or a conflicting Korean city. Missing location data is not a veto."""
+    from ..util.source_policy import FOREIGN_CITY, FOREIGN_COUNTRY, city_tokens
+    website = row.get('venue_website')
+    if not website:
+        return False
+    venue_domain = registrable_domain(website)
+    # Branch path comparison only makes sense within the registered domain; a
+    # promoted page on another domain is not the same property path.
+    scope = _branch_scope(website)
+    if scope:
+        if registrable_domain(url) == venue_domain:
+            url_scope = _branch_scope(url)
+            if url_scope != scope and not url_scope.startswith(scope + '/'):
+                return False
+        if registrable_domain(evidence) == venue_domain:
+            ev_scope = _branch_scope(evidence)
+            if ev_scope != scope and not ev_scope.startswith(scope + '/'):
+                return False
+    location = ' '.join(fields.get(k) or '' for k in ('address', 'sido', 'sigungu')).strip()
+    if FOREIGN_COUNTRY.search(location) or FOREIGN_CITY.search(location):
+        return False
+    city = city_tokens(row.get('venue_city') or '')
+    if not city:
+        return True
+    return not (city_tokens(location) - city)
+
+
+def derive_promoted_targets(rows, *, recorded_official_urls, testing=False, directories=(), revoked=()):
     targets = {}
     profile = None  # loaded once: thousands of promoted rows re-read the profile otherwise
     for row in rows:
@@ -462,6 +524,23 @@ def derive_promoted_targets(rows, *, recorded_official_urls, testing=False):
         else:
             vid = key = 'seed:' + str(uuid5(NAMESPACE_URL, 'hanset-discovery:' + row['id']))
         url = row['fetch_url']
+        from ..source_revocations import key as source_key
+        from ..util.source_policy import FOREIGN_CITY
+        row = dict(row)
+        evidence = row.get('evidence_url')
+        if (not evidence or is_collect_denied(evidence) or source_key(evidence) in revoked
+                or source_key(url) in revoked or not row.get('record_key') or not row.get('revision')):
+            continue
+        try:
+            fields = json.loads(row['fields_json'])
+            location = ' '.join(fields.get(k) or '' for k in ('name','address','sido','sigungu'))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+        if (FOREIGN_CITY.search(location) or FOREIGN_CITY.search(row.get('venue_city') or '')
+                or fields.get('name') and normalize_name(fields['name']) != normalize_name(row['name'])):
+            continue
+        if kind == 'venue' and row.get('venue_website') and not _promoted_evidence_matches(row, url, evidence, fields):
+            continue
         try:
             canonical_requested_url(url, testing=testing)
         except ValueError:
@@ -469,9 +548,11 @@ def derive_promoted_targets(rows, *, recorded_official_urls, testing=False):
         if is_article_title(row['name']):
             continue
         first_party = False
-        if row['official']:
+        if row['official'] and row.get('ownership_evidence') not in (None, '', 'matched_identity'):
             profile = load_profile() if profile is None else profile
-            first_party = official_site(url, profile=profile)
+            first_party = (official_site(url, profile=profile, directories=directories)
+                           and official_site(evidence, profile=profile, directories=directories)
+                           and registrable_domain(evidence) == registrable_domain(url))
         if kind == 'venue':
             if first_party:
                 recorded_official_urls[vid, key].add(url)
@@ -511,7 +592,9 @@ def search_grant(target, spec):
 
 
 def _resolve_leads(target, spec, search, db, clock, *, testing):
-    if not target['domains']:
+    from ..util.source_policy import search_denied
+    if (not target['domains'] or any(is_collect_denied(d) for d in target['domains'])
+            or any(search_denied(spec[k]) for k in ('venue_id', 'field'))):
         return [], 'tavily_unbounded'
     if search is None or db is None:
         return None, 'tavily_skipped'
@@ -537,14 +620,20 @@ def _resolve_leads(target, spec, search, db, clock, *, testing):
 
 def target_jobs(target, urls, *, testing, search_lead=False, dispatchable=True):
     official = target.get('official_urls', target['urls'])
-    authorized = {canonical_requested_url(url, testing=testing) for url in official}
-    fingerprint = target_fingerprint({**target, '_testing': testing}) if authorized else None
+    allowed = [u for u in official if not is_collect_denied(u) and official_site(
+        u, directories=target.get('directory_domains', ()))]
+    target = {**target, 'official_urls': allowed}
+    authorized = {canonical_requested_url(u, testing=testing) for u in allowed
+                  if domain_allowed(u, target['domains'])}
+    grant = (authorized and not search_lead and not target.get('policy_incomplete')
+             and not target.get('manual_identity_ambiguous'))
+    fingerprint = target_fingerprint({**target, '_testing': testing}) if grant else None
     for url in urls:
-        identity = canonical_requested_url(url, testing=testing)
+        if is_collect_denied(url):
+            continue
         auth = None
-        if not search_lead and identity in authorized:
-            auth = {'source_identity': identity, 'requested_url': identity,
-                    'final_url': identity, 'target_fingerprint': fingerprint}
+        if grant and (key := canonical_requested_url(url, testing=testing)) in authorized:
+            auth = dict(requested_url=key, source_identity=key, final_url=key, target_fingerprint=fingerprint)
         yield {
             'venue_id': target['venue_id'], 'venue_key': target['venue_key'], 'name': target['name'],
             'url': url, 'domains': target['domains'],
@@ -553,6 +642,11 @@ def target_jobs(target, urls, *, testing, search_lead=False, dispatchable=True):
             'seed_url': url in target.get('seed_urls', ()),
             'discovery_url': search_lead or url in target.get('discovery_urls', ()),
             'dispatchable': dispatchable,
+            'policy_incomplete': bool(target.get('policy_incomplete')),
+            'shared_domains': target.get('shared_domains', ()),
+            'branch_urls': target.get('branch_urls', ()),
+            'manual_followup': bool(target.get('policy_incomplete') and not search_lead
+                                    and domain_allowed(url, target['domains'])),
         }
 
 
@@ -562,7 +656,8 @@ def resolve_jobs(targets, *, search, db, clock, testing, lead_cache=None, no_sea
     for target in targets:
         jobs.extend(target_jobs(target, target['urls'], testing=testing))
         # Retain cached grants for reconciliation without dispatching a search.
-        restricted = (target['venue_id'], target['venue_key']) in no_search
+        restricted = ((target['venue_id'], target['venue_key']) in no_search
+                      or bool(target['urls']) and all(is_collect_denied(url) for url in target['urls']))
         for spec, domains in search_specs(target):
             grant_target = {**target, 'domains': domains}
             key = search_grant(grant_target, spec)
@@ -594,9 +689,65 @@ def eligible_jobs(jobs, *, grant_scope, testing):
             unsafe += 1
             notes.append({'url': '', 'disposition': 'unsafe_url_skipped'})
             continue
-        if (not venue_identity_safe(job['venue_id'], job['venue_key'], credentials)
+        if (any(job.get(k) and is_collect_denied(job[k]) for k in ('parent_url','fetch_url','final_url'))
+                or not venue_identity_safe(job['venue_id'], job['venue_key'], credentials)
                 or not fetch_url_allowed(job['url'], job['scope_domains'], testing=testing)):
             unsafe += 1
             continue
         eligible.append({**job, 'requested_url': url, 'grant_scope': grant_scope})
     return eligible, notes, unsafe
+
+
+def restrict_targets(targets, directories=frozenset(), *, complete=True, recorded=(), revoked=()):
+    """Apply policy after unions, including frozen and promoted URLs."""
+    result = []
+    from collections import defaultdict
+    from ..util.urls import canonicalize
+    owners, domain_owners = defaultdict(set), defaultdict(set)
+    profile = load_profile()
+    def owner(key, url):
+        owners[canonicalize(url)].add(key)
+        domain_owners[registrable_domain(url)].add(key)
+
+    # Include registered properties even when they currently have no open gaps.
+    for venue in recorded:
+        site = venue.get('website')
+        if site and official_site(site, profile=profile, directories=directories):
+            owner((venue['venue_id'], venue['venue_key']), site)
+    for row in targets:
+        from ..source_revocations import key as source_key
+        from ..util.source_policy import FOREIGN_CITY
+        if FOREIGN_CITY.search(row.get('name', '')):
+            continue
+        urls = [u for u in row['urls'] if not is_collect_denied(u) and source_key(u) not in revoked]
+        if row['urls'] and not urls:
+            continue
+        if not urls and not row.get('tavily') and not row.get('tavily_specs'):
+            continue
+        domains = {d for d in row['domains'] if official_site('https://' + d, profile=profile,
+                                                              directories=directories)}
+        allowed = [u for u in row.get('official_urls', urls) if u in urls
+                   and registrable_domain(u) in domains and official_site(u, profile=profile, directories=directories)]
+        clean = {**row, 'urls': urls, 'official_urls': allowed, 'domains': domains}
+        if not domains or len(urls) != len(row['urls']):
+            clean.update(tavily=None, tavily_specs=[])
+        if directories:
+            clean['directory_domains'] = frozenset(directories)
+        if not complete:
+            clean['policy_incomplete'] = True
+            clean['official_urls'] = []
+        for u in allowed:
+            owner((row['venue_id'], row['venue_key']), u)
+        result.append(clean)
+    for row in result:
+        def unique(url):
+            keys = owners[canonicalize(url)]
+            # Frozen discovery leads cannot displace a unique registered owner.
+            registered = {k for k in keys if not k[0].startswith('seed:')}
+            return (registered or keys) == {(row['venue_id'], row['venue_key'])}
+        row['official_urls'] = [u for u in row['official_urls'] if unique(u)]
+        shared = frozenset(domain for domain in row['domains'] if len(domain_owners[domain]) > 1)
+        if shared:
+            row['shared_domains'] = shared
+            row['branch_urls'] = frozenset(map(canonicalize, row['official_urls']))
+    return result

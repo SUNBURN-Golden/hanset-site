@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 from urllib.parse import quote, urlsplit
 
-NAVER_DOMAINS = frozenset({'naver.com', 'naver.me', 'naver.net', 'pstatic.net'})
+from .util.source_policy import NAVER_DOMAINS, normalized_host, host_matches
 
 _NEWS_DOMAINS = frozenset(
     entry for line in (Path(__file__).parent / 'profiles' / 'kr_news_domains.txt').read_text(
@@ -14,12 +14,12 @@ _NEWS_DOMAINS = frozenset(
 
 
 def is_naver(url):
-    host = (urlsplit(url).hostname or '').lower().rstrip('.')
-    return any(host == domain or host.endswith('.' + domain) for domain in NAVER_DOMAINS)
+    host = normalized_host(url)
+    return host_matches(host, NAVER_DOMAINS)
 
 
 def is_korean_news(url):
-    host = (urlsplit(url).hostname or '').lower().rstrip('.')
+    host = normalized_host(url)
     labels = host.split('.')
     return any('.'.join(labels[index:]) in _NEWS_DOMAINS for index in range(len(labels)))
 

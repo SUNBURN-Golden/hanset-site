@@ -147,12 +147,12 @@ def test_redirect_hops_classified_independently(bot, monkeypatch):
     assert bot.db.execute("SELECT url FROM failures WHERE reason='robots_disallowed'").fetchone()[0] == result.url
 
 
-def test_naver_transport_allowed_without_website_authority(bot, monkeypatch):
+def test_naver_transport_denied_without_website_authority(bot, monkeypatch):
     blog, place = 'https://blog.naver.com/seed-spa-a', 'https://map.naver.com/seed-spa-a'
     calls = fake_requests(monkeypatch, bot.settings.data_dir, lambda _: reply(body=html()))
-    assert bot.fetch(blog).ok and bot.fetch(place).ok
+    assert bot.fetch(blog).outcome == bot.fetch(place).outcome == 'denied'
     assert bot.fetch('https://instagram.com/seed-spa-a').outcome == 'denied'
-    assert calls == [blog, place]
+    assert not calls
     for url in (blog, place, 'https://naver.com', 'https://www.yna.co.kr', 'https://joongang.co.kr'):
         assert not official_site(url)
     content = b'<a href="/hours">Opening hours</a>'
@@ -160,7 +160,7 @@ def test_naver_transport_allowed_without_website_authority(bot, monkeypatch):
     assert not select_subpages(content, 'https://www.yna.co.kr', {'yna.co.kr'})
 
 
-def test_useful_naver_link_becomes_a_third_party_trial(bot):
+def test_naver_link_never_becomes_a_trial(bot):
     from hanset_active.discover import Discovery
     from hanset_active.discover.links import discover
     from hanset_active.extract.html import extract
@@ -168,9 +168,8 @@ def test_useful_naver_link_becomes_a_third_party_trial(bot):
     origin = 'https://spa.example.test'
     blog = 'https://blog.naver.com/seed-spa-a'
     document = extract(html(f'<a href="{blog}">Opening hours</a>'), origin)
-    assert document['links'][0]['kind'] == 'external'
-    task, = discover(Discovery(bot), document, parent_url=origin)
-    assert tuple(bot.db.execute('SELECT kind,url FROM tasks WHERE task_id=?', (task,)).fetchone()) == ('trial', blog)
+    assert not discover(Discovery(bot), document, parent_url=origin)
+    assert not bot.db.execute('SELECT 1 FROM tasks WHERE url=?', (blog,)).fetchone()
     assert not official_site(blog)
 
 
@@ -311,8 +310,9 @@ def test_web_tavily_quota_stops_further_dispatch(bot, monkeypatch):
 def test_web_reopen_releases_only_proven_non_news_and_dispatches(tmp_path, monkeypatch):
     requested = 'https://spa.example.test/hours'
     redirected = 'https://spa.example.test/news'
-    news = 'https://news.naver.com/private'
-    login = 'https://spa.example.test/login'
+    news = 'https://www.yna.co.kr/private'
+    # A permitted URL that revealed a login wall only in its response.
+    login = 'https://spa.example.test/member-guide'
     unknown = 'https://spa.example.test/unknown'
     settings, targets = setup_run(tmp_path, monkeypatch, [requested, redirected, login, unknown])
     clock = FakeClock()
@@ -347,7 +347,7 @@ def test_web_reopen_releases_only_proven_non_news_and_dispatches(tmp_path, monke
 
     calls = fake_pages(monkeypatch, {requested: html()})
     capture_extraction(monkeypatch)
-    result = service.run_web(settings, targets_path=targets, clock=clock, testing=True)
+    result = service.run_web(settings, clock=clock, testing=True)
     assert result['success'] and result['rejections']['robots_hold_reopened'] == 1
     assert calls == [requested]
 

@@ -5,12 +5,12 @@ import json
 from uuid import uuid4
 
 from hanset_active.config import REPO_ROOT
-from hanset_active.crawl_policy import is_naver
+from hanset_active.util.urls import is_collect_denied
 from hanset_active.db import deterministic_id
 from hanset_active.util.timeutil import kst_now
 from hanset_active.util.urls import is_excluded, registrable_domain
 
-from . import CollectError, ModelInvalid, published_priority, runtime, store
+from . import revocations, CollectError, ModelInvalid, published_priority, runtime, store
 from .change_feeds import _mapping
 from .config import domain_allowed, reconfirm_limits
 from .deepseek import Policy, model_only
@@ -51,15 +51,16 @@ def published(directory):
 
 
 def excluded(url):
-    return is_naver(url) or registrable_domain(url) in ('instagram.com', 'instagr.am')
+    return is_collect_denied(url)
 
 
 def holds(ledger, now):
     if ledger is None:
         return set(), set()
     waiting, reviews = set(), set()
+    where = " WHERE scope='default'" if any(c[1]=='scope' for c in ledger.execute('PRAGMA table_info(extraction_retries)')) else ''
     for url, vid, key, state, retry_at in ledger.execute(
-            'SELECT requested_url,venue_id,venue_key,retry_state,retry_at FROM extraction_retries'):
+            'SELECT requested_url,venue_id,venue_key,retry_state,retry_at FROM extraction_retries' + where):
         if state == 'pending' and retry_at > now.isoformat():
             waiting.add((url, vid, key))
         if state == 'review':
@@ -78,7 +79,7 @@ def candidates(db, ledger, grants, targets, jobs, waiting, clock, priority, gaps
     rows = [dict(row) for row in store.reconfirm_candidates(db, grants.scope, kst_now(clock))
             if row['requested_url'] and row['source_url'] and row['final_url']]
     for row in rows:
-        row['source_authorization'] = json.loads(row['authorization_json']) if row['authorization_json'] else None
+        row['source_authorization'] = revocations.effective_auth(db, row, grants.scope)
     revalidate_bindings(rows, targets, testing=grants.testing)
     ambiguous = {(target['venue_id'], target['venue_key']) for target in targets
                  if target.get('manual_identity_ambiguous')}
@@ -89,7 +90,7 @@ def candidates(db, ledger, grants, targets, jobs, waiting, clock, priority, gaps
         if not _identity(row) or venue in ambiguous or row.get('binding_current') == 0:
             states[cid] = 'binding_revoked'
             continue
-        if excluded(url) or excluded(row['final_url']):
+        if excluded(url) or excluded(row['final_url']) or revocations.blocked(db, row, grants.scope):
             continue
         hold = runtime.retry_hold(ledger, row, clock) if ledger is not None else None
         if hold == 'review':
@@ -164,7 +165,7 @@ def classify(db, ledger, work, targets, clock, gaps, claims):
 
 
 def recover(claim, page, changes=None):
-    if not page or page['disposition'] != 'ready':
+    if not page or page['disposition'] != 'ready' or revocations.veto(claim) or revocations.veto(page):
         return [], 'source_unavailable'
     auth = claim['source_authorization']
     if page['final_url'] != claim['final_url'] or auth != page['source_authorization']:
@@ -228,11 +229,19 @@ def parse_batch(answer, docs):
     return parse_items(answer, docs, web=True)
 
 
-def dispatch(router, provider, batch, answers):
+def dispatch(router, provider, batch, answers, db=None):
+    from .source_metrics import inputs
+    batch = {key: doc for key, doc in batch.items()
+             if not (db is not None and revocations.blocked(db, doc.get('_binding', {})))
+             and not is_collect_denied(key[0]) and not (doc.get('_source') and is_collect_denied(doc['_source']))}
+    if not batch:
+        return None
     docs = list(batch.values())
     try:
-        parsed = router.ask(payload_items(docs), policy=Policy.EXTRACTION, reconfirm_provider=provider,
-                            validate=lambda answer: parse_batch(answer, docs))
+        with inputs('reconfirm', [(key[0], doc.get('_binding', {}).get('final_url'))
+                                  for key, doc in batch.items()]):
+            parsed = router.ask(payload_items(docs), policy=Policy.EXTRACTION, reconfirm_provider=provider,
+                                validate=lambda answer: parse_batch(answer, docs))
     except CollectError as error:
         if error.reason != 'model_invalid':
             quota = error.reason in ('model_rate_limited', 'model_insufficient_balance')
@@ -333,6 +342,9 @@ def run(db, ledger, grants, targets, jobs, waiting, directory, clock, router, fe
             if stop:
                 pending.append((attempt, claim, None, None))
                 continue
+            if revocations.blocked(db, claim, grants.scope):
+                pending.append((attempt, claim, None, 'source_unavailable'))
+                continue
             rid = claim['receipt_id'], claim['rules_input_hash']
             if rid not in evidence:
                 page = fetch(claim['requested_url'], claim['job'])
@@ -351,14 +363,18 @@ def run(db, ledger, grants, targets, jobs, waiting, directory, clock, router, fe
                 key = (claim['requested_url'], claim['content_hash'], doc['offset'])
                 if key not in answers and key not in batch and not stop:
                     if batch and not batches_fit(payload_items([*batch.values(), doc])):
-                        stop = dispatch(router, provider, batch, answers)
+                        stop = dispatch(router, provider, batch, answers, db)
                         batch.clear()
                     if not stop:
-                        batch[key] = doc
+                        batch[key] = dict(doc, _binding=claim)
             pending.append((attempt, claim, key, reason))
         if batch and not stop:
-            stop = dispatch(router, provider, batch, answers)
+            stop = dispatch(router, provider, batch, answers, db)
         for attempt, claim, key, reason in pending:
+            if revocations.blocked(db, claim, grants.scope):
+                with db:
+                    revocations.revoke_receipt(db, claim['receipt_id'], 'source_revoked', scope=grants.scope)
+                continue
             answer = answers.get(key)
             if answer and answer[2] in (None, 'model_invalid'):
                 reason = outcome(claim, answer)

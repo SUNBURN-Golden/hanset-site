@@ -326,7 +326,7 @@ def test_http_receipt_endpoint_is_ineligible(setup, endpoint):
 @pytest.mark.parametrize('case,exclusion', [
     ('instagram_pair', None), ('same_domain', None), ('redirect_overlap', None), ('same_hash', None),
     ('unsupported_suffix', 'source_domain_unreviewed'), ('suffix_only', 'source_domain_unreviewed'),
-    ('ip', 'source_domain_unreviewed'), ('malformed_host', 'source_domain_unreviewed'),
+    ('ip', 'source_domain_unreviewed'), ('malformed_host', 'invalid_source_url'),
     ('manual_chain', None), ('recorded_chain', None), ('naver_family', None),
     ('reviewed_mirror', None), ('redirect_to_reviewed_mirror', None),
     ('redirect_to_ambiguous_approval', 'ambiguous_source_approval'),
@@ -363,7 +363,11 @@ def test_ineligible_or_related_claims_do_not_pair(setup, monkeypatch, case, excl
         approvals = [approval(A), approval(B)]
     elif case == 'naver_family':
         left, right = 'https://blog.naver.com/sample', 'https://sample.pstatic.net/hours'
-        approvals = [approval(left, review_only=True), approval(right, review_only=True)]
+        from hanset_active.collect.promotion_policy import load_policy
+        mixed = load_policy(policy(settings, approval(A), approval(left, review_only=True),
+                                   approval(right, review_only=True)))
+        assert mixed['retired'] == 2 and [row['source_url'] for row in mixed['approvals']] == [A]
+        return
     elif case in ('reviewed_mirror', 'redirect_to_reviewed_mirror', 'ambiguous_origin',
                   'redirect_to_ambiguous_approval'):
         alias = 'https://beta.test/reviewed'
@@ -388,6 +392,12 @@ def test_ineligible_or_related_claims_do_not_pair(setup, monkeypatch, case, excl
     elif case == 'venue_mismatch':
         approvals = [approval(B, venue_key='different')]
     add(settings, left, **left_metadata)
+    if case == 'malformed_host':
+        # Unsafe host syntax must be rejected even before promotion.
+        from hanset_active.collect import CollectError
+        with pytest.raises(CollectError):
+            add(settings, right, **right_metadata)
+        return
     add(settings, right, **right_metadata)
     if approvals:
         monkeypatch.setenv('HANSET_COLLECT_PROMOTION_POLICY', str(policy(settings, *approvals)))
@@ -405,7 +415,6 @@ def test_ineligible_or_related_claims_do_not_pair(setup, monkeypatch, case, excl
         'same_hash': ['same_content_hash'],
         'manual_chain': ['shared_owner'],
         'recorded_chain': ['shared_owner'],
-        'naver_family': ['shared_owner'],
         'reviewed_mirror': ['shared_document_origin'],
         'redirect_to_reviewed_mirror': ['shared_document_origin'],
     }.get(case, [])
@@ -586,7 +595,7 @@ def test_policy_proposal_filters_inventory_and_uses_exclusive_private_output(set
     targets = plan.assemble_targets(settings, now=clock.now(), include_watchlist=False)['authorization']
     ambiguous = next(row for row in targets if row['venue_id'] == 'ambiguous')
     assert ambiguous['manual_identity_ambiguous']
-    assert source_authorization(ambiguous, 'https://unique.com/hours')
+    assert not source_authorization(ambiguous, 'https://unique.com/hours')
     # The recorded domain used for the ambiguous manual identity is not itself a proposal.
     with closing(active_connect(settings.active_dir / 'active.sqlite3')) as db, db:
         db.execute("DELETE FROM gaps WHERE venue_id='v002'")
@@ -697,7 +706,8 @@ def test_successful_official_group_excludes_only_its_group_rejection(setup):
     _targets(settings.data_dir / 'web_targets.json', A, venue_id='sample', venue_key='sample')
     target, = plan.assemble_targets(settings, now=clock.now(), testing=True)['authorization']
     add(settings, A, source_type='own_site', requested_url=A, final_url=A, domains=target['domains'],
-        authorization=source_authorization(target, A, testing=True), testing=True, text_hash='shared')
+        authorization=source_authorization(target, A, testing=True), testing=True, text_hash='shared',
+        hash_version=store.FULL_HASH_VERSION, grant_scope='default')
     (settings.data_dir / 'promotion_policy.json').write_bytes(policy(settings, approval(A)).read_bytes())
     add(settings, B, value={**HOURS, 'scope': 'weekend'})
     mixed = run_backfill(settings, clock=clock, testing=True)

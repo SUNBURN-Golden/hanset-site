@@ -83,6 +83,15 @@ def test_portals_closed_nonapplicable_and_stale_satisfied_gaps_excluded(env, mon
     assert assembly(env)['targets'] == []
 
 
+def test_revoked_filled_gap_reselects_only_clean_website(env):
+    _, clock, db = env
+    target = eligible(db, 1, website='https://venue1.example/hours')
+    old = fact(db, target, now=kst_now(clock), source='https://hycoach.ai/visit')
+    gap(db, target, state='filled', obs=old)
+    assert assembly(env)['targets'] == [first_party(target)]
+    assert db.execute('SELECT state FROM gaps').fetchone()[0] == 'filled'
+
+
 def test_http_only_is_not_rewritten_but_independent_domain_can_be_used(env):
     _, _, db = env
     eligible(db, 1, website='http://venue1.example/sauna/hours')
@@ -164,7 +173,10 @@ def test_seed_only_targets_are_stable_web_only_and_read_only(env):
     assert list(db.iterdump()) == before
     with db:
         db.execute("UPDATE run_checkpoints SET cursor='old' WHERE checkpoint_id='seed_freeze'")
-    assert assembly(env)['targets'] == [by_name['Seed Spa A']]
+    # Only the redirect restriction changes when the other property disappears.
+    single, = assembly(env)['targets']
+    assert by_name['Seed Spa A'] == dict(single, shared_domains=frozenset({'example.test'}),
+                                         branch_urls=frozenset({url}))
 
 
 @pytest.mark.parametrize('name,domain,website,approved', [
@@ -376,7 +388,8 @@ def test_snapshot_reuse_and_mid_snapshot_failure_discards_partial_derivation(env
         return original(db, *args, **kwargs)
     monkeypatch.setattr(planning, '_snapshot_rows', failed)
     result = assembly(env)
-    assert result['db_status'] == 'unreadable' and result['targets'] == [first_party(manual)]
+    assert result['db_status'] == 'unreadable' and result['targets'][0]['urls'] == manual['urls']
+    assert result['targets'][0]['policy_incomplete'] and not result['targets'][0]['official_urls']
     assert codes(result)['active_db_unreadable'] == 1
     assert result['snapshot'][0][0]['identity_status'] == 'unknown'
     assert _change_targets(settings) is None

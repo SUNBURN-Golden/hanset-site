@@ -3,9 +3,10 @@ import re
 from lxml.etree import XMLSyntaxError
 from urllib.parse import urljoin, urlsplit, unquote
 from ..extract import sitemap, feed, html
+from ..util.urls import is_collect_denied
 
 def expand(context,url, *, depth=0, parent_url=None, max_children=20, max_candidates=60, slug_include=(), slug_exclude=(), child_include=(), via="sitemap", _seen=None, _children=None):
-    if depth>2: return []
+    if depth>2 or is_collect_denied(url) or parent_url and is_collect_denied(parent_url): return []
     seen=_seen if _seen is not None else set()
     children=_children if _children is not None else [0]
     if max_candidates<=0: return []
@@ -19,6 +20,7 @@ def expand(context,url, *, depth=0, parent_url=None, max_children=20, max_candid
     except (ValueError,TypeError,XMLSyntaxError): return []
     if doc['kind']=='index':
         for child in doc['urls']:
+            if is_collect_denied(child): continue
             if child_include and not any(re.search(term,unquote(child),re.I) for term in child_include): continue  # category restriction
             if children[0]>=min(20,max_children): break
             children[0]+=1
@@ -27,6 +29,7 @@ def expand(context,url, *, depth=0, parent_url=None, max_children=20, max_candid
     else:
         for entry in doc['entries']:
             link=entry['url']
+            if is_collect_denied(link): continue
             path=unquote(urlsplit(link).path)
             if slug_include and not any(re.search(term,path,re.I) for term in slug_include): continue
             if any(re.search(term,path,re.I) for term in slug_exclude): continue
@@ -53,6 +56,7 @@ def advertised_sitemaps(text):
     return re.findall(r'^\s*Sitemap:\s*(\S+)', text, re.I | re.M)
 
 def robots_sitemaps(context, origin):
+    if is_collect_denied(origin): return []
     result = context.get(urljoin(origin, '/robots.txt'), kind='robots')
     roots = [urljoin(origin, '/sitemap.xml')]
     if result and result.ok:
@@ -63,6 +67,7 @@ def robots_sitemaps(context, origin):
     return tasks
 
 def expand_feed(context,url):
+    if is_collect_denied(url): return []
     result=context.get(url,kind='feed')
     if not result or not result.ok: return []
     tasks=[]
@@ -77,7 +82,7 @@ def list_pages(context,url, *, max_pages=8, url_filter='', low_prior=False):
     tasks=[];queue=[url];seen=set();hashes=set()
     while queue and len(seen)<min(8,max_pages):
         current=queue.pop(0)
-        if current in seen: continue
+        if current in seen or is_collect_denied(current): continue
         seen.add(current)
         result=context.get(current)
         if not result or not result.ok: continue
@@ -86,6 +91,7 @@ def list_pages(context,url, *, max_pages=8, url_filter='', low_prior=False):
         doc=html.extract(result.content,current)
         for link in doc['links']:
             target=link['url']
+            if is_collect_denied(target): continue
             if link['kind']=='next_page' or re.search(r'[?&]page=\d+|/page/\d+',target) or link['text'].isdigit():
                 if urlsplit(target).netloc==urlsplit(current).netloc and target not in seen: queue.append(target)
                 continue

@@ -179,8 +179,9 @@ def test_official_candidate_url_rejections(url):
     ('http://instagram.com/silver/', None), ('https://instagram.com/a..b/', None),
 ])
 def test_instagram_profile_only(url, handle):
-    outcome = search(Mock(return_value=Response({'results': [{'url': url}]})), target='instagram_handle')
-    assert [lead.handle for lead in outcome.leads] == ([handle] if handle else [])
+    post = Mock(return_value=Response({'results': [{'url': url}]}))
+    assert not search(post, target='instagram_handle').leads
+    post.assert_not_called()
 
 
 def test_rate_limit_cooldown_is_persisted_and_bounded():

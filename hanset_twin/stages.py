@@ -3,6 +3,10 @@ import csv
 import hashlib
 import json
 import re
+import sqlite3
+from hanset_active import source_revocations as decisions
+from hanset_active.util.source_policy import FOREIGN_CITY, POLICY_VERSION, collection_denial
+from hanset_active.util.documents import classify
 from collections import Counter, defaultdict
 from functools import cached_property
 from pathlib import Path
@@ -20,7 +24,7 @@ from hanset_active.extract import fields as field_rules
 from hanset_active.util.pii import strip_pii
 from hanset_active.util.urls import is_collect_denied, is_denied, registrable_domain, canonicalize
 from hanset_active.extract.validation import (ACTIVE_VALIDATION_VERSION, _roundup_section,
-                                              page_verdict, portals as _portals)
+                                              page_verdict, portals as _portals, stored_validation)
 
 from . import ontology as onto
 from . import prices
@@ -29,14 +33,14 @@ from .store import dumps
 
 
 def _own_site(url):
-    if url and not (is_naver(url) or is_korean_news(url) or registrable_domain(url) in _portals()):
+    if url and official_site(url) and registrable_domain(url) not in _portals():
         return url
     return ''
 
 CSV_COLUMNS_TEXT = ('notable', 'notes', 'price_note')
 SUPPORTED_NOTE = {
     'instagram.com': 'Required source, NOT collected: login wall and no approved Graph API token. No account rotation, impersonation or proxies.',
-    'naver.com': 'Portal/news umbrella; only public non-news pages may be used as source claims. Korean news hosts follow robots.txt. No extension/scraping bypass.',
+    'naver.com': 'Automated collection prohibited.',
     'catchtable.co.kr': 'Booking platform. Venue information is third-party evidence.',
 }
 
@@ -45,6 +49,16 @@ class Ctx:
         self.db, self.active, self.csv_path, self.run_id, self.clock, self.batch = db, active, Path(csv_path), run_id, clock, batch
         self.snippets_path = Path(snippets_path)
         self._active_docs = {}
+
+    @cached_property
+    def directories(self):
+        if self.active is None:
+            return frozenset()
+        from hanset_active.discover import listings
+        try:
+            return listings.snapshot(self.active)
+        except (sqlite3.Error, ValueError, TypeError, RecursionError):
+            return None
 
     @cached_property
     def snippets(self):
@@ -59,12 +73,15 @@ def discover(ctx, cursor):
     db, at = ctx.db, onto.now_iso(ctx.clock)
     n = 0
     structured = getattr(ctx, 'structured_only', False)
-    denied = is_collect_denied if structured else is_denied
     if ctx.active is not None:
-        for s in ctx.active.execute('SELECT domain, state, source_type, reason FROM sources'):
-            supported = int(s['state'] in ('registered', 'deprioritized') and not denied('https://' + s['domain']))
+        for s in ctx.active.execute('SELECT domain, url, state, source_type, reason FROM sources'):
+            supported = int(s['state'] in ('registered', 'deprioritized') and not decisions.denied(ctx.active, 'https://' + s['domain'], s['url']))
+            kind = s['source_type']
+            if kind in ('own_site', 'official_directory') and (not supported or ctx.directories is None
+                    or kind == 'official_directory' or not official_site('https://' + s['domain'], directories=ctx.directories)):
+                kind = 'third_party'
             db.execute('INSERT OR REPLACE INTO source_rights VALUES (?,?,?,?,?,?,?,?,?)',
-                (s['domain'], s['source_type'], json.dumps(['name', 'address', 'website', 'hours', 'closures', 'price_day_pass',
+                (s['domain'], kind, json.dumps(['name', 'address', 'website', 'hours', 'closures', 'price_day_pass',
                  'bath_composition', 'sauna_temp_c', 'cold_bath_temp_c', 'rapid_cold_plunge', 'foreigner_policy', 'tattoo_policy']),
                  'public_page_factual', 7, ('facts and validation metadata' if getattr(ctx, 'structured_only', False)
                                           else 'facts: keep history; quotes: 365 days; raw HTML stays in active store'), supported,
@@ -84,15 +101,15 @@ def _discover_active_branches(ctx, at, *, existing_only=False):
         if _owner_excluded(row['name'], row['name_ko'], row['website']):
             continue
         ref = 'active:' + row['venue_key']
-        if not existing_only:
+        if not existing_only and not _foreign(row):
             ctx.db.execute('''INSERT OR IGNORE INTO candidate_branches
                 (subject_ref,name,name_ko,website,city,origin,updated_at) VALUES (?,?,?,?,?,'active_store',?)''',
                 (ref, row['name'], row['name_ko'], row['website'], row['city'], at))
-        if onto.subject_reason(row):
-            ctx.db.execute("""UPDATE candidate_branches SET name=?, name_ko=?, website=?, updated_at=?
+        if not existing_only or onto.subject_reason(row) or _foreign(row):
+            ctx.db.execute("""UPDATE candidate_branches SET name=?, name_ko=?, website=?, city=?, updated_at=?
                 WHERE subject_ref=? AND origin='active_store'
                   AND coalesce(resolution,'') NOT IN ('not_a_venue','not_sauna')""",
-                (row['name'], row['name_ko'], row['website'], at, ref))
+                (row['name'], row['name_ko'], row['website'], row['city'], at, ref))
         n += 1
     return n
 
@@ -192,7 +209,7 @@ def incremental_fetch(ctx, cursor):
             # The older store has no scheduled evidence to ingest.
             rows = []
         elif structured:
-            rows = ctx.active.execute('''SELECT DISTINCT d.raw_id, d.canonical_url, d.url, d.fetched_at,
+            rows = ctx.active.execute('''SELECT DISTINCT d.raw_id, d.canonical_url, d.url, d.parent_url, d.fetched_at,
                        d.content_hash, coalesce(r.recorded_at,d.fetched_at) AS visible_at
                 FROM raw_documents d JOIN observations o ON o.raw_id=d.raw_id
                 JOIN active_evidence_ready r ON r.raw_id=d.raw_id
@@ -201,16 +218,16 @@ def incremental_fetch(ctx, cursor):
                 ORDER BY visible_at,d.raw_id''',
                 (cur.get('visible_at', cur['fetched_at']), cur.get('raw_id', ''))).fetchall()
         else:
-            rows = ctx.active.execute('''SELECT DISTINCT d.raw_id, d.canonical_url, d.url, d.fetched_at,
+            rows = ctx.active.execute('''SELECT DISTINCT d.raw_id, d.canonical_url, d.url, d.parent_url, d.fetched_at,
                        d.content_hash, d.fetched_at AS visible_at FROM raw_documents d
-                JOIN observations o ON o.raw_id=d.raw_id WHERE d.outcome='ok' AND d.fetched_at>?
-                ORDER BY d.fetched_at, d.raw_id''', (cur['fetched_at'],)).fetchall()
+                JOIN observations o ON o.raw_id=d.raw_id WHERE d.outcome='ok' AND (d.fetched_at,d.raw_id)>(?,?)
+                ORDER BY d.fetched_at, d.raw_id''', (cur['fetched_at'],cur.get('raw_id',''))).fetchall()
         for r in rows:
-            if (is_collect_denied if structured else is_denied)(r['canonical_url']):
+            cur.update(fetched_at=r['fetched_at'], visible_at=r['visible_at'], raw_id=r['raw_id'])
+            if decisions.denied(ctx.active, r['url'], r['canonical_url'], r['parent_url']):
                 continue
             db.execute('INSERT OR IGNORE INTO work_items VALUES (?,?,?,?,?,?,NULL,?,?)',
                        (r['raw_id'], 'active_store', r['canonical_url'], r['url'] or r['canonical_url'], r['fetched_at'], r['content_hash'], _seq(db), at))
-            cur.update(fetched_at=r['fetched_at'], visible_at=r['visible_at'], raw_id=r['raw_id'])
             n += 1
     for item, (_, row) in _load_csv_rows(ctx).items():
         if _excluded(row) or db.execute('SELECT 1 FROM work_items WHERE item_id=?', (item,)).fetchone():
@@ -454,6 +471,10 @@ def _active_obs_verdict(ctx, obs, raw, venue):
             cache[raw['raw_id']] = html_rules.extract(Path(raw['blob_path']).read_bytes(), url)
         except (OSError, TypeError):
             cache[raw['raw_id']] = None
+    if cache[raw['raw_id']]:
+        reason = classify(cache[raw['raw_id']], url)['reason']
+        if reason and reason not in ('framework_asset', 'static_asset'):
+            return reason
     return page_verdict(obs, cache[raw['raw_id']], url, raw['content_type'], venue, portal_domains=_portals())
 
 
@@ -461,7 +482,7 @@ def _validation_metadata(locator):
     try:
         data = json.loads(locator or '{}')
         saved = data.get('validation') if isinstance(data, dict) else None
-        if (isinstance(saved, dict) and saved.get('version') == ACTIVE_VALIDATION_VERSION
+        if (isinstance(saved, dict) and saved.get('version') in (1, ACTIVE_VALIDATION_VERSION)
                 and 'reason' in saved and re.fullmatch(r'[0-9a-f]{64}', saved.get('evidence_hash', ''))):
             return saved
     except (TypeError, ValueError):
@@ -474,21 +495,22 @@ def _has_validated_evidence(locator):
     return validation is not None and validation['reason'] is None
 
 
-def _stored_validation(observation):
-    saved = _validation_metadata(observation['locator'])
-    if saved is not None:
-        return saved
-    return {'reason': 'validation_missing', 'section': None}
+def _stored_validation(ctx, observation):
+    return stored_validation(ctx.active, observation) or {'reason': 'validation_missing', 'section': None}
+
+
+def _held(db, origin_ref):
+    return db.execute('SELECT 1 FROM source_holds WHERE origin_ref=?', (origin_ref,)).fetchone() is not None
 
 
 def _extract_structured_item(ctx, w, observations):
     groups = {}
     for obs in observations:
-        validation = _stored_validation(obs)
+        validation = _stored_validation(ctx, obs)
         if obs['field'] == 'bath_composition' and not validation['reason']:
             groups.setdefault((obs['venue_key'], validation['section']), set()).update(json.loads(obs['value_json']))
     for obs in observations:
-        validation = _stored_validation(obs)
+        validation = _stored_validation(ctx, obs)
         field, value = obs['field'], json.loads(obs['value_json'] or 'null')
         if field == 'bath_composition':
             value = sorted(groups.get((obs['venue_key'], validation['section']), value or []))
@@ -509,7 +531,19 @@ def _extract_structured_item(ctx, w, observations):
 
 def _extract_active_item(ctx, w):
     raw = ctx.active.execute('SELECT * FROM raw_documents WHERE raw_id=?', (w['item_id'],)).fetchone()
-    observations = ctx.active.execute('SELECT * FROM observations WHERE raw_id=?', (w['item_id'],)).fetchall()
+    if raw and decisions.denied(ctx.active, raw['url'], raw['canonical_url'], raw['parent_url']):
+        return
+    observations = []
+    for item in ctx.active.execute('SELECT * FROM observations WHERE raw_id=?', (w['item_id'],)):
+        o = dict(item)
+        url = o['source_url']
+        if _held(ctx.db, o['obs_id']) or decisions.denied(ctx.active, url):
+            continue
+        if o['source_type'] in ('own_site', 'official_directory') and (
+                ctx.directories is None or not official_site(url, directories=ctx.directories)
+                or o['source_type'] == 'official_directory'):
+            o.update(source_type='third_party', label_status='source_claim')
+        observations.append(o)
     if getattr(ctx, 'structured_only', False) or (raw is not None and not raw['blob_path']):
         _extract_structured_item(ctx, w, observations)
         return
@@ -617,14 +651,146 @@ def reject_ineligible_subjects(db, at):
     return exclusions
 
 
+def _foreign(row):
+    return bool(FOREIGN_CITY.search((row['city'] or '') + ' ' + (row['name'] or ''))
+                or row['website'] and collection_denial(row['website']) in ('foreign_branch', 'foreign_event'))
+
+
+def _compatible(db, c, bid):
+    if not bid or _foreign(c):
+        return False
+    site = c['website']
+    for city, other in db.execute("""SELECT city,website FROM candidate_branches
+            WHERE branch_id=? AND subject_ref!=? AND (origin='verified_csv' OR resolution='new')""",
+            (bid, c['subject_ref'])):
+        if city and c['city'] and city.casefold() != c['city'].casefold():
+            return False
+        if site and other and onto.brand_domain(site) and onto.brand_domain(other):
+            if onto.brand_domain(site) != onto.brand_domain(other):
+                return False
+            a, b = _branch_path(site), _branch_path(other)
+            if a and b and not (a == b or a.startswith(b + '/') or b.startswith(a + '/')):
+                return False
+    return True
+
+
+def _contested_ownership(db, subject_ref, branch):
+    """A branch that was accepted can later be claimed by another subject with the
+    same site or the same domain in a different city. That change must invalidate
+    the earlier source check instead of reusing its cached verdict. A subject that
+    is itself excluded as a non-venue is never a competing owner."""
+    if not branch or not branch['website']:
+        return False
+    site_key = _url_key(branch['website'])
+    dom = onto.brand_domain(branch['website'])
+    for other in db.execute("""SELECT branch_id, website, city, name, name_ko, resolution
+                               FROM candidate_branches
+                               WHERE subject_ref != ? AND website IS NOT NULL""", (subject_ref,)).fetchall():
+        if other['resolution'] in ('not_sauna', 'not_a_venue') or onto.subject_reason(other):
+            continue  # a rejected non-venue is not a competing owner
+        if branch['branch_id'] and other['branch_id'] and other['branch_id'] == branch['branch_id']:
+            continue  # a merged alias of the same branch, not a competing owner
+        same_site = bool(site_key and site_key == _url_key(other['website']))
+        same_domain_conflict = bool(dom and onto.brand_domain(other['website']) == dom
+                                    and (other['city'] or '').casefold() != (branch['city'] or '').casefold())
+        if same_site or same_domain_conflict:
+            return True
+    return False
+
+
+def _revisit_sources(ctx, at):
+    """Revoke only the affected evidence. Keep history and unrelated branch aliases."""
+    db = ctx.db
+    revision, retired = decisions.snapshot(decisions.directory(ctx.active))
+    scope = deterministic_id(POLICY_VERSION, sorted(ctx.directories or ()))
+    checked = 0
+    for c in db.execute("""SELECT c.*,w.canonical_url,w.source_url AS original FROM candidates c
+            JOIN work_items w USING(item_id) WHERE w.origin='active_store'
+            AND (c.verdict='accepted' OR c.verdict IS NULL)""").fetchall():
+        url = c['source_url']
+        raw = ctx.active.execute('SELECT * FROM raw_documents WHERE raw_id=?', (c['item_id'],)).fetchone() if ctx.active is not None else None
+        urls = [url, c['canonical_url'], c['original']]
+        obs = ctx.active.execute('SELECT * FROM observations WHERE obs_id=?',
+                                 (c['origin_ref'],)).fetchone() if ctx.active is not None else None
+        if obs:
+            urls.append(obs['source_url'])
+        if raw:
+            urls.extend((raw['url'], raw['canonical_url'], raw['parent_url']))
+        branch = db.execute('SELECT * FROM candidate_branches WHERE subject_ref=?', (c['subject_ref'],)).fetchone()
+        invalid = bool(branch and (_foreign(branch) or c['branch_id'] and
+                       (branch['branch_id'] != c['branch_id'] or not _compatible(db, branch, c['branch_id']))
+                       or _contested_ownership(db, c['subject_ref'], branch)))
+        if obs and c['source_type'] == 'own_site':
+            invalid |= obs['source_type'] != 'own_site' or obs['source_url'] != url
+        denied = any(u and (collection_denial(u) or decisions.key(u) in retired) for u in urls)
+        invalid |= _held(db, c['origin_ref']) or (c['source_type'] in ('own_site','official_directory') and (
+            not official_site(url, directories=ctx.directories or ()) or c['source_type'] == 'official_directory'))
+        saved = _validation_metadata(c['locator'])
+        if ctx.active is not None and not denied:
+            if saved:
+                if obs:
+                    current = _stored_validation(ctx, obs)
+                    if current.get('version') and current['reason']:
+                        invalid = True
+                if saved['version'] == 1:
+                    venue = ctx.active.execute('SELECT * FROM venues WHERE venue_key=?',
+                                             (c['subject_ref'].removeprefix('active:'),)).fetchone()
+                    website = venue and venue['website']
+                    invalid |= bool(website and (is_collect_denied(website) or c['source_type'] == 'own_site'
+                                    and registrable_domain(url) != registrable_domain(website)))
+                    # Legacy evidence hashes identify a quote, never its country.
+                    # A retained page can resolve a foreign branch or athlete.
+                    if raw and raw['blob_path'] and not denied and obs and not getattr(ctx, 'structured_only', False):
+                        verdict = _active_obs_verdict(ctx, obs, raw, venue)
+                        invalid |= verdict in ('personal_data', 'foreign_document', 'unattributed_event')
+        # The cache key must include the current ownership/attribution verdict,
+        # otherwise a later ownership change reuses the earlier accepted result.
+        stamp = deterministic_id(scope, urls, obs['locator'] if obs else None,
+                                 branch['website'] if branch else None, c['source_type'], c['origin_ref'], c['branch_id'], c['locator'], invalid)
+        if not invalid and db.execute("""SELECT 1 FROM source_checks WHERE cand_id=? AND
+                policy_version=? AND revision=? AND evidence_key=?""",
+                (c['cand_id'], POLICY_VERSION, revision, stamp)).fetchone():
+            continue
+        db.execute('INSERT OR REPLACE INTO source_checks VALUES (?,?,?,?)',
+                   (c['cand_id'], POLICY_VERSION, revision, stamp))
+        checked += int(c['verdict'] == 'accepted')
+        if not denied and not invalid:
+            continue
+        db.execute('INSERT OR IGNORE INTO source_holds VALUES (?,?,?,?)',
+                   (c['origin_ref'], POLICY_VERSION, 'denied_source' if denied else 'attribution_unconfirmed', at))
+        db.execute("""UPDATE candidates SET verdict='rejected',verdict_reason='source_policy',
+                      branch_id=NULL WHERE cand_id=?""", (c['cand_id'],))
+        for fact in db.execute('''SELECT * FROM facts WHERE effective_to IS NULL
+                AND origin_ref=?''', (c['origin_ref'],)).fetchall():
+            closed = max(fact['effective_from'], at)
+            db.execute("""UPDATE facts SET effective_to=?, closed_reason='evidence_removed'
+                          WHERE fact_id=?""", (closed, fact['fact_id']))
+            db.execute('INSERT OR IGNORE INTO corrections VALUES (?,?,?,?,?,?,?)',
+                       (deterministic_id('corr', fact['fact_id'], None), fact['entity_id'], fact['attribute'],
+                        fact['fact_id'], None, 'evidence_removed', closed))
+    for ref, url, name, city in db.execute("""SELECT subject_ref,website,name,city FROM candidate_branches
+        WHERE origin='active_store' AND
+        coalesce(resolution,'') NOT IN ('not_a_venue','not_sauna','source_policy')""").fetchall():
+        affected = db.execute("""SELECT 1 FROM candidates WHERE subject_ref=?
+                       AND verdict_reason='source_policy'""", (ref,)).fetchone()
+        if (url and (is_collect_denied(url) or decisions.key(url) in retired)) or affected or FOREIGN_CITY.search((city or '') + ' ' + (name or '')):
+            db.execute("""UPDATE candidate_branches SET branch_id=NULL,resolution='source_policy',updated_at=?
+                WHERE subject_ref=? AND NOT EXISTS (SELECT 1 FROM candidates WHERE subject_ref=?
+                AND (verdict='accepted' OR verdict IS NULL) AND source_type='own_site')""", (at, ref, ref))
+
+
+    return checked
+
+
 def entity_resolution(ctx, cursor):
     """CSV rows are the curated branch list. An active-bot venue joins a CSV branch only on an exact
     branch-keeping name match or the exact same website URL. Same domain alone (e.g. two hotels of one
     chain) is never merged; it goes to review. Article/listicle 'venues' without a venues row stay unresolved."""
     db, at, n = ctx.db, onto.now_iso(ctx.clock), 0
     reject_ineligible_subjects(db, at)
+    _revisit_sources(ctx, at)
     rows = db.execute("""SELECT * FROM candidate_branches WHERE branch_id IS NULL
-        AND coalesce(resolution,'') NOT IN ('not_a_venue','not_sauna')
+        AND coalesce(resolution,'') NOT IN ('not_a_venue','not_sauna','source_policy')
         ORDER BY origin DESC, subject_ref""").fetchall()
     for c in rows:  # verified_csv first (DESC on origin)
         if _owner_excluded(c['name'], c['name_ko'], c['website']):
@@ -644,7 +810,7 @@ def entity_resolution(ctx, cursor):
         db.execute("UPDATE candidates SET verdict='rejected', verdict_reason='unresolved_subject' WHERE subject_ref=? AND verdict IS NULL", (subject,))
     db.execute("""UPDATE candidates SET branch_id=(SELECT branch_id FROM candidate_branches b
         WHERE b.subject_ref=candidates.subject_ref) WHERE branch_id IS NULL
-        AND coalesce(verdict_reason,'') NOT IN ('not_a_venue','not_sauna')""")
+        AND coalesce(verdict_reason,'') NOT IN ('not_a_venue','not_sauna','source_policy')""")
     return cursor, n
 
 def _url_key(u):
@@ -652,20 +818,25 @@ def _url_key(u):
     except Exception: return None
 
 def _match(db, c):
+    if _foreign(c):
+        return None, 'source_policy'
     keys = {onto.branch_key(c['name']), onto.branch_key(c['name_ko'])} - {''}
-    for k in keys:
-        hit = db.execute("SELECT a.entity_id FROM aliases a JOIN eligible_entities e USING(entity_id) WHERE e.entity_type='branch' AND a.normalized=?", (k,)).fetchall()
-        if len(hit) == 1: return hit[0][0], 'name_exact'
+    hits = {row[0] for k in keys for row in db.execute('''SELECT a.entity_id FROM aliases a
+            JOIN eligible_entities e USING(entity_id) WHERE e.entity_type='branch' AND a.normalized=?''', (k,))}
     dom = onto.brand_domain(c['website'])
+    if len(hits) == 1:
+        bid = next(iter(hits))
+        if _compatible(db, c, bid):
+            return bid, 'name_exact'
     if dom:
         u = _url_key(c['website'])
         hit = db.execute("SELECT entity_id FROM external_ids JOIN eligible_entities USING(entity_id) WHERE system='website' AND external_id=?", (u,)).fetchall()
-        if len(hit) == 1: return hit[0][0], 'website_exact'
+        if len(hit) == 1 and _compatible(db, c, hit[0][0]): return hit[0][0], 'website_exact'
         same = db.execute("SELECT entity_id FROM external_ids JOIN eligible_entities USING(entity_id) WHERE system='domain' AND external_id=?", (dom,)).fetchall()
         if same:
             db.execute('INSERT OR IGNORE INTO review_queue VALUES (?,?,?,?,?,?)', (deterministic_id('rq', 'possible_same', c['subject_ref']), 'possible_same_branch', c['subject_ref'],
                        json.dumps({'domain': dom, 'branches': [s[0] for s in same], 'reason': 'same domain only; branches are never auto-merged'}), 'open', onto.now_iso()))
-    return None, 'new'
+    return (None, 'ambiguous') if hits else (None, 'new')
 
 def _make_branch(db, c, clock):
     dom = onto.brand_domain(c['website'])
@@ -693,12 +864,16 @@ def _excluded_review_source(url):
 
 
 def evidence_verify(ctx, cursor):
-    db, n = ctx.db, 0
+    db, n = ctx.db, _revisit_sources(ctx, onto.now_iso(ctx.clock))
     for c in db.execute('SELECT * FROM candidates WHERE verdict IS NULL AND branch_id IS NOT NULL ORDER BY seq LIMIT ?', (ctx.batch * 20,)).fetchall():
         reason = None
         if not c['source_url'] or not re.match(r'https?://', c['source_url']): reason = 'no_source_url'
-        elif (is_collect_denied if getattr(ctx, 'structured_only', False) else is_denied)(c['source_url']):
+        elif is_collect_denied(c['source_url']):
             reason = 'denied_source'
+        elif _held(db, c['origin_ref']) or c['source_type'] == 'official_directory' or (
+                c['source_type'] == 'own_site' and (ctx.directories is None or
+                not official_site(c['source_url'], directories=ctx.directories))):
+            reason = 'source_policy'
         elif not (c['quote'] or '').strip() and not _has_validated_evidence(c['locator']):
             reason = 'no_quote'
         elif not c['locator'] or c['locator'] in ('{}', 'null'): reason = 'no_locator'
@@ -724,13 +899,14 @@ def evidence_verify(ctx, cursor):
 def state_update(ctx, cursor):
     db, n = ctx.db, 0
     at = onto.now_iso(ctx.clock)
+    _revisit_sources(ctx, at)
     exclusions = _close_inapplicable_facts(db, at)
-    items = db.execute('''SELECT DISTINCT w.item_id, w.seq, w.fetched_at, w.origin FROM work_items w JOIN candidates c USING(item_id)
+    items = db.execute('''SELECT DISTINCT w.* FROM work_items w JOIN candidates c USING(item_id)
         WHERE w.seq>? AND w.origin!='official_snippet' ORDER BY w.seq LIMIT ?''', (int(cursor or 0), ctx.batch)).fetchall()
     for w in items:
         if db.execute("SELECT 1 FROM candidates WHERE item_id=? AND (verdict IS NULL)", (w['item_id'],)).fetchone():
             break  # upstream not finished for this item; resume next cycle
-        _apply_work_item(db, w, ctx.clock, excluded_ids=exclusions)
+        _apply_work_item(db, w, ctx.clock, excluded_ids=exclusions, directories=ctx.directories, active=ctx.active)
         cursor = w['seq']; n += 1
     n += _apply_snippet_facts(ctx, at, ctx.snippets, exclusions)
     reconcile_placeholders(db, ctx.clock, exclusions=exclusions)
@@ -764,7 +940,7 @@ def _apply_snippet_facts(ctx, at, snippets, exclusions):
         if item_id in history and not open_slots[item_id]:
             # Returning evidence opens a fresh period after the previous withdrawal.
             item = {**dict(w), 'fetched_at': max(at, history[item_id], w['fetched_at'])}
-        applied = _apply_work_item(db, item, ctx.clock, excluded_ids=exclusions,
+        applied = _apply_work_item(db, item, ctx.clock, excluded_ids=exclusions, active=ctx.active,
                                    prior_starts=prior_starts[w['canonical_url']], removed_at=at)
         open_slots[item_id].difference_update(applied)
         for slot, created in applied.items():
@@ -784,13 +960,24 @@ def _apply_snippet_facts(ctx, at, snippets, exclusions):
     return n
 
 def _apply_work_item(db, w, clock, extra_slots=(), skip_slots=(), *, excluded_ids=(),
-                     prior_starts=None, removed_at=None):
+                     prior_starts=None, removed_at=None, directories=(), active=None):
     """Apply every accepted candidate of one work item through the temporal state machine.
     extra_slots are (entity_id, attribute, source_url) slots the item used to feed: they get an
     empty snapshot when the new rules no longer produce a value, closing the old facts."""
     groups = {}
     for c in db.execute("SELECT * FROM candidates WHERE item_id=? AND verdict='accepted'", (w['item_id'],)):
+        if decisions.denied(active, c['source_url'], w['source_url'],
+                            w['canonical_url'] if w['origin'] == 'active_store' else None):
+            continue
         if not c['branch_id'] or c['branch_id'] in excluded_ids: continue
+        branch = db.execute('SELECT * FROM candidate_branches WHERE subject_ref=?', (c['subject_ref'],)).fetchone()
+        if branch and (branch['branch_id'] != c['branch_id'] or not _compatible(db, branch, c['branch_id'])):
+            continue
+        if (_held(db, c['origin_ref']) or is_collect_denied(c['source_url'])
+                or c['source_type'] == 'official_directory'
+                or c['source_type'] == 'own_site' and (directories is None or
+                    not official_site(c['source_url'], directories=directories))):
+            continue
         for etype, kind, q, attr, value, unit in _map_candidate(c, w):
             if value is None: continue
             eid = onto.subject_entity(db, c['branch_id'], etype, kind, q, clock)
@@ -815,7 +1002,7 @@ def _map_candidate(candidate, work_item):
         field = 'bath_layout'
     return onto.map_field(field, json.loads(candidate['value_json']) if candidate['value_json'] else None)
 
-def _item_slots(db, w, clock, *, accepted_only=True, excluded_ids=()):
+def _item_slots(db, w, clock, *, accepted_only=True, excluded_ids=(), directories=()):
     """Slots (entity, attribute, source_url) this item currently feeds with accepted values."""
     out = {(r['entity_id'], r['attribute'], r['source_url']) for r in db.execute(
         '''SELECT f.entity_id, f.attribute, f.source_url FROM facts f
@@ -826,6 +1013,14 @@ def _item_slots(db, w, clock, *, accepted_only=True, excluded_ids=()):
                       " AND coalesce(verdict_reason,'') NOT IN ('not_sauna','not_a_venue')")
     for c in db.execute("SELECT * FROM candidates WHERE item_id=?" + verdict_filter, (w['item_id'],)).fetchall():
         if not c['branch_id'] or c['branch_id'] in excluded_ids: continue
+        branch = db.execute('SELECT * FROM candidate_branches WHERE subject_ref=?', (c['subject_ref'],)).fetchone()
+        if branch and (branch['branch_id'] != c['branch_id'] or not _compatible(db, branch, c['branch_id'])):
+            continue
+        if (_held(db, c['origin_ref']) or is_collect_denied(c['source_url'])
+                or c['source_type'] == 'official_directory'
+                or c['source_type'] == 'own_site' and (directories is None or
+                    not official_site(c['source_url'], directories=directories))):
+            continue
         for etype, kind, q, attr, value, unit in _map_candidate(c, w):
             if value is None: continue
             out.add((onto.subject_entity(db, c['branch_id'], etype, kind, q, clock), attr, c['source_url']))
@@ -937,10 +1132,11 @@ def _reextract(ctx):
         items.extend(db.execute("SELECT * FROM work_items WHERE origin='active_store' ORDER BY seq").fetchall())
         items.sort(key=lambda w: w['seq'])
     exclusions = reject_ineligible_subjects(db, at)
+    _revisit_sources(ctx, at)
     slots = {}
     for w in items:
         if w['origin'] != 'official_snippet':
-            slots[w['item_id']] = _item_slots(db, w, ctx.clock, excluded_ids=exclusions)
+            slots[w['item_id']] = _item_slots(db, w, ctx.clock, directories=ctx.directories, excluded_ids=exclusions)
         db.execute('DELETE FROM candidates WHERE item_id=?', (w['item_id'],))
         if w['item_id'] in csv_rows:
             line, row = csv_rows[w['item_id']]
@@ -961,7 +1157,7 @@ def _reextract(ctx):
     current_slots = {}
     for w in items:
         if w['origin'] == 'active_store':
-            keys = slots[w['item_id']] | _item_slots(db, w, ctx.clock, accepted_only=False, excluded_ids=exclusions)
+            keys = slots[w['item_id']] | _item_slots(db, w, ctx.clock, directories=ctx.directories, accepted_only=False, excluded_ids=exclusions)
             current_slots[w['item_id']] = keys
             for key in keys:
                 rank = (w['fetched_at'] or '', w['seq'])
@@ -973,7 +1169,7 @@ def _reextract(ctx):
         skip = {key for key in current_slots.get(w['item_id'], ()) if latest[key][1] != w['item_id']}
         _apply_work_item(db, {**dict(w), 'fetched_at': at}, ctx.clock,
                          extra_slots=slots[w['item_id']] | current_slots.get(w['item_id'], set()),
-                         skip_slots=skip, excluded_ids=exclusions)
+                         skip_slots=skip, excluded_ids=exclusions, directories=ctx.directories, active=ctx.active)
     _apply_snippet_facts(ctx, at, snippets, exclusions)
     reconcile_placeholders(db, ctx.clock, exclusions=exclusions)
     onto.refresh_conflicts(db, ctx.clock)

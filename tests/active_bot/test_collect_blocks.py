@@ -102,7 +102,7 @@ def test_genuine_holds_skip_before_credentials_and_proxy_then_expire(tmp_path, m
 @pytest.mark.parametrize('first', ['robots', 'child_login'])
 def test_collateral_domain_stop_never_creates_child_hold(tmp_path, monkeypatch, first):
     initial = [ROOT, ROOT + '/sauna'] if first == 'robots' else [ROOT]
-    settings, path = setup_run(tmp_path, monkeypatch, initial)
+    settings, path = setup_run(tmp_path, monkeypatch, initial, inventory=False)
     clock = FakeClock()
     if first == 'robots':
         monkeypatch.setattr('hanset_active.fetcher.is_korean_news', lambda url: True)
@@ -152,7 +152,7 @@ def test_subpage_robots_denial_does_not_request_body(tmp_path, monkeypatch):
 
 
 def test_collection_bypasses_legacy_body_budget_for_subpages(tmp_path, monkeypatch):
-    settings, path = setup_run(tmp_path, monkeypatch)
+    settings, path = setup_run(tmp_path, monkeypatch, inventory=False)
     original_settings = service.Settings
     monkeypatch.setattr(service, 'Settings', lambda **kwargs: original_settings(**kwargs, body_cap=2))
     requests, evaluations = fake_http(monkeypatch, {

@@ -132,6 +132,8 @@ class Candidates:
         self.db, self.clock, self.profile, self.testing = db, clock, profile, testing
         self.names, self.addresses, self.domains = (defaultdict(set) for _ in range(3))
         self.identities = {}
+        from . import listings
+        self.directories = listings.snapshot(db)
         self.public_identities = set()
         aliases = defaultdict(set)
         for row in db.execute('SELECT venue_id, normalized_name FROM venue_aliases'):
@@ -176,10 +178,13 @@ class Candidates:
                     self.rejected_races.add(slug)
                     self.rejected_race_ids.add(row['id'])
         # Preserve verified alternate names and public presence on restart.
-        for row in db.execute("""SELECT s.source_kind, s.fields_json, s.fetch_url, s.official, s.ownership_evidence,
+        for row in db.execute("""SELECT s.source_kind, s.source_url, s.fields_json, s.fetch_url, s.official, s.ownership_evidence,
                                         c.id, c.matched_kind, c.matched_id
                                  FROM seed_candidate_sources s JOIN seed_candidates c ON c.id=s.candidate_id
                                  WHERE c.status!='rejected'"""):
+            from ..source_revocations import denied
+            if denied(db, row['source_url'], row['fetch_url']):
+                continue
             key = (row['matched_kind'] or 'candidate', row['matched_id'] or row['id'])
             if row['fetch_url']:
                 self.public_identities.add(key)
@@ -196,7 +201,7 @@ class Candidates:
             if not isinstance(value, str) or not value:
                 continue
             url = value if '://' in value else 'https://' + value
-            if public_url(url, testing=self.testing) and official_site(url, profile=self.profile):
+            if public_url(url, testing=self.testing) and official_site(url, profile=self.profile, directories=self.directories):
                 result.add(registrable_domain(url))
         return result
 
@@ -210,9 +215,17 @@ class Candidates:
                 index[term].add(key)
 
     def _index_candidate(self, row):
+        from ..source_revocations import denied
+        sources = [s for s in self.db.execute('SELECT * FROM seed_candidate_sources WHERE candidate_id=?', (row['id'],))
+                   if not denied(self.db, s['source_url'], s['fetch_url'])]
+        if not sources:
+            return
+        owned = self._owned_domains([s['fetch_url'] for s in sources if s['official']
+                                    and s['ownership_evidence'] and s['fetch_url']
+                                    and registrable_domain(s['source_url']) == registrable_domain(s['fetch_url'])])
         self._index((row['matched_kind'] or 'candidate', row['matched_id'] or row['id']),
                     {row['normalized_name']}, {row['normalized_address']},
-                    {row['official_domain'] or ''}, bool(row['single_venue']))
+                    owned, bool(owned and row['single_venue']))
 
     def canonical_identity(self, candidate_id):
         row = self.db.execute('SELECT matched_kind, matched_id FROM seed_candidates WHERE id=?',
@@ -255,6 +268,10 @@ class Candidates:
         item = observation
         counts = Counter()
         name, address = clean_text(item.name), clean_text(item.address)
+        from ..util.source_policy import FOREIGN_CITY
+        from ..source_revocations import denied
+        if FOREIGN_CITY.search(address + ' ' + name) or denied(self.db, item.source_url, item.fetch_url):
+            return counts
         normalized, addr = name_key(name), address_key(address)
         source = public_url(item.source_url, testing=self.testing)
         if (not normalized or not source or item.candidate_id in self.rejected_race_ids
@@ -262,7 +279,7 @@ class Candidates:
             return counts
         role_url = target_url(item.fetch_url, testing=self.testing)
         rejected = is_article_title(name)
-        official = bool(role_url and item.ownership and official_site(role_url, profile=self.profile))
+        official = bool(role_url and item.ownership and official_site(role_url, profile=self.profile, directories=self.directories))
         domain = registrable_domain(role_url) if official else None
         key = item.record_key or deterministic_id(
             item.source_kind, source, public_url(item.fetch_url, testing=self.testing),
@@ -360,7 +377,9 @@ class Candidates:
 
 def promoted_rows(db):
     """Read the promoted-source projection from the authorization snapshot."""
-    return db.execute('''SELECT c.*, s.fetch_url, s.official, v.venue_key, v.state AS venue_state,
+    return db.execute('''SELECT c.*, s.record_key, s.source_url AS evidence_url, s.fetch_url, s.official,
+                         s.source_kind AS evidence_kind, s.ownership_evidence, s.fields_json, s.revision,
+                         v.venue_key, v.state AS venue_state, v.website AS venue_website, v.city AS venue_city,
                          f.name AS frozen_name, f.website AS frozen_website, f.domain AS frozen_domain,
                          f.seed_venue_id AS current_frozen_id
                          FROM seed_candidates c JOIN seed_candidate_sources s ON s.candidate_id=c.id

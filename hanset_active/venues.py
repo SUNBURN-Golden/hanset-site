@@ -129,12 +129,17 @@ def venue_relevant(name, context='', profile=None):
     return pos(name) or pos(context)
 
 def upsert_venue(db, name, *, website='', city='', region='', venue_type='sauna', discovered_via='', clock=None, context=None):
+    from .util.source_policy import FOREIGN_CITY
+    if any(FOREIGN_CITY.search(value or '') for value in (city, region)):
+        return None
     # context=None => trusted seed/legacy path (no gate); any string (even empty) => discovered venue, gated.
     if context is not None and not venue_relevant(name, context): return None
     name,website,city,region,discovered_via=map(strip_pii,(name,website,city,region,discovered_via))
-    if not name or is_article_title(name) or is_listing_url(website) or is_excluded(name,website) or (website and is_denied(website)): return None
+    if not name or is_article_title(name) or is_listing_url(website) or is_excluded(name,website) or (website and is_collect_denied(website)): return None
     website=canonicalize(website) if website else ''
-    if website and (is_naver(website) or is_korean_news(website) or registrable_domain(website) in portal_domains()):
+    from .collect.config import official_site
+    from .discover import listings
+    if website and (not official_site(website) or listings.excluded(db, registrable_domain(website))):
         website = ''
     norm=normalize_name(name); domain=registrable_domain(website) if website else ''
     key=f'{norm}:{normalize_name(region)}:{normalize_name(city)}'
@@ -144,6 +149,12 @@ def upsert_venue(db, name, *, website='', city='', region='', venue_type='sauna'
             same_name=normalize_name(row['name'])==norm and normalize_name(row['city'] or '')==normalize_name(city)
             same_domain=bool(domain and domain in json.loads(row['domains'] or '[]'))
             if not city and (row['region'] or '')!=region: same_name=False
+            if same_domain and (row['city'] and city and normalize_name(row['city']) != normalize_name(city) or
+                                row['website'] and urlsplit(row['website']).path != urlsplit(website).path):
+                same_domain = False
+            if same_name and context is not None and website and row['website'] and not same_domain:
+                review(db, 'possible_duplicate', row['venue_id'], {'reason': 'ownership_mismatch'}, clock)
+                return None
             if same_domain or same_name:
                 domains=set(json.loads(row['domains'] or '[]'))
                 if domain: domains.add(domain)
@@ -160,16 +171,21 @@ def upsert_venue(db, name, *, website='', city='', region='', venue_type='sauna'
         db.execute('INSERT OR IGNORE INTO venue_aliases VALUES (?,?,?,?)',(deterministic_id(vid,norm),vid,name,norm))
     return vid
 
-def apply_observation(db, venue_id, obs_id, *, clock=None):
+def apply_observation(db, venue_id, obs_id, *, clock=None, profile=None):
     with db:
         if not db.in_transaction:
             db.execute('BEGIN IMMEDIATE')
         obs = db.execute('SELECT * FROM observations WHERE obs_id=?', (obs_id,)).fetchone()
+        from .extract.validation import eligible_fact, with_aliases
         if not obs or obs['label_status'] != 'fact':
             return None
-        venue = db.execute('SELECT venue_key FROM venues WHERE venue_id=?', (venue_id,)).fetchone()
-        if not venue or venue[0] != obs['venue_key']:
+        venue = db.execute('SELECT * FROM venues WHERE venue_id=?', (venue_id,)).fetchone()
+        if not venue or venue['venue_key'] != obs['venue_key']:
             raise ValueError('Observation belongs to another venue')
+        if not eligible_fact(db, obs, with_aliases(db, venue), profile=profile):
+            return None
+        from .gaps import reconcile_fields
+        reconcile_fields(db, venue, obs['field'], kst_now(clock).isoformat(), profile=profile)
         # Either link can refer to a superseded version. Replay resolves that link first.
         existing = db.execute('''SELECT vf_id FROM venue_fields WHERE venue_id=? AND obs_id=?
             UNION ALL

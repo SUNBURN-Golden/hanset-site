@@ -97,7 +97,7 @@ def test_mentions_links_reverse_and_guards(bot):
     venue=bot.db.execute('SELECT * FROM venues').fetchone()
     for strategy in ('site_links','lang_counterpart','attachments','images','search','directory'):
         assert followups(bot.db,venue,'price_day_pass',[{'links':links}],strategy=strategy)
-    assert context.candidate('https://naver.com/test',low_prior=True) is not None
+    assert context.candidate('https://naver.com/test',low_prior=True) is None
     excluded=context.profile['exclusion_terms'][0]
     assert context.candidate('https://else.example',text=excluded,low_prior=True) is None
     assert not context.candidate('https://deep.example',low_prior=True,depth=3)

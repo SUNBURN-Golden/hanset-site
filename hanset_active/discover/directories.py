@@ -71,7 +71,7 @@ def detail(content, url, profile, *, public_source=False):
     from urllib.parse import urlsplit, urljoin
     from ..extract import html
     from ..util.pii import strip_pii
-    from ..util.urls import canonicalize, is_denied, is_excluded, registrable_domain
+    from ..util.urls import canonicalize, is_collect_denied, is_excluded, registrable_domain
     from ..util.followups import portal_domains
     directory=next((d for d in profile.get('directories',[]) if d.get('directory') and
                     ((urlsplit(url).hostname or '')==urlsplit(d['url']).hostname or (urlsplit(url).hostname or '').endswith('.'+(urlsplit(d['url']).hostname or '')))),None)
@@ -90,7 +90,7 @@ def detail(content, url, profile, *, public_source=False):
             from .candidates import public_url
             if not public_url(link['url']) or link['kind'] in ('image','image_notice','attachment'):
                 continue
-        elif link['kind']!='external' or is_denied(link['url']) or is_excluded(link['url'],link['text']):
+        elif link['kind']!='external' or is_collect_denied(link['url']) or is_excluded(link['url'],link['text']):
             continue
         if urlsplit(link['url']).hostname==urlsplit(url).hostname: continue
         # The portal's own sub-sites (e.g. other-language hosts) are never the venue website.

@@ -77,9 +77,8 @@ def test_ig_leads_leave_denylist_and_all_database_state_unchanged(bot, eligible)
     before = '\n'.join(bot.db.iterdump())
     post = Mock(return_value=response([{'url': 'https://www.instagram.com/silver_sauna/', 'title': 'Candidate'}]))
     result = discover_known_venue(bot.db, *eligible, target='instagram_handle', clock=bot.clock, transport=post)
-    assert result.leads[0].handle == 'silver_sauna'
-    assert result.leads[0].verification == 'unverified'
-    assert is_denied(result.leads[0].url)
+    assert not result.leads
+    post.assert_not_called()
     assert '\n'.join(bot.db.iterdump()) == before
 
 

@@ -118,9 +118,11 @@ def _safe_event(event):
 
 
 def build_artifacts(db, directory, *, as_of=None):
+    from .revocations import event_live, baseline_live
     events = [dict(r) for r in db.execute('SELECT * FROM web_change_events ORDER BY event_seq')]
     watermark = max((e['event_seq'] for e in events), default=0)
     as_of = as_of or max((e['checked'] for e in events), default='1970-01-01')
+    events = [e for e in events if event_live(db, e)]
     date.fromisoformat(as_of)
     mapping = _mapping(directory)
     conflicts = source_conflicts(db)
@@ -132,9 +134,9 @@ def build_artifacts(db, directory, *, as_of=None):
     # Old transitions remain in the immutable log; a rebaseline retires the
     # current divergences without deleting history.
     active = {tuple(r[k] for k in ('venue_id','venue_key','field','qualifier_key','source_identity')): r['last_event_id']
-              for r in db.execute("SELECT * FROM web_change_baselines WHERE state='active'")}
+              for r in db.execute("SELECT * FROM web_change_baselines WHERE state='active'") if baseline_live(db, r)}
     authorized = {tuple(r[k] for k in ('venue_id','venue_key','source_identity','target_fingerprint'))
-                  for r in db.execute("SELECT * FROM web_change_baselines WHERE state='active'")}
+                  for r in db.execute("SELECT * FROM web_change_baselines WHERE state='active'") if baseline_live(db, r)}
     current = [e for scope, e in latest.items() if active.get(scope) == e['change_id']]
     venues = defaultdict(list)
     for event in current:

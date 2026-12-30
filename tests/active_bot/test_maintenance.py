@@ -99,6 +99,11 @@ def test_prune_cli(bot,capsys):
 
 def dead_trial(bot, requested, effective, *, source=True):
     tid = enqueue(bot.db, kind='trial', url=requested, clock=bot.clock)
+    if requested.startswith('https://naver.com/'):
+        assert tid is None
+        tid = 'legacy-blocked'
+        bot.db.execute("INSERT INTO tasks(task_id,dedupe_key,url,domain,kind) VALUES (?,?,?,'naver.com','trial')",
+                       (tid, tid, requested))
     task = dict(bot.db.execute('SELECT * FROM tasks WHERE task_id=?', (tid,)).fetchone())
     fail_task(bot.db, task, TaskFailure('robots_disallowed', terminal=True), clock=bot.clock)
     with bot.db:
@@ -123,14 +128,14 @@ def test_reopen_requires_effective_non_news_url(bot):
     bot.clock.sleep(1)
     fail_times(bot, unrelated, 'login_wall', terminal=True)
     assert reopen_non_news_robots(bot.db, bot.clock) == {
-        'reopened_tasks': 2, 'reopened_sources': 2, 'kept_news': 4, 'unresolved': 3,
+        'reopened_tasks': 1, 'reopened_sources': 1, 'kept_news': 2, 'unresolved': 6,
     }
     assert dict(bot.db.execute('SELECT task_id,state FROM tasks')) == {
-        old: 'pending', naver: 'pending', redirected: 'dead', news: 'dead', missing: 'dead',
+        old: 'pending', naver: 'dead', redirected: 'dead', news: 'dead', missing: 'dead',
         ambiguous: 'dead', unrelated: 'dead',
     }
     assert bot.db.execute("SELECT count(*) FROM failures WHERE reason='robots_disallowed'").fetchone()[0] == 7
-    assert bot.db.execute("SELECT count(*) FROM failures WHERE reason='robots_policy_reopened'").fetchone()[0] == 2
+    assert bot.db.execute("SELECT count(*) FROM failures WHERE reason='robots_policy_reopened'").fetchone()[0] == 1
     again = reopen_non_news_robots(bot.db, bot.clock)
     assert again['reopened_tasks'] == again['reopened_sources'] == 0
 

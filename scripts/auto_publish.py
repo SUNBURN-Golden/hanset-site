@@ -33,7 +33,7 @@ VERSION = 'collx-05:1'
 BACKUP_SET = re.compile(r'publish-\d{8}T\d{12}\+0900')
 DB_NAMES = ('active.sqlite3', 'twin.sqlite3', 'collector.sqlite3')
 DISPOSITIONS = {'deployed', 'no_change', 'superseded'}
-REQUEST_FAILURES = {'request_invalid', 'generation_invalid'}
+REQUEST_FAILURES = {'request_invalid', 'generation_invalid', 'publication_revoked'}
 
 
 def now():
@@ -292,7 +292,9 @@ class Publication:
         self.outbox = Outbox(data)
         self.path = self.outbox.root
         self.ig = path_setting('HANSET_IG_DIR', data / 'ig')
+        self.outbox.collector = self.ig
         self.active = path_setting('HANSET_ACTIVE_DIR', data / 'active')
+        self.outbox.active = self.active
         self.twin = path_setting('HANSET_TWIN_DIR', data / 'twin')
         for path in (data, self.ig, self.active, self.twin):
             if path == root or root in path.parents or path == ROOT or ROOT in path.parents:
@@ -395,7 +397,8 @@ class Publication:
             self.outbox.validate_request(request)
         if value['phase'] != 'waiting':
             kst_timestamp(value['completed_at'])
-        if value['phase'] == 'failed' and value['reason'] not in ('deploy_failed_before_upload', 'reconciled_previous'):
+        if value['phase'] == 'failed' and value['reason'] not in (
+                'deploy_failed_before_upload', 'reconciled_previous', 'publication_revoked'):
             raise rm.GateError('pending', 'pending_invalid')
         return value
 
@@ -467,6 +470,14 @@ class Publication:
                 raise rm.GateError('pending', 'no_pending_release')
             return False
         record = self.read_release(pending['release_id'])
+        if not self.current(pending['requests']):
+            outcome = self.confirmation(pending, record)
+            if outcome == 'pre_upload' and pending['phase'] != 'confirmed':
+                self.fail_pending(pending, 'publication_revoked')
+                return True
+            if outcome == 'confirmed' or pending['phase'] == 'confirmed':
+                raise rm.GateError('pending', 'confirmed_release_requires_correction')
+            raise rm.GateError('deploy', 'upload_outcome_uncertain')
         if pending['phase'] == 'confirmed':
             if not checkout:
                 raise rm.GateError('checkout', 'checkout_sync_pending')
@@ -495,6 +506,12 @@ class Publication:
         else:
             raise rm.GateError('deploy', 'upload_outcome_uncertain')
         return True
+
+    def current(self, requests):
+        try:
+            return all(self.outbox.current(request) for request in requests)
+        except ERRORS:
+            raise rm.GateError('request', 'publication_check_unavailable') from None
 
     def requests(self, only=None):
         requests, candidates, proposals = [], {}, []
@@ -535,6 +552,8 @@ class Publication:
                 write_receipt(self.outbox, request, 'failed', now().isoformat(),
                               attempt=uuid4().hex, reason='generation_invalid')
                 continue
+            if not self.current([request]):
+                continue
             requests.append(request)
             for cid, entry in entries.items():
                 if cid in candidates:
@@ -558,6 +577,8 @@ class Publication:
         if not requests:
             log(self.logdir, 'publish', 'no_change')
             return
+        from hanset_active.collect.source_metrics import consumed
+        consumed(self.active, requests)
         deploy = self.deploy_command()
         stamp = now()
         today = stamp.date()
@@ -594,6 +615,8 @@ class Publication:
             old_hash = previous['manifest']['applied_data_sha256']
             if data_sha == old_hash or (old_hash is None and not journal):
                 at = now().isoformat()
+                if not self.current(requests):
+                    raise rm.GateError('request', 'publication_revoked')
                 rm.atomic_json(self.ledger_path, make_ledger(ledger, requests, applied, superseded, 'no_change', at))
                 for request in requests:
                     write_receipt(self.outbox, request, 'no_change', at)
@@ -634,7 +657,11 @@ class Publication:
                       'HANSET_PUBLISH_UPLOAD_STARTED': str(folder / 'upload-started.json'),
                       'HANSET_PUBLISH_LOCK_FILE': str(self.lockfile), 'HANSET_PUBLISH_LOCK_FD': str(fd)}
         try:
-            result = checked_command([deploy], stage, deploy_env, pass_fds=(fd,))
+            with lock(self.ig / 'daemon.lock'):
+                if not self.current(requests):
+                    self.fail_pending(pending, 'publication_revoked')
+                    raise rm.GateError('request', 'publication_revoked')
+                result = checked_command([deploy], stage, deploy_env, pass_fds=(fd,))
             success = result.returncode == 0
         except OSError:
             success = False
@@ -698,7 +725,14 @@ def synthetic_observation(db, target, at, value, *, confirmed=True, field='price
              'claim_id': fingerprint, 'source_url': url, 'source_kind': 'web', 'source_type': source_type,
              'status': 'source_claim', 'rights': 'internal_review_only', 'evidence_origin': 'web_verbatim',
              'evidence_role': 'page_span', 'verbatim_source': 1, 'model_confirmed': confirmed}
-    observation = changes.insert_observation(db, row, [claim])
+    from hanset_active.collect import store
+    store.record(db, kind='web', url=url, text_hash=fingerprint, disposition='applied',
+                 claims=[{**claim, 'rule_id': 'synthetic'}], venue_id=target['venue_id'],
+                 venue_key=target['venue_key'], seen_at=at.isoformat(), grant_scope='default',
+                 final_url=url, domains=target['domains'], hash_version=store.FULL_HASH_VERSION,
+                 authorization=row['source_authorization'] if source_type == 'own_site' else None)
+    evidence = [c for c in store.read_claims(db) if c['source_url'] == url and c['content_hash'] == fingerprint]
+    observation = changes.insert_observation(db, row, evidence if confirmed else [])
     changes.process_pending(db, [target])
     return observation
 

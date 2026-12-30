@@ -177,7 +177,9 @@ def test_public_collection_url_is_ineligible_for_official_feed(store):
     observe(db, value=FIXTURES['hours']['after'], day=2)
     event = dict(events(db)[0])
     url = 'https://naver.com/seed-spa-a'
-    assert canonical_requested_url(url) == url and feeds._safe_event(event)
+    with pytest.raises(ValueError):
+        canonical_requested_url(url)
+    assert feeds._safe_event(event)
     assert not feeds._safe_event({**event, 'requested_url': url, 'final_url': url})
 
 

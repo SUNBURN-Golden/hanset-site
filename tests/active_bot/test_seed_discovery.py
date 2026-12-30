@@ -246,7 +246,7 @@ def test_alias_hotel_branches_http_only_and_listicle(state):
         Observation('Hotel Spa Branch', 'hotel_spa', 'sitemaps', 'https://hotel.example/two',
                     '서울 예시로 3', fetch_url='https://hotel.example/two', ownership='venue_name_and_address'),
         Observation('Box B', 'gym', 'directories', 'http://box.example.test', fetch_url='http://box.example.test'),
-        Observation('Top 5 Spa', 'spa', 'tavily', _BLOG, fetch_url=_BLOG),
+        Observation('Top 5 Spa', 'spa', 'tavily', 'https://blog.test/', fetch_url='https://blog.test/'),
     ]
     counts = Counter()
     with db:
@@ -278,7 +278,7 @@ def test_tavily_resolves_public_sources_and_respects_quota(state, monkeypatch):
 
     first = invoke(state, ['tavily'], max_calls=1, tavily_transport=post)
     assert first['promoted'] == 1 and first['sources']['tavily']['calls'] == 1
-    assert set(calls) == {_BLOG, _OTA, 'https://runport.example.test/'}
+    assert set(calls) == {_OTA, 'https://runport.example.test/'}
     assert db.execute('SELECT official_domain FROM seed_candidates').fetchone()[0] is None
     assert {tuple(r) for r in db.execute('SELECT label_status,verification FROM seed_candidate_sources')} == {('source_claim', '미확인')}
     assert 'Seed Spa A' in queries[0]
@@ -360,7 +360,7 @@ def test_seed_api_is_durably_counted_at_dispatch_before_cutoff(state, monkeypatc
     assert tuple(row) == ('2026-11-20T23:29:59+09:00', 'ok')
 
 
-def test_public_search_policy_keeps_naver_and_runport(state, monkeypatch):
+def test_public_search_policy_excludes_naver_keeps_runport(state, monkeypatch):
     _, clock, db = state
     monkeypatch.setenv('TAVILY_API_KEY', 'fixture-tavily-marker')
     posts = []
@@ -371,7 +371,7 @@ def test_public_search_policy_keeps_naver_and_runport(state, monkeypatch):
                                      {'url': 'https://instagram.com/venue/'}]})
 
     provider = Tavily(None, db, clock=clock, public_source=True, transport=post)
-    assert {hit.url.rstrip('/') for hit in provider.search('런포트 사우나')} == {_BLOG, 'https://runport.example.test'}
+    assert {hit.url.rstrip('/') for hit in provider.search('런포트 사우나')} == {'https://runport.example.test'}
     assert Tavily(None, db, clock=clock, transport=post).search('런포트 사우나') == []
     assert len(posts) == 1
 
@@ -383,13 +383,14 @@ def test_public_search_policy_keeps_naver_and_runport(state, monkeypatch):
             return [Hit(_BLOG), Hit('https://runport.example.test'), Hit('https://127.0.0.1')]
 
     generic = Generic(lambda *_, **__: SimpleNamespace(ok=True), db, clock=clock, public_source=True)
-    assert len(generic.search('런포트 사우나')) == 2
+    assert len(generic.search('런포트 사우나')) == 1
 
 
 def test_news_only_robots_spacing_terminal_block_and_direct_fallback(state, monkeypatch):
     settings, clock, db = state
     assert not is_korean_news(_BLOG) and is_korean_news('https://n.news.naver.com/item')
-    news = 'https://news.naver.com'
+    blog = 'https://blog.example.test/seed-spa-a'
+    news = 'https://www.yna.co.kr'
     events = []
 
     def routes(url):
@@ -403,17 +404,17 @@ def test_news_only_robots_spacing_terminal_block_and_direct_fallback(state, monk
     calls = transport(monkeypatch, routes)
     fetcher = Fetcher(settings, db, clock, public_scope=True, policy=DISCOVERY)
     try:
-        assert fetcher.fetch(_BLOG).ok
-        assert fetcher.fetch(_BLOG + '/other').ok
+        assert fetcher.fetch(blog).ok
+        assert fetcher.fetch(blog + '/other').ok
         assert fetcher.fetch(news + '/page').ok
         assert fetcher.fetch(news + '/page2').ok
         assert fetcher.fetch(news + '/private').outcome == 'robots_disallowed'
-        assert fetcher.fetch(_BLOG + '/after-news').ok
+        assert fetcher.fetch(blog + '/after-news').ok
         assert fetcher.fetch('https://instagram.com/venue').outcome == 'denied'
         assert fetcher.fetch('https://block.example/blocked').outcome == 'blocked'
         assert fetcher.fetch('https://block.example/blocked').reason == 'resource_hold'
         assert fetcher.fetch('https://block.example/later').ok
-        assert events[:2] == [(_BLOG, 0), (_BLOG + '/other', 0)]
+        assert events[:2] == [(blog, 0), (blog + '/other', 0)]
         assert events[2:5] == [(news + '/robots.txt', 0), (news + '/page', 5), (news + '/page2', 10)]
         assert news + '/private' not in calls and 'https://block.example/later' in calls
     finally:
@@ -465,7 +466,7 @@ def _process_fetch(directory, entered, release, events, worker):
 
         fetcher.session.get = get
         try:
-            assert fetcher.fetch('https://news.naver.com/' + ('entry' if worker == 'first' else 'other')).ok
+            assert fetcher.fetch('https://www.yna.co.kr/' + ('entry' if worker == 'first' else 'other')).ok
         finally:
             fetcher.close()
 
@@ -771,7 +772,7 @@ def test_hyrox_events_standalone_entry_requires_whole_slug_tokens_on_both_urls(
         detail: response(body='<h1>Fixture race</h1>'),
     })
     assert invoke(state, ['directories'])['promoted'] == promoted
-    assert detail in calls
+    assert (detail in calls) == bool(promoted)
     if not promoted:
         assert_no_seed_rows(state[2])
 
@@ -882,8 +883,7 @@ def test_known_venue_public_source_policy_leaves_gap_unverified(state, monkeypat
         db.execute('UPDATE venues SET name=?, website=? WHERE venue_id=?', ('런포트 Box B', _BLOG, vid))
     outcome = discover_known_venue(db, vid, 'price_day_pass', clock=clock, public_source=True,
                                   transport=lambda *a, **k: Response({'results': [{'url': _BLOG}]}))
-    assert len(outcome.leads) == 1 and outcome.leads[0].url == _BLOG
-    assert outcome.leads[0].verification == 'unverified'
+    assert not outcome.leads and outcome.reason == 'tavily_venue_excluded'
     assert discover_known_venue(db, vid, 'price_day_pass', clock=clock).reason == 'tavily_venue_excluded'
 
 

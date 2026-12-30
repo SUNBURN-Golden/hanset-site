@@ -17,7 +17,7 @@ from ..db import deterministic_id
 from .sitemaps import advertised_sitemaps
 from ..collect.config import official_site
 from ..extract import sitemap
-from ..util.urls import registrable_domain
+from ..util.urls import is_collect_denied, registrable_domain
 from ..venues import is_article_title, venue_relevant
 from ..util.timeutil import kst_now
 
@@ -138,7 +138,7 @@ class WebSeeds:
         self.heartbeat = heartbeat
         self.directory_domains = {registrable_domain(row['url']) for row in self.profile['directories']}
         self.directory_domains.add('hyrox.com')
-        self.listing_domains = listings.known(self.db)
+        self.listing_domains = set(listings.snapshot(self.db))
         self._recent_pages = None
 
     def _recently_fetched(self, url):
@@ -155,6 +155,9 @@ class WebSeeds:
 
     def getter(self, source):
         def get(url, **options):
+            if is_collect_denied(url) or (options.get('parent_url') and is_collect_denied(options['parent_url'])):
+                from ..fetcher import FetchResult
+                return FetchResult('', 'denied', reason='denied host')
             self.heartbeat()
             # Credentialed API requests use this very same web policy.
             allowed = options.pop('url_allowed', None)
@@ -167,7 +170,11 @@ class WebSeeds:
         return get
 
     def page(self, url, source):
+        from ..source_revocations import denied
         safe = public_url(url, testing=self.store.testing)
+        cached = self.cache.get(safe)
+        if not safe or denied(self.db, safe, cached and cached[0]):
+            return None
         if safe not in self.cache and source == 'sitemaps' and safe and self._recently_fetched(safe):
             self.cache[safe] = None
         if safe not in self.cache:
@@ -175,7 +182,14 @@ class WebSeeds:
             fetched = self.getter(source)(safe, url_allowed=lambda u: registrable_domain(u) == domain) if safe else None
             page = None
             if fetched and fetched.ok and 'html' in fetched.content_type:
+                from ..util.documents import html_verdict
+                verdict = html_verdict(fetched.content, fetched.url)
+                if verdict['reason']:
+                    self.cache[safe] = None
+                    return None
                 info = page_identity(fetched.content, fetched.url)
+                if verdict['document_kind'] in ('listing', 'event'):
+                    info['article'] = True
                 if domain in self.directory_domains and source == 'directories':
                     from .directories import detail
                     details = detail(fetched.content, fetched.url, self.profile, public_source=True)
@@ -211,6 +225,8 @@ class WebSeeds:
         return ''
 
     def resolve(self, observation, url, *, via=None):
+        if observation.source_url and is_collect_denied(observation.source_url):
+            return observation
         response = self.page(url, via or observation.source_kind)
         if not response:
             return observation
@@ -273,6 +289,9 @@ class WebSeeds:
                                   single_venue=bool(ownership and not info['shared']))
         with self.db:
             counts = self.store.record(observation)
+        if counts and ownership:
+            from ..collect.source_metrics import count
+            count('controls')
         if directory:
             parsed = info.get('directory_detail')
             if parsed and parsed['website']:
@@ -362,13 +381,16 @@ class WebSeeds:
 
     def sitemaps(self):
         origins = set()
-        for row in self.db.execute('SELECT website FROM venues WHERE state IS NOT \'closed\' UNION '
-                                   'SELECT website FROM seed_venues WHERE seed_id='
+        from ..source_revocations import denied
+        for row in self.db.execute('SELECT website,NULL FROM venues WHERE state IS NOT \'closed\' UNION '
+                                   'SELECT website,NULL FROM seed_venues WHERE seed_id='
                                    "(SELECT cursor FROM run_checkpoints WHERE checkpoint_id='seed_freeze') UNION "
-                                   'SELECT fetch_url FROM seed_candidate_sources WHERE official=1 UNION '
-                                   "SELECT 'https://' || domain FROM seed_domains WHERE seed_id="
+                                   'SELECT fetch_url,source_url FROM seed_candidate_sources WHERE official=1 AND length(ownership_evidence)>0 UNION '
+                                   "SELECT 'https://' || domain,NULL FROM seed_domains WHERE seed_id="
                                    "(SELECT cursor FROM run_checkpoints WHERE checkpoint_id='seed_freeze')"):
             url = public_url(row[0], testing=self.store.testing)
+            if denied(self.db, *row) or (row[1] and registrable_domain(row[1]) != registrable_domain(row[0])):
+                continue
             if url and official_site(url, profile=self.profile):
                 parts = urlsplit(url)
                 origins.add(f'{parts.scheme}://{parts.netloc}')
@@ -416,12 +438,14 @@ class WebSeeds:
         while queue:
             url, cursor = queue.popleft()
             # Also drains foreign-locale sitemaps queued by an older checkpoint.
-            if url in visited or listings.non_venue_path(urlsplit(url).path):
+            if (url in visited or is_collect_denied(url) or registrable_domain(url) != domain
+                    or listings.non_venue_path(urlsplit(url).path)):
                 continue
             fetched = self.getter(source)(url, kind='sitemap', url_allowed=lambda u: registrable_domain(u) == domain)
             if not fetched.ok:
                 # Missing /sitemap.xml is common when another root is advertised.
-                if fetched.status not in (404, 410):
+                if fetched.status not in (404, 410) and fetched.outcome not in (
+                        'denied', 'blocked', 'login_wall', 'robots_disallowed'):
                     retry.append((url, cursor))
                 continue
             try:

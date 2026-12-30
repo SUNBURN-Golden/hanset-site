@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 from .db import deterministic_id
 from .locks import hostname
 from .network_store import open_audit
+from .util.source_policy import resource_path
 
 BACKOFF_STATUSES = (429, 503)
 ROBOTS_TTL = timedelta(hours=24)
@@ -23,7 +24,7 @@ def origin(url):
 
 def resource_id(url):
     parts = urlsplit(url)
-    return deterministic_id(origin(url), parts.path or '/', parts.query)
+    return deterministic_id(origin(url), resource_path(parts.path), parts.query)
 
 
 def retry_after(raw, now):

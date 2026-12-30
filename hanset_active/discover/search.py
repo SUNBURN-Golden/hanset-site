@@ -8,7 +8,8 @@ from urllib.parse import urlencode, urljoin, urlsplit, parse_qs, unquote
 from bs4 import BeautifulSoup
 from ..util.timeutil import kst_now
 from ..util.pii import strip_pii
-from ..util.urls import is_collect_denied, is_denied, is_excluded, literal_private
+from ..util.source_policy import search_denied
+from ..util.urls import is_collect_denied, is_excluded, literal_private
 from ..search import tavily as tavily_client
 from ..search.budget import availability as budget_availability
 
@@ -100,7 +101,7 @@ class SearchProvider:
                         and not is_collect_denied(hit.url) and not literal_private(hit.url))
             except (TypeError, ValueError):
                 return False
-        return not is_denied(hit.url) and not is_excluded(hit.url, hit.title, hit.snippet, hit.name)
+        return not is_collect_denied(hit.url) and not is_excluded(hit.url, hit.title, hit.snippet, hit.name)
 
     def state(self,state,reason='',next_at=None):
         with self.db:
@@ -108,6 +109,9 @@ class SearchProvider:
     def params(self,query,lang,limit): return {'q':query}
     def parse(self,result,limit): raise NotImplementedError
     def search(self,query,lang='ko',limit=10):
+        if search_denied(query) or self.endpoint and is_collect_denied(self.endpoint):
+            self.completed = True
+            return []
         self.completed=False
         row=self.db.execute('SELECT * FROM provider_state WHERE provider=?',(self.name,)).fetchone()
         if row and row['state'] in ('inaccessible','disabled') and (not row['next_at'] or row['next_at']>kst_now(self.clock).isoformat()): return []
@@ -116,6 +120,8 @@ class SearchProvider:
             self.state('disabled','missing credential');return []
         try:
             request_options={'api_headers':{'X-Subscription-Token':os.environ['BRAVE_API_KEY']}} if self.name=='brave' else {}
+            from ..collect.source_metrics import count
+            count('search', self.endpoint, invalid=search_denied(query))
             result=self.getter(self.endpoint+'?'+urlencode(self.params(query,lang,limit)),kind='api',**request_options)
             if result is None: return []
             if not result.ok or (self.name=='ddg_html' and re.search(r'anomaly|challenge|select all squares',result.text,re.I)):
@@ -145,6 +151,9 @@ class Tavily(SearchProvider):
         self.reason='search_provider_unavailable'
 
     def search(self,query,lang='ko',limit=10):
+        if search_denied(query) or self.endpoint and is_collect_denied(self.endpoint):
+            self.completed = True
+            return []
         self.completed=False
         if self.context and not self.context.search_allowed():
             self.reason='tavily_run_limit'
@@ -204,6 +213,9 @@ class Wikipedia(SearchProvider):
     def parse(self,result,limit):
         return [Hit(f'https://{self.lang}.wikipedia.org/?curid={r["pageid"]}',r['title'],BeautifulSoup(r.get('snippet',''),'lxml').get_text(),extra={'low_prior':True}) for r in json.loads(result.text).get('query',{}).get('search',[])]
     def search(self,query,lang='ko',limit=10):
+        if search_denied(query) or self.endpoint and is_collect_denied(self.endpoint):
+            self.completed = True
+            return []
         self.lang=lang if lang in ('ko','en') else 'en'
         if 'wikipedia.org' in self.endpoint: self.endpoint=f'https://{self.lang}.wikipedia.org/w/api.php'
         return super().search(query,lang,limit)
@@ -241,6 +253,8 @@ def discover(context,providers, *, limit=10):
     tasks=[]
     for query,lang in queries(context.profile):
         if not context.remaining: break
+        if search_denied(query):
+            continue
         for provider in providers:
             if not context.remaining: break
             for hit in provider.search(query,lang,limit):

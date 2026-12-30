@@ -8,8 +8,9 @@ import unicodedata
 from pathlib import Path
 from urllib.parse import urlsplit, quote, unquote
 
-from hanset_active.crawl_policy import is_korean_news, is_naver
-from hanset_active.util.urls import is_collect_denied
+from hanset_active.crawl_policy import is_korean_news
+from hanset_active.util.urls import official_site
+from hanset_active.util.source_policy import POLICY_VERSION, normalized_host, collection_denial
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -48,6 +49,13 @@ def state_path():
 
 
 def load(path=None):
+    cfg = _registry(path)
+    for seed in cfg['seeds']:
+        seed_policy(cfg, seed, check_freshness=False)
+    return cfg
+
+
+def _registry(path):
     cfg = json.loads(Path(__file__).with_name('config.json').read_text())
     exclusions = {key: list(cfg[key]) for key in ('excluded_terms', 'excluded_venues')}
     if path:
@@ -67,8 +75,11 @@ def load(path=None):
         raise Rejected('unsafe_config')
     for p in cfg['policies']:
         u = urlsplit(p['origin'])
-        if u.scheme != 'https' or not u.hostname or u.port not in (None, 443) or u.path or u.query or u.username:
+        if (u.scheme != 'https' or not normalized_host(p['origin']) or u.port not in (None, 443)
+                or u.path or u.query or u.fragment):
             raise Rejected('invalid_policy_origin')
+        if type(p.get('requires_directory_snapshot', False)) is not bool:
+            raise Rejected('invalid_policy')
         if not p.get('public') or not p.get('paths') or (
                 is_korean_news(p['origin']) and not p.get('robots_reviewed_at')):
             raise Rejected('incomplete_policy')
@@ -88,10 +99,22 @@ def load(path=None):
     if any(not isinstance(x, str) or not x.startswith('chrome-extension://') or
            '/' in x[len('chrome-extension://'):] for x in cfg['extension_origins']):
         raise Rejected('invalid_extension_origin')
-    # Registry values are operator input, never inferred from discovered text.
-    for seed in cfg['seeds']:
-        seed_policy(cfg, seed, check_freshness=False)
     return cfg
+
+
+def inventory_urls(path):
+    """Validate historical input without returning a runnable configuration."""
+    from .privacy_filter import safe_url
+    cfg = _registry(path)
+    urls = [p['origin'] for p in cfg['policies']]
+    for seed in cfg['seeds']:
+        if not normalized_host(seed):
+            raise Rejected('invalid_seed')
+        policy, route = _registered_path(cfg, urlsplit(safe_url(seed)))
+        if not policy or is_korean_news(seed) and _disallowed(policy, route):
+            raise Rejected('access_not_approved')
+        urls.append(seed)
+    return urls
 
 
 def policy_path(value):
@@ -114,11 +137,11 @@ def _review_is_fresh(policy, now):
     return 0 <= (today - reviewed).days <= 90
 
 
-def collection_url(value):
+def collection_url(value, *, rendering=False):
     from .privacy_filter import safe_url
 
     url = safe_url(value)
-    if is_collect_denied(url):
+    if collection_denial(value, rendering=rendering) or collection_denial(url, rendering=rendering):
         raise Rejected('access_not_approved')
     return url
 
@@ -135,8 +158,11 @@ def browser_policy_for_origin(cfg, origin, now=None):
     raise Rejected(reason)
 
 
-def _matching_policy(cfg, url):
-    u = urlsplit(collection_url(url))
+def _matching_policy(cfg, url, rendering=False):
+    return _registered_path(cfg, urlsplit(collection_url(url, rendering=rendering)))
+
+
+def _registered_path(cfg, u):
     key = _origin_key(u)
     for p in cfg['policies']:
         paths = [policy_path(x) for x in p['paths']]
@@ -161,15 +187,27 @@ def seed_policy(cfg, url, *, now=None, check_freshness=True):
     return policy
 
 
-def policy_for(cfg, url, browser=False, now=None, required=True):
-    policy, path = _matching_policy(cfg, url)
+def official_allowed(cfg, policy, url):
+    # Operators can import a versioned domain-only snapshot without DB access.
+    snapshot = cfg.get('directory_exclusions')
+    if snapshot is None:
+        return not policy.get('requires_directory_snapshot') and official_site(url)
+    if (not isinstance(snapshot, dict) or snapshot.get('policy_version') != POLICY_VERSION
+            or not isinstance(snapshot.get('domains'), list)
+            or any(not normalized_host(d) or d != normalized_host(d) for d in snapshot['domains'])):
+        return False
+    return official_site(url, directories=snapshot['domains'])
+
+
+def policy_for(cfg, url, browser=False, now=None, required=True, *, rendering=False):
+    policy, path = _matching_policy(cfg, url, rendering=rendering)
     reason = 'access_not_approved'
     if policy and policy.get('public') and (not browser or policy.get('browser')):
         news = is_korean_news(url)
         if news and not _review_is_fresh(policy, now):
             reason = 'robots_review_stale'
         elif not news or not _disallowed(policy, path):
-            if policy.get('official_venues') and (news or is_naver(url)):
+            if policy.get('official_venues') and not official_allowed(cfg, policy, url):
                 return {**policy, 'official_venues': []}
             return policy
     if required:

@@ -97,6 +97,9 @@ class Independence:
 
     def describe(self, claim, approval):
         """Materialize pair inputs once per claim, including both receipt endpoints."""
+        from .revocations import veto
+        if claim.get('policy_revoked') or veto(claim):
+            return None, 'invalid_source_url'
         kind = claim['source_kind']
         urls = []
         for key in ('requested_url', 'final_url'):

@@ -11,14 +11,14 @@ def test_gate_and_reextract_history(tmp_path, monkeypatch):
         ('https://portal.example/spa', 'Example Spa | Portal', '<p>cold baths</p><div class="tripadvisor-wrap"><div class="trip-lst-wrap"><ul class="trip-lst"><li><dd>foreigners welcome</dd></li></ul></div></div>', 'foreigner_policy', 'accepted', 'foreigners welcome', 'quote_not_in_main_text'),
         ('https://portal.example/diner', 'Sample Diner | Portal', '<p>09:00-18:00</p>', 'hours', {'hours': '09:00-18:00'}, '09:00-18:00', 'off_topic_page'),
         ('https://portal.example/style.css', '', '.fa-steam:before', 'bath_composition', ['스팀'], '.fa-steam:before', 'asset_document'),
-        ('https://spa.example/maintenance', 'Schedule', '<p>maintenance 09:00-10:00</p>', 'hours', {'hours': '09:00-10:00'}, 'maintenance 09:00-10:00', 'maintenance_window'),
-        ('https://spa.example/info', 'Facilities', '<p>cold baths</p>', 'bath_composition', ['냉탕'], 'cold baths', None),
+        ('https://spa.example/maintenance', 'Example Spa Schedule', '<p>maintenance 09:00-10:00</p>', 'hours', {'hours': '09:00-10:00'}, 'maintenance 09:00-10:00', 'maintenance_window'),
+        ('https://spa.example/info', 'Example Spa Facilities', '<p>cold baths</p>', 'bath_composition', ['냉탕'], 'cold baths', None),
         ('https://portal.example/factual', 'Example Spa | Portal', '<p>hot baths</p>', 'bath_composition', ['온탕'], 'hot baths', None),
         ('https://spa.example/blog-feed.xml', 'Events', '<p>07:30-17:00</p>', 'hours', {'hours': '07:30-17:00'}, '07:30-17:00', 'feed_post_not_current'),
         ('https://spa.example/missing', '', '', 'hours', {'hours': '08:00-20:00'}, '08:00-20:00', 'raw_unavailable'),
         ('https://portal.example/food', 'Example Spa | Portal', '<p>Example Spa serves agwi jjim (steamed anglerfish with bean sprouts).</p>', 'bath_composition', ['스팀'], 'Example Spa serves agwi jjim (steamed anglerfish with bean sprouts).', 'rule_no_longer_matches'),
         ('https://portal.example/saunas', 'Example Spa | Portal', '<p>Example Spa has a dry sauna and steam room.</p>', 'bath_composition', ['스팀'], 'Example Spa has a dry sauna and steam room.', None),
-        ('https://spa.example/cleaning', 'Schedule', '<p>청소 시간 09:00-10:00</p>', 'hours', {'hours': '09:00-10:00'}, '청소 시간 09:00-10:00', 'break_hours'),
+        ('https://spa.example/cleaning', 'Example Spa Schedule', '<p>청소 시간 09:00-10:00</p>', 'hours', {'hours': '09:00-10:00'}, '청소 시간 09:00-10:00', 'break_hours'),
     ]
     for i, (url, title, body, field, value, quote, reason) in enumerate(cases):
         raw = a.doc(url, f'2026-10-{i+1:02d}T09:00:00+09:00', [(field, value, 'fact', quote)], 'example', 'official_directory' if 'portal' in url else 'own_site')
@@ -36,6 +36,9 @@ def test_gate_and_reextract_history(tmp_path, monkeypatch):
     assert run_once(gated, active, csv_path=csv, snippets_path=snippets, lock_path=tmp_path / 'gated-lock')[1] == 'ok'
     for url, title, body, field, value, quote, reason in cases:
         candidate = gated.execute('SELECT * FROM candidates WHERE source_url=?', (url,)).fetchone()
+        if reason == 'asset_document':
+            assert candidate is None  # rejected before extraction, including replay
+            continue
         assert candidate['verdict_reason'] == reason
         assert candidate['verdict'] == ('rejected' if reason else 'accepted')
     assert gated.execute("SELECT count(*) FROM facts WHERE status='source_claim' AND value_json IS NOT NULL").fetchone()[0] >= 1
@@ -45,9 +48,12 @@ def test_gate_and_reextract_history(tmp_path, monkeypatch):
     old_ids = {r[0] for r in db.execute('SELECT fact_id FROM facts')}
     monkeypatch.setattr(stages, '_active_obs_verdict', original)
     result = stages.reextract(stages.Ctx(db, active, csv_path=csv, snippets_path=snippets, run_id='reextract'))
-    assert result['origins']['active_store']['items'] == len(cases)
+    assert result['origins']['active_store']['items'] == len(cases) - 1
     for url, title, body, field, value, quote, reason in cases:
         candidate = db.execute('SELECT * FROM candidates WHERE source_url=?', (url,)).fetchone()
+        if reason == 'asset_document':
+            assert candidate is None  # rejected before extraction, including replay
+            continue
         assert candidate['verdict_reason'] == reason
         assert candidate['verdict'] == ('rejected' if reason else 'accepted')
     assert old_ids <= {r[0] for r in db.execute('SELECT fact_id FROM facts')}

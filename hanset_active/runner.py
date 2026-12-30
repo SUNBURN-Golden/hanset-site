@@ -16,7 +16,7 @@ from . import gaps
 from .discover.search import queries, usable_providers, DiscoveryDeferred
 from .util.timeutil import kst_now
 from .util.pii import strip_pii
-from .util.urls import is_denied, is_excluded
+from .util.urls import is_collect_denied, is_excluded, task_denial
 from .maintenance import (close_article_title_venues, prune_offsite_followups,
                           reopen_non_news_robots, requeue_browser_aux_softfail_trials,
                           requeue_spa_shell_trials, scrub_portal_venue_domains)
@@ -29,9 +29,16 @@ def recover(db, *, clock=None):
     now = kst_now(clock).isoformat()
     with db:
         db.execute("UPDATE tasks SET kind='trial' WHERE kind IS NULL AND url IS NOT NULL")
-        db.execute("UPDATE tasks SET state='pending',lease_until=NULL WHERE state='running' AND (lease_until IS NULL OR lease_until<=?)",(now,))
-        db.execute("UPDATE tasks SET state='pending' WHERE state='failed' AND next_at<=? AND attempts<3",(now,))
-        db.execute("UPDATE failures SET state='pending' WHERE state='failed' AND next_at<=? AND attempts<3",(now,))
+        due = db.execute("""SELECT * FROM tasks WHERE
+            (state='running' AND (lease_until IS NULL OR lease_until<=?))
+            OR (state='failed' AND next_at<=? AND attempts<3)""", (now, now)).fetchall()
+        for task in due:
+            state = 'dead' if task_denial(db, task) else 'pending'
+            db.execute('UPDATE tasks SET state=?,lease_until=NULL WHERE task_id=?', (state, task['task_id']))
+        for fid, tid, url, domain in db.execute("""SELECT failure_id,task_id,url,domain FROM failures
+                WHERE state='failed' AND next_at<=? AND attempts<3""", (now,)).fetchall():
+            denied = task_denial(db, dict(url=url, domain=domain, parent_task_id=tid))
+            db.execute('UPDATE failures SET state=? WHERE failure_id=?', ('dead' if denied else 'pending', fid))
 
 
 def replenish_search(fetcher):
@@ -61,7 +68,7 @@ def bootstrap(fetcher):
                     db.execute("DELETE FROM run_checkpoints WHERE task_id=? AND kind='discovery:osm'",(tid,))
     seen_seeds = set()
     for row in db.execute("SELECT s.* FROM seed_venues s JOIN run_checkpoints c ON c.checkpoint_id='seed_freeze' AND c.cursor=s.seed_id ORDER BY s.rowid").fetchall():
-        if is_excluded(row['name'], row['website']) or (row['website'] and is_denied(row['website'])):
+        if is_excluded(row['name'], row['website']) or (row['website'] and is_collect_denied(row['website'])):
             continue
         identity = (row['normalized_name'], row['domain'])
         if identity in seen_seeds:
@@ -73,6 +80,9 @@ def bootstrap(fetcher):
     for gap in db.execute('SELECT * FROM gaps WHERE next_at<=?',(now.isoformat(),)).fetchall():
         gaps.reopen(db,gap['gap_id'],clock=clock)
     for raw in db.execute('SELECT * FROM raw_documents r WHERE fetched_at=(SELECT max(fetched_at) FROM raw_documents WHERE canonical_url=r.canonical_url)').fetchall():
+        if (task_denial(db, dict(parent_task_id=raw['task_id'], source_id=raw['source_id']))
+                or any(u and is_collect_denied(u) for u in (raw['url'], raw['canonical_url'], raw['parent_url']))):
+            continue
         source = db.execute('SELECT state FROM sources WHERE source_id=?',(raw['source_id'],)).fetchone()
         if source and source[0]=='inaccessible': continue
         observed = [r[0] for r in db.execute('SELECT DISTINCT field FROM observations WHERE source_url=? OR raw_id=?',
@@ -129,6 +139,11 @@ def run(fetcher, *, max_minutes=None, max_requests=None, classes=None, dry_run=F
             requeue_spa_shell_trials(db, clock=clock, news_cache=news_cache)
             requeue_browser_aux_softfail_trials(db, clock=clock, news_cache=news_cache)
             recover(db,clock=clock)
+            from .extract.validation import eligible_fact
+            for row in db.execute("SELECT * FROM gaps WHERE state='filled'").fetchall():
+                obs = db.execute('SELECT * FROM observations WHERE obs_id=?', (row['obs_id'],)).fetchone()
+                if not obs or not eligible_fact(db, obs, profile=profile):
+                    gaps.resolve(db, row['gap_id'], clock=clock, profile=profile)
             # With exclusive flock, all remaining running tasks are orphaned:
             # do not wait for a killed process's future lease to expire.
             with db:

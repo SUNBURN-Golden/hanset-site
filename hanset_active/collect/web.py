@@ -93,6 +93,13 @@ def classify_page(fetched, scope_domains):
         document = html_rules.extract(fetched.content or b'', url)
     except (TypeError, ValueError):
         return 'error', None
+    from ..util.documents import classify
+    verdict = classify(document, url)
+    if verdict['reason']:
+        fetched.denial_code = verdict['reason']
+        return 'denied', None
+    if verdict['document_kind'] in ('listing', 'event'):
+        return 'denied', None
     title = document.get('title') or ''
     if POLICY_RE.search(title):
         return 'policy_page', None

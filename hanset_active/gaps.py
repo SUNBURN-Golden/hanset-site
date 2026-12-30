@@ -10,6 +10,7 @@ from .util.pii import strip_pii
 from .util.timeutil import kst_now
 from .util.urls import registrable_domain
 from .venues import review
+from .extract.validation import eligible_fact, with_aliases
 
 KEY_FIELDS = ('hours', 'price_day_pass', 'sauna_temp_c', 'cold_bath_temp_c',
               'tattoo_policy', 'foreigner_policy')
@@ -53,8 +54,9 @@ def project_needs(db, venue_id, *, now):
             "ORDER BY observed_at DESC,obs_id DESC", (venue['venue_key'], field)).fetchall()
         latest = {}
         for obs in observations:
-            latest.setdefault(obs['source_url'], obs)
-        facts = [o for o in latest.values() if o['source_type'] in (None, 'own_site', 'official_directory')]
+            if eligible_fact(db, obs, profile=profile):
+                latest.setdefault(obs['source_url'], obs)
+        facts = list(latest.values())
         hashes = {o['value_hash'] for o in facts}
         # apply_observation reuses the current row when a re-observation carries
         # the same value, so its obs_id can legitimately be older than the newest
@@ -62,7 +64,7 @@ def project_needs(db, venue_id, *, now):
         # latest fact for its source URL, not only the newest one.
         confirmed = {(fact['source_url'], fact['value_hash']) for fact in facts}
         ids = {o['obs_id'] for o in observations
-               if o['source_type'] in (None, 'own_site', 'official_directory')
+               if eligible_fact(db, o, profile=profile)
                and (o['source_url'], o['value_hash']) in confirmed}
         reason = None
         if len(hashes) > 1:
@@ -70,6 +72,7 @@ def project_needs(db, venue_id, *, now):
         elif facts:
             current = db.execute("SELECT * FROM venue_fields WHERE venue_id=? AND field=? AND valid_to IS NULL AND label_status='fact' ORDER BY valid_from DESC,vf_id",
                                  (venue_id, field)).fetchall()
+            current = [_support(db, row, ids) for row in current]
             valid = [r for r in current if r['obs_id'] in ids and r['value_hash'] in hashes]
             # Multiple incompatible current rows are not a verified projection.
             if not valid or any(r['value_hash'] not in hashes or r['obs_id'] not in ids for r in current):
@@ -86,7 +89,7 @@ def project_needs(db, venue_id, *, now):
         elif gap and gap['state'] == 'filled':
             # obs_id alone never verifies a field without a matching current fact.
             reason = 'evidence_invalid'
-        elif latest:
+        elif observations:
             reason = 'non_official_source'
         elif gap:
             reason = 'gap_unknown'
@@ -98,6 +101,33 @@ def project_needs(db, venue_id, *, now):
             'importance': round(sum(f['importance'] for f in fields), 6),
             'reason': 'venue_closed' if venue['state'] == 'closed' else None,
             'diagnostics': diagnostics}
+
+def _support(db, row, ids):
+    if row['obs_id'] in ids:
+        return row
+    for obs, at in db.execute("""SELECT c.obs_id,o.observed_at FROM confirmations c
+            JOIN observations o USING(obs_id) WHERE c.vf_id=? AND o.value_hash=? AND o.field=?
+            ORDER BY o.observed_at DESC""", (row['vf_id'], row['value_hash'], row['field'])):
+        if obs in ids:
+            return dict(row, obs_id=obs, valid_from=at)
+    return row
+
+
+def reconcile_fields(db, venue, field, now, *, profile=None):
+    """Retain a valid same-value confirmation with its own observation time."""
+    for row in db.execute("""SELECT * FROM venue_fields WHERE venue_id=? AND field=?
+            AND label_status='fact' AND valid_to IS NULL""", (venue['venue_id'], field)).fetchall():
+        candidates = db.execute("""SELECT * FROM observations WHERE venue_key=? AND field=? AND value_hash=?
+            AND (obs_id=? OR obs_id IN (SELECT obs_id FROM confirmations WHERE vf_id=?))
+            ORDER BY obs_id=? DESC,observed_at DESC""",
+            (venue['venue_key'], field, row['value_hash'], row['obs_id'], row['vf_id'], row['obs_id']))
+        good = next((o for o in candidates if eligible_fact(db, o, profile=profile)), None)
+        if not good:
+            db.execute('UPDATE venue_fields SET valid_to=? WHERE vf_id=?', (now, row['vf_id']))
+        elif good['obs_id'] != row['obs_id']:
+            db.execute("""UPDATE venue_fields SET obs_id=?,source_url=?,quote=?,valid_from=? WHERE vf_id=?""",
+                       (good['obs_id'], good['source_url'], good['quote'], good['observed_at'], row['vf_id']))
+
 
 def ensure_gaps(db, venue_id, *, clock=None):
     venue=db.execute('SELECT * FROM venues WHERE venue_id=?',(venue_id,)).fetchone()
@@ -132,7 +162,12 @@ def advance(db,gap_id,documents=(), *, clock=None):
         record_attempt(db,gap_id,strategy,url=task[0] or tid,state='pending',task_id=tid,clock=clock)
     return tasks
 
-def resolve(db,gap_id,pages=(), *, exhausted=False,clock=None):
+def resolve(db,gap_id,pages=(), *, exhausted=False,clock=None,profile=None):
+    with db:
+        return resolve_in_transaction(db, gap_id, pages, exhausted=exhausted, clock=clock, profile=profile)
+
+
+def resolve_in_transaction(db, gap_id, pages=(), *, exhausted=False, clock=None, profile=None):
     """Pages carry url, outcome, text, relevant, counterpart, attachment, unavailable.
 
     Absence requires three distinct on-domain successful pages and explicit
@@ -141,22 +176,27 @@ def resolve(db,gap_id,pages=(), *, exhausted=False,clock=None):
     gap=db.execute('SELECT * FROM gaps WHERE gap_id=?',(gap_id,)).fetchone()
     if not gap: raise ValueError('Unknown gap')
     venue=db.execute('SELECT * FROM venues WHERE venue_id=?',(gap['venue_id'],)).fetchone()
-    observations=db.execute("SELECT * FROM observations WHERE venue_key=? AND field=? AND label_status='fact' ORDER BY observed_at DESC",(venue['venue_key'],gap['field'])).fetchall()
+    observations=db.execute("SELECT * FROM observations WHERE venue_key=? AND field=? AND label_status='fact' ORDER BY observed_at DESC,obs_id DESC",(venue['venue_key'],gap['field'])).fetchall()
     # Compare the latest fact from each source, so an updated price on one URL
     # supersedes that URL's old evidence instead of manufacturing a conflict.
     latest={}
-    for obs in observations: latest.setdefault(obs['source_url'],obs)
+    if observations:
+        venue = with_aliases(db, venue)
+    for obs in observations:
+        if eligible_fact(db, obs, venue, profile=profile): latest.setdefault(obs['source_url'],obs)
+    reconcile_fields(db, venue, gap['field'], kst_now(clock).isoformat(), profile=profile)
     facts=list(latest.values()); values={o['value_hash'] for o in facts}
     state='open';evidence=None;obs_id=None;reason='strategies remain'
     if len(values)>1:
         state='conflict';reason='different facts from distinct sources'
-        with db: review(db,'conflict',venue['venue_id'],{'field':gap['field'],'observations':sorted(o['obs_id'] for o in facts)},clock)
+        review(db,'conflict',venue['venue_id'],{'field':gap['field'],'observations':sorted(o['obs_id'] for o in facts)},clock)
     elif facts:
         state='filled';evidence=facts[0]['source_url'];obs_id=facts[0]['obs_id'];reason='explicit original-source fact'
     elif exhausted:
         config=next(f for f in load_profile()['fields'] if f['id']==gap['field'])
         keywords=config['keywords_ko']+config['keywords_en']
-        own=[p for p in pages if registrable_domain(p['url']) in json.loads(venue['domains'] or '[]')]
+        from .source_revocations import denied
+        own=[p for p in pages if not denied(db, p['url']) and registrable_domain(p['url']) in json.loads(venue['domains'] or '[]')]
         successful={p['url']:p for p in own if p.get('outcome')=='ok' and p.get('relevant',True)}
         def cue(page):
             text=page.get('text','')
@@ -165,8 +205,7 @@ def resolve(db,gap_id,pages=(), *, exhausted=False,clock=None):
         elif own and all(p.get('outcome') in ('blocked','robots_disallowed','login_wall','error','inaccessible') for p in own): state='inaccessible';reason='all candidates inaccessible'
         elif len(successful)>=3 and any(p.get('counterpart') for p in successful.values()) and any(p.get('attachment') for p in successful.values()) and not any(gap['field'] in p.get('field_mentions', ()) or any(k.casefold() in p.get('text','').casefold() for k in keywords) for p in successful.values()): state='absent_in_source';reason='relevant source coverage exhausted'
         else: state='open';reason='insufficient source coverage'
-    with db:
-        db.execute('UPDATE gaps SET state=?,evidence_url=?,obs_id=?,reason=?,next_at=?,updated_at=? WHERE gap_id=?',(state,evidence,obs_id,reason,(kst_now(clock)+timedelta(days=refresh_days(gap['field']))).isoformat() if state!='open' else None,kst_now(clock).isoformat(),gap_id))
+    db.execute('UPDATE gaps SET state=?,evidence_url=?,obs_id=?,reason=?,next_at=?,updated_at=? WHERE gap_id=?',(state,evidence,obs_id,reason,(kst_now(clock)+timedelta(days=refresh_days(gap['field']))).isoformat() if state!='open' else None,kst_now(clock).isoformat(),gap_id))
     return state
 
 def reopen(db,gap_id, *, clock=None):

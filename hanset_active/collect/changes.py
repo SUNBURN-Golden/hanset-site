@@ -11,6 +11,7 @@ from datetime import datetime
 from hanset_active.util.pii import strip_pii
 from hanset_active.util.timeutil import KST
 
+from . import revocations
 from .config import official_site
 from .ground import secrets
 from .normalize import LEGACY_VERSION, normalize_value, stable_json
@@ -69,6 +70,8 @@ def closure_state(value):
 
 def eligible(claim):
     return (bool(HEX.fullmatch(claim.get('claim_id') or ''))
+            and claim.get('binding_current') == 1 and bool(claim.get('source_authorization'))
+            and not claim.get('policy_revoked') and not revocations.veto(claim)
             and not claim.get('superseded') and claim.get('model_confirmed') is not False
             and claim.get('source_kind') == 'web' and claim.get('source_type') == 'own_site'
             and claim.get('status') == 'source_claim' and claim.get('rights') == 'internal_review_only'
@@ -114,7 +117,7 @@ def insert_observation(db, row, claims):
     receipts reuse their original eligible claims but get today's observation.
     """
     auth = row.get('source_authorization')
-    if not auth:
+    if not auth or row.get('grant_scope', 'default') != 'default':
         return None
     from .targets import canonical_requested_url
     # Defense in depth for direct callers; loopback is for fixture runs only.
@@ -123,12 +126,13 @@ def insert_observation(db, row, claims):
         final = canonical_requested_url(row.get('final_url', row['url']), testing=testing)
         requested = canonical_requested_url(row['url'], testing=testing)
         if (requested != auth['requested_url'] or requested != auth['source_identity']
-                or not official_site(requested) or not official_site(final)
+                or final != auth['final_url'] or not official_site(requested) or not official_site(final)
                 or not HEX.fullmatch(auth['target_fingerprint'])):
             return None
     except (ValueError, KeyError, TypeError):
         return None
-    items = []
+    items, links = [], []
+    scope = row.get('grant_scope') or 'default'
     for claim in claims:
         if (not eligible(claim) or claim['venue_id'] != row['venue_id']
                 or claim['venue_key'] != row['venue_key']):
@@ -140,14 +144,39 @@ def insert_observation(db, row, claims):
             continue
         item = normalized_claim(claim)
         if item:
+            receipt = revocations.live_claim(db, claim['claim_id'], scope)
+            if (not receipt or revocations.effective_auth(db, receipt, scope) != auth
+                    or (receipt['venue_id'], receipt['venue_key'], receipt['requested_url'], receipt['final_url'])
+                    != (row['venue_id'], row['venue_key'], requested, final)):
+                continue
+            saved = db.execute('SELECT field,value_json FROM claims WHERE claim_id=?', (claim['claim_id'],)).fetchone()
+            if (saved['field'] != claim['field'] or receipt['content_hash'] != row.get('content_hash')
+                    or not item.get('reason') and json.loads(saved['value_json']) != claim['value']):
+                continue
+            links.append((receipt['receipt_id'], claim['claim_id'], scope, digest(stable_json(item)), revocations.POLICY_VERSION))
             items.append(item)
     at = row['seen_at']
     day = _checked(at)
     content_hash = row.get('content_hash') or digest(row['text'])
     if not HEX.fullmatch(content_hash):
         raise ValueError('invalid_content_hash')
-    identity = (day, row['venue_id'], row['venue_key'], auth['source_identity'], content_hash, auth['target_fingerprint'])
+    if not links:
+        # A missing field may be meaningful, but only on a proven page.
+        if any(c.get('policy_revoked') or revocations.revoked(db, 'claim', c.get('claim_id'), scope) for c in claims):
+            return None
+        matches = db.execute('''SELECT r.*,s.parent_url FROM receipts r JOIN web_receipt_scopes s USING(receipt_id)
+            WHERE r.venue_id=? AND r.venue_key=? AND r.requested_url=? AND r.final_url=?
+            AND r.content_hash=? AND s.scope=? AND r.binding_current=1 AND s.binding_current=1''',
+            (row['venue_id'], row['venue_key'], requested, final, content_hash, scope)).fetchall()
+        if (len(matches) != 1 or revocations.blocked(db, matches[0], scope)
+                or revocations.effective_auth(db, matches[0], scope) != auth):
+            return None
+        links.append((matches[0]['receipt_id'], None, scope, digest('[]'), revocations.POLICY_VERSION))
+    fingerprint = auth['target_fingerprint']
+    identity = (day, row['venue_id'], row['venue_key'], auth['source_identity'], content_hash, fingerprint)
     observation_id = digest(stable_json(identity))
+    if revocations.revoked(db, 'observation', observation_id):
+        return None
     db.execute('BEGIN IMMEDIATE')
     try:
         if not db.execute('SELECT 1 FROM web_change_observations WHERE observation_id=?', (observation_id,)).fetchone():
@@ -158,6 +187,10 @@ def insert_observation(db, row, claims):
                 (observation_id, next_seq(db, 'observation_seq'), *identity[:3], identity[3], identity[5],
                  requested, final, content_hash, at, stable_json(sorted(items, key=stable_json)),
                  DETECTOR_VERSION, NORMALIZER_VERSION))
+            db.executemany('INSERT OR IGNORE INTO web_change_evidence VALUES (?,?,?,?,?,?)',
+                           ((observation_id, *link) for link in links))
+            from .source_metrics import count
+            count('observations', requested, final)
         db.commit()
     except Exception:
         db.rollback()
@@ -184,6 +217,8 @@ def _groups(items):
 
 
 def _baseline(db, scope, item, *, observation=None, claim=None, last_event=None):
+    from .source_metrics import count
+    count('baseline', scope[4])
     at = observation['observed_at'] if observation else claim['seen_at']
     values = (*scope, item['value_json'], item['comparison_key'],
               'observation' if observation else 'bootstrap_claim',
@@ -207,11 +242,11 @@ def bootstrap_baselines(db, targets, *, testing=False):
         return
     groups = defaultdict(list)
     for claim in read_claims(db):
-        if not eligible(claim):
+        if not eligible(claim) or not revocations.baseline_claim(db, claim['claim_id']):
             continue
         auth = _authorized(targets, claim, testing=testing)
         item = normalized_claim(claim)
-        if not auth or not item or item.get('reason'):
+        if not auth or auth != claim['source_authorization'] or not item or item.get('reason'):
             continue
         scope = (claim['venue_id'], claim['venue_key'], item['field'], item['qualifier_key'],
                  auth['source_identity'], auth['target_fingerprint'])
@@ -281,18 +316,21 @@ def source_conflicts(db):
     groups = defaultdict(list)
     if has_schema(db):
         for row in db.execute("SELECT * FROM web_change_baselines WHERE state='active'"):
+            if not revocations.baseline_live(db, row):
+                continue
             groups[(row['venue_id'], row['venue_key'], row['field'], row['qualifier_key'])].append(row)
     return {scope for scope, rows in groups.items() if len({r['comparison_key'] for r in rows}) > 1}
 
 
 def review_holds(db):
     """Latest authorized observations can hold an otherwise clean past event."""
-    active = [dict(r) for r in db.execute("SELECT * FROM web_change_baselines WHERE state='active'")]
+    active = [dict(r) for r in db.execute("SELECT * FROM web_change_baselines WHERE state='active'")
+              if revocations.baseline_live(db, r)]
     authorizations = {(r['venue_id'], r['venue_key'], r['target_fingerprint']) for r in active}
     latest = {}
     for raw in db.execute('SELECT * FROM web_change_observations WHERE processed=1 ORDER BY observed_seq'):
-        row = dict(raw)
-        if (row['venue_id'], row['venue_key'], row['target_fingerprint']) in authorizations:
+        row = revocations.projected(db, raw)
+        if revocations.observation_links(db, row) and (row['venue_id'], row['venue_key'], row['target_fingerprint']) in authorizations:
             latest[(row['venue_id'], row['venue_key'], row['source_identity'])] = row
     holds = {}
     for row in latest.values():
@@ -367,6 +405,11 @@ def _derive(db, observation):
 
 
 def process_pending(db, targets, *, testing=False, complete=True):
+    if not complete:
+        return {'reason': 'authorization_unavailable', 'processed': 0}
+    revocations.enforce(db)
+    revocations.retire_changes(db)
+    db.commit()
     if needs_rebaseline(db):
         put_meta(db, 'diagnostic', 'rebaseline_required')
         db.commit()
@@ -387,8 +430,11 @@ def process_pending(db, targets, *, testing=False, complete=True):
     processed, failures = 0, 0
     blocked = set()
     for raw in db.execute('SELECT * FROM web_change_observations WHERE processed=0 ORDER BY observed_seq').fetchall():
-        observation = dict(raw)
+        observation = revocations.projected(db, raw)
         source_scope = tuple(observation[k] for k in ('venue_id', 'venue_key', 'source_identity'))
+        if revocations.inventory_hold(db, observation['observation_id']):
+            blocked.add(source_scope)
+            continue
         if source_scope in blocked:
             continue
         auth = _authorized(targets, observation, testing=testing)
@@ -434,17 +480,19 @@ def rebaseline_candidates(db, targets, *, testing=False):
     if targets is None or not has_schema(db):
         return candidates
     for claim in read_claims(db):
-        if not eligible(claim):
+        if not eligible(claim) or not revocations.baseline_claim(db, claim['claim_id']):
             continue
         auth, item = _authorized(targets, claim, testing=testing), normalized_claim(claim)
-        if auth and item and not item.get('reason'):
+        if auth and auth == claim['source_authorization'] and item and not item.get('reason'):
             scope = (claim['venue_id'], claim['venue_key'], item['field'], item['qualifier_key'],
                      auth['source_identity'], auth['target_fingerprint'])
             rank = (0, claim['seen_at'], claim['claim_id'])
             if scope not in candidates or rank > candidates[scope][0]:
                 candidates[scope] = (rank, item, None, claim)
-    for raw in db.execute('SELECT * FROM web_change_observations ORDER BY observed_seq'):
-        observation = dict(raw)
+    for raw in db.execute('SELECT * FROM web_change_observations WHERE processed!=2 ORDER BY observed_seq'):
+        observation = revocations.projected(db, raw)
+        if not revocations.observation_links(db, observation):
+            continue
         auth = _authorized(targets, observation, testing=testing)
         if not auth or auth['target_fingerprint'] != observation['target_fingerprint']:
             continue

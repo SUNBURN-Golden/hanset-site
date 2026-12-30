@@ -5,7 +5,8 @@ from .html import extract as extract_html
 from ..fetcher import FetchResult, detect_outcome, USER_AGENT
 from ..util.pii import strip_pii
 from ..util.hashing import content_hash
-from ..util.urls import canonicalize, is_excluded
+from ..util.source_policy import collection_denial
+from ..util.urls import canonicalize, deny_category, is_excluded
 from ..util.timeutil import kst_now
 from ..web_proxy import HEAVY_RESOURCES
 NAME='browser'
@@ -46,8 +47,10 @@ def fetch(fetcher, url: str) -> FetchResult:
     document, denylist, robots, block, login, or a budget cap). WebSocket
     connections are disabled. There is no socket bypass.
     """
+    if collection_denial(url):
+        return FetchResult('', 'denied', reason='deny_pattern', fetch_method=NAME)
     url=canonicalize(url)
-    if fetcher._reason_denied(url):
+    if fetcher._revoked(url) or fetcher._reason_denied(url):
         return FetchResult(strip_pii(url),'denied',reason='denied host',fetch_method=NAME)
     stopped, retry_after = fetcher._stopped_reason(url)
     if stopped:
@@ -60,6 +63,7 @@ def fetch(fetcher, url: str) -> FetchResult:
     except ImportError:
         return FetchResult(strip_pii(url),'error',reason='browser unavailable',fetch_method=NAME)
     failure=[]
+    documents = {url}
     with sync_playwright() as p:
         proxy = fetcher.egress.request_proxy()
         if proxy:
@@ -72,15 +76,18 @@ def fetch(fetcher, url: str) -> FetchResult:
             context=browser.new_context(user_agent=USER_AGENT,service_workers='block')
             def route_request(route):
                 request=route.request
+                if failure:
+                    _drop_request(route)
+                    return
                 document=_document_request(request)
                 if (not document and getattr(request, 'resource_type', '') in HEAVY_RESOURCES
                         and (proxy or getattr(fetcher, 'facts_only', False))):
                     # Images, fonts, and media never cross the metered proxy.
                     _drop_request(route); return
-                if request.method!='GET':
-                    # A non-GET navigation is a policy denial. Aux beacons are
-                    # refused too, but only the document request fails the render.
-                    if document: failure.append('denied')
+                veto = collection_denial(request.url, rendering=not document)
+                if request.method!='GET' or veto:
+                    if document or veto in ('denied_host', 'invalid_url'):
+                        failure.append('denied')
                     _drop_request(route); return
                 # Images stay on the body budget. Other subresources stay aux.
                 kind_body=document or getattr(request,'resource_type','')=='image'
@@ -89,9 +96,14 @@ def fetch(fetcher, url: str) -> FetchResult:
                 except Exception:
                     if document: failure.append('denied')
                     _drop_request(route); return
+                main = document and getattr(request, 'frame', None) == getattr(page, 'main_frame', None)
+                if main and r.url:
+                    documents.update((request.url, r.url))
                 shell=document and r.outcome=='empty_body' and r.content and needs_browser(r.content)
                 if not r.ok and not shell:
-                    if document or r.outcome in _POLICY_OUTCOMES: failure.append(r.outcome or 'error')
+                    if main and r.url != url and r.outcome in ('blocked', 'login_wall') and not fetcher._stopped_reason(url)[0]:
+                        fetcher._refuse(url, r.outcome)
+                    if document or (r.outcome in _POLICY_OUTCOMES and r.reason != 'deny_pattern'): failure.append(r.outcome or 'error')
                     _drop_request(route); return
                 try:
                     route.fulfill(status=r.status or 200,body=r.content,headers={'Content-Type':r.content_type})
@@ -112,9 +124,22 @@ def fetch(fetcher, url: str) -> FetchResult:
                 return FetchResult(strip_pii(url),failure[0] if failure else 'error',reason='render failed',fetch_method=NAME)
             if failure:
                 return FetchResult(strip_pii(url),failure[0],fetch_method=NAME)
-            if not getattr(fetcher, 'public_scope', False) and is_excluded(body.decode()):
-                return FetchResult(strip_pii(url),'denied',reason='excluded',fetch_method=NAME)
+            final = getattr(page, 'url', None) or url
             outcome=detect_outcome(body,'text/html',200)
+            if outcome in ('blocked', 'login_wall'):
+                for resource in documents | {final}:
+                    if not collection_denial(resource):
+                        fetcher._refuse(resource, outcome)
+            elif collection_denial(final) or fetcher._revoked(final) or (not getattr(fetcher, 'public_scope', False) and is_excluded(body.decode())):
+                return FetchResult('', 'denied', reason='excluded', fetch_method=NAME)
+            elif outcome == 'ok':
+                from ..util.documents import html_verdict
+                if veto := html_verdict(body, final)['reason']:
+                    from ..source_revocations import record
+                    from ..collect.source_metrics import count
+                    count('response_denied')
+                    record(fetcher.host_policy.db, (url, final), veto)
+                    return FetchResult('', 'denied', denial_code=veto, fetch_method=NAME)
             return FetchResult(strip_pii(url),outcome,status=200,content=body if outcome=='ok' else b'',content_type='text/html',content_hash=content_hash(body,'text/html') if outcome=='ok' else '',fetch_method=NAME,fetched_at=kst_now(fetcher.clock).isoformat())
         finally:
             browser.close()

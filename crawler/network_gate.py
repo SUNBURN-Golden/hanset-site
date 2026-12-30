@@ -12,9 +12,9 @@ from html.parser import HTMLParser
 from urllib.parse import unquote, urlsplit, urljoin
 from hanset_active.crawl_policy import KoreanNewsRobots, is_korean_news
 from hanset_active.locks import host_lock
-from .config import Rejected, policy_for
+from .config import Rejected, collection_url, policy_for
 from .leases import current
-from .privacy_filter import safe_url, text
+from .privacy_filter import text
 
 USER_AGENT = 'HANSET-Collector/1.0 (+mailto:hanset@soulbound.co.kr)'
 ROBOTS_TTL = 86400
@@ -169,8 +169,9 @@ class NetworkGate:
         if self.cancelled or method not in ('GET', 'HEAD') or resource_type not in ('document', 'script', 'stylesheet', 'fetch', 'xhr'):
             raise Rejected('request_not_allowed')
         w = self.worker
-        url = safe_url(url)
-        policy = policy_for(w.cfg, url, browser, now=w.clock())
+        auxiliary = browser and resource_type != 'document'
+        url = collection_url(url, rendering=auxiliary)
+        policy = policy_for(w.cfg, url, browser, now=w.clock(), rendering=auxiliary)
         delay = 0
         if is_korean_news(url):
             delay = max(5, w.cfg['min_interval'], float(policy.get('crawl_delay', 0)))
@@ -238,8 +239,13 @@ class NetworkGate:
     def _dispatch(self, url, method, browser, delay, *, robots_for=None, document=False):
         w, res = self.worker, self.reservation
         # Only _robots can use the path exemption, for the authorized origin.
+        collection_url(url, rendering=browser and not document)
+        if robots_for:
+            target, origin = urlsplit(url), urlsplit(robots_for)
+            if (target.netloc != origin.netloc or target.path != '/robots.txt'):
+                raise Rejected('robots_unavailable')
         authorization_url = robots_for or url
-        policy_for(w.cfg, authorization_url, browser, now=w.clock())
+        policy_for(w.cfg, authorization_url, browser, now=w.clock(), rendering=browser and not document)
         extension_origin = res.get('extension_origin')
         origin = 'https://' + urlsplit(res['url']).netloc
         if extension_origin and not w.browser_grant_enabled(w.store.db, origin, extension_origin):
@@ -263,7 +269,7 @@ class NetworkGate:
             row = current(db, res, w.clock(), running=True)
             if extension_origin and not w.browser_grant_enabled(db, origin, extension_origin):
                 raise Rejected('permission_revoked')
-            policy_for(w.cfg, authorization_url, browser, now=w.clock())
+            policy_for(w.cfg, authorization_url, browser, now=w.clock(), rendering=browser and not document)
             if row['request_count'] >= w.cfg['max_requests']:
                 raise Rejected('request_budget_exhausted')
             db.execute('INSERT OR IGNORE INTO domains(host) VALUES (?)', (host,))
@@ -309,7 +315,7 @@ class NetworkGate:
                     location = response.getheader('Location', '').strip()
                     if not location:
                         raise Rejected('invalid_redirect')
-                    headers['location'] = safe_url(urljoin(url, location))
+                    headers['location'] = collection_url(urljoin(url, location), rendering=browser and not document)
                 except Rejected:
                     if robots_for:
                         raise Rejected('robots_unavailable') from None
@@ -317,7 +323,7 @@ class NetworkGate:
                 except ValueError:
                     raise Rejected('robots_unavailable' if robots_for else 'invalid_redirect') from None
                 if not robots_for:
-                    policy_for(w.cfg, headers['location'], browser, now=w.clock())
+                    policy_for(w.cfg, headers['location'], browser, now=w.clock(), rendering=browser and not document)
                     # No destination socket has been opened yet.
                     public_addresses(urlsplit(headers['location']).hostname)
                 body = b''

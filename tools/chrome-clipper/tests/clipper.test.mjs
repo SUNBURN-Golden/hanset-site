@@ -162,9 +162,10 @@ function workerHarness(initial, respond, {alarmsGranted = true, activeTab = tab,
 }
 
 test('offline collection deny list matches the maintained Python list', async () => {
-  const python = await readFile(new URL('../../../hanset_active/util/urls.py', import.meta.url), 'utf8');
+  const maintained = JSON.parse(execFileSync('python3', ['-c',
+    'import json; from hanset_active.util.urls import COLLECT_DENIED; print(json.dumps(sorted(COLLECT_DENIED)))'
+  ], {cwd: fileURLToPath(new URL('../../../', import.meta.url))}));
   const domains = literal => [...literal.matchAll(/['"]([^'"]+)['"]/g)].map(match => match[1]).sort();
-  const maintained = domains(python.match(/^COLLECT_DENIED\s*=\s*\(([^)]*)\)/m)[1]);
   const mirrored = domains(sources['privacy-filter.js'].match(/const collectionDenied = \[([^\]]*)\]/)[1]);
   assert.deepEqual(mirrored, maintained);
   for (const host of maintained) {
@@ -182,7 +183,8 @@ const deniedURLs = [
 test('collection denial respects hostname boundaries after normalization', () => {
   for (const url of deniedURLs) assert.throws(() => P.safeURL(url), /unsafe_url/);
   for (const url of ['https://instagram.com.example.test/', 'https://notinstagram.com/',
-                     'https://source.test/instagram.com']) assert.equal(P.safeURL(url), url);
+                     'https://source.test/instagram.com', 'https://venue.test/en-US/hotel/south-korea/',
+                     'https://hyrox.com/event/seoul-race/']) assert.equal(P.safeURL(url), url);
 });
 
 test('denied active tabs stop before saving, intake or script injection', async () => {
@@ -520,3 +522,25 @@ regions.forEach((c, index) => test('minimal region: ' + c.name, () => {
     document_key: 'bound-document', final_url: tab.url
   });
 }));
+
+test('denied saved destinations are erased before delivery on every restart', async () => {
+  for (const key of ['url', 'final_url', 'reservation', 'redirects', 'branch', 'encoded', 'region', 'race', 'asset']) {
+    const f = fixture(), job = readyJob('saved');
+    const denied = 'https://Club.HyCoach.AI./';
+    if (key === 'reservation') job.reservation.url = denied;
+    if (key === 'url') job.url = denied;
+    if (key === 'final_url') job.data.final_url = 'https://map.naver.com/';
+    if (key === 'redirects') job.data.redirects = [{url: tab.url, to: denied}];
+    if (key === 'branch') job.url = 'https://venue.test/branches/Tokyo/';
+    if (key === 'encoded') job.data.redirects = ['https://venue.test/athlete%252Fexample'];
+    if (key === 'region') job.reservation.target_url = 'https://venue.test/hotel/JP/another-branch';
+    if (key === 'race') job.data.final_url = 'https://events.hyrox.com/event/athens/';
+    if (key === 'asset') job.url = 'https://venue.test/_next/static/example.js';
+    await f.clipper.resume(job);
+    await f.clipper.resume(job);
+    assert.equal(job.state, 'policy_denied');
+    assert.equal(job.data, undefined);
+    assert.deepEqual(f.removed, ['saved']);
+    assert.deepEqual(f.calls, []);
+  }
+});

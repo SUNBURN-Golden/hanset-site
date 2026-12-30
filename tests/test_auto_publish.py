@@ -234,6 +234,39 @@ def receipts(ops, request):
     return [rm.read_json(path) for path in ops[2].receipts.glob(f'*/{request["request_id"]}/*.json')]
 
 
+def withdraw_change(ops, request):
+    from hanset_active.collect import revocations
+    with closing(connect(ops[1] / 'ig')) as db, db:
+        revocations.mark(db, 'event', request['change_ids'][0], 'foreign_document')
+        revocations.retire_changes(db)
+    assert not ops[2].current(request)
+
+
+def test_withdrawn_request_cannot_be_consumed_by_id_or_on_restart(ops):
+    activate(ops)
+    request = batch(ops, 17000)
+    before, previous_calls = baseline(ops), calls(ops)
+    withdraw_change(ops, request)
+    assert run(ops, '--request', request['request_id']).returncode == 0
+    assert run(ops).returncode == 0
+    assert baseline(ops) == before and calls(ops) == previous_calls
+
+
+@pytest.mark.parametrize('result, reason', [('uncertain', 'upload_outcome_uncertain'),
+                                            ('confirmed-crash', 'confirmed_release_requires_correction')])
+def test_recovery_holds_withdrawn_upload_without_reissuing_it(ops, result, reason):
+    activate(ops)
+    request = batch(ops, 17000)
+    before = baseline(ops)
+    fault(ops, result)
+    assert run(ops).returncode == 1
+    withdraw_change(ops, request)
+    for _ in range(2):
+        assert reason in run(ops, '--recover').stderr
+    assert baseline(ops) == before and calls(ops).count('deploy') == 1
+    assert (ops[2].root / 'pending.json').is_file()
+
+
 def test_confirmed_overlapping_replays_same_day_and_unchanged(ops):
     activate(ops)
     first = batch(ops, 17000)
@@ -345,7 +378,7 @@ def test_failed_readiness_invalidates_old_marker_and_preserves_state(ops):
 
 @pytest.mark.parametrize(('name', 'message'), [
     ('consent.json', 'consent'), ('site_slug_map.json', 'mapping'),
-    ('ledger.json', 'ledger_invalid'), ('collector.sqlite3', 'backup_failed'),
+    ('ledger.json', 'ledger_invalid'), ('collector.sqlite3', 'publication_check_unavailable'),
 ])
 def test_invalid_runtime_inputs_fail_closed(ops, name, message):
     activate(ops)
