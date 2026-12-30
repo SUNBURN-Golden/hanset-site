@@ -5,7 +5,9 @@ import csv
 import json
 import re
 from collections import Counter, defaultdict
+from datetime import datetime, time
 from io import StringIO
+from zoneinfo import ZoneInfo
 
 from hanset_active.collect import change_feeds, changes
 from hanset_active.collect.targets import canonical_requested_url
@@ -13,6 +15,8 @@ from hanset_active.collect.targets import canonical_requested_url
 import build_site as builder
 import release_manifest as rm
 from hanset_active.collect.normalize import normalize_value
+
+KST = ZoneInfo('Asia/Seoul')
 
 PRICE_NOTE = re.compile(
     r'\bno\s+(?:\w+\s+){0,3}(?:amount|price|rate|fee)s?\b'
@@ -114,10 +118,24 @@ def event_scope(event):
     return tuple(event[key] for key in ('venue_id', 'venue_key', 'field', 'qualifier_key'))
 
 
-def current_events(db, ids, today):
-    """Read immutable transitions whose latest observation still supports them."""
-    rows = {}
-    conflicts, holds = changes.source_conflicts(db), changes.review_holds(db)
+def current_events(db, ids, today, now):
+    """Read immutable transitions whose latest observation still supports them.
+
+    Returns (rows, holds). `holds` maps change_id -> fixed hold reason from the
+    publication-time official-evidence re-verification; held rows are excluded
+    from `rows`. Existing deterministic skips (SQL miss, supporting-values
+    mismatch, future checked, source_conflicts, review_holds, unsafe text,
+    canonical URL, normalize round-trip) still mean "not in rows, not in holds".
+    """
+    from hanset_active.collect import official_review, store
+
+    claims_by_id = {claim['claim_id']: claim for claim in store.read_claims(db)}
+    evidence_by_obs = defaultdict(list)
+    for observation_id, claim_id in db.execute(
+            'SELECT observation_id, claim_id FROM web_change_evidence WHERE claim_id IS NOT NULL'):
+        evidence_by_obs[observation_id].append(claim_id)
+    rows, holds = {}, {}
+    conflicts, review = changes.source_conflicts(db), changes.review_holds(db)
     for change_id in sorted(ids):
         row = db.execute("""
             SELECT event.*, observation.values_json AS supporting_values
@@ -157,7 +175,7 @@ def current_events(db, ids, today):
                    for item in supporting):
             continue
         checked = rm.iso_date(event['checked'])
-        if (field not in changes.FIELDS or event_scope(event) in conflicts or event_scope(event) in holds
+        if (field not in changes.FIELDS or event_scope(event) in conflicts or event_scope(event) in review
                 or checked is None or checked > today or not change_feeds._safe_event(event)):
             continue
         if not all(rm.web_host(event[key]) and canonical_requested_url(event[key]) == event[key]
@@ -173,8 +191,13 @@ def current_events(db, ids, today):
         norm = normalize_value(field, raw)
         if norm['reason'] or norm['qualifiers'] != qualifiers or norm['comparison_key'] != event['new_comparison_key']:
             continue
+        event['claim_ids'] = evidence_by_obs.get(event['new_observation_id'], [])
+        proof, reason = official_review.supporting_evidence(claims_by_id, event, now)
+        if proof is None:
+            holds[change_id] = reason
+            continue
         rows[change_id] = {**event, 'qualifiers': qualifiers, 'value': value}
-    return rows
+    return rows, holds
 
 
 class PublicationInputs:
@@ -262,11 +285,13 @@ class PublicationInputs:
             elif self.slugs.get(slug) != name or [self.ko.get(name), self.en.get(slug)] != [korean, english]:
                 raise rm.GateError('apply', 'managed_slot_conflict')
 
-    def project(self, db, candidates, proposals, mapping, previous, registry, today):
+    def project(self, db, candidates, proposals, mapping, previous, registry, today, now=None):
+        if now is None:
+            now = datetime.combine(today, time.max, tzinfo=KST)
         self.restore_inventory(previous)
         managed = {(slot['slug'], slot['field']): slot for slot in previous}
         carried = {cid for slot in previous for cid in slot['change_ids']}
-        events = current_events(db, candidates.keys() | carried, today)
+        events, holds = current_events(db, candidates.keys() | carried, today, now)
         identities = Counter(mapping.values())
         mapped = defaultdict(list)
         for venue, slug in mapping.items():
@@ -279,6 +304,9 @@ class PublicationInputs:
         for cid, candidate in sorted(candidates.items()):
             event = events.get(cid)
             if not event:
+                if cid in holds:
+                    notes.add((holds[cid], cid))
+                    continue
                 superseded.add(cid)
                 continue
             venue = event['venue_id'], event['venue_key']
@@ -291,6 +319,9 @@ class PublicationInputs:
             urls = event['requested_url'], event['final_url']
             if not self.allowed(slug, registry, identities=venue, urls=urls):
                 notes.add(('excluded_venue', cid))
+                continue
+            if not rm.consent_approves(registry, slug, event['requested_url']):
+                notes.add(('approval_url_missing', cid))
                 continue
             if candidate['review_reasons']:
                 notes.add(('review_required', cid))
@@ -369,12 +400,28 @@ class PublicationInputs:
             if accepted:
                 applied.update(accepted)
             elif prior:
-                support = [events.get(cid) for cid in prior['change_ids']]
-                if support and all(e and mapping.get((e['venue_id'], e['venue_key'])) == slug
-                                   and identities[slug] == 1 and self.allowed(slug, registry, identities=(e['venue_id'], e['venue_key']),
-                                                    urls=(e['requested_url'], e['final_url'])) for e in support):
+                prior_cids = prior['change_ids']
+                prior_events = [events.get(cid) for cid in prior_cids]
+                held = {cid: holds[cid] for cid in prior_cids if cid in holds}
+                consent_failed = [e for e in prior_events if e is not None
+                                  and not rm.consent_approves(registry, slug, e['requested_url'])]
+                if held or consent_failed:
+                    # 불확실한 경우: 마지막 정상 배포를 유지한다. (evidence/consent hold)
                     self.write(slug, field, key, prior['applied'])
-                    accepted = prior['change_ids']
+                    for cid, reason in held.items():
+                        notes.add((reason, cid))
+                    if consent_failed:
+                        notes.add(('approval_url_missing', prior_cids[0]))
+                    accepted = prior_cids
+                elif not all(e is not None for e in prior_events):
+                    # 확정 철회/재기준/충돌 등은 기존 의미대로 base로 되돌린다.
+                    self.write(slug, field, key, base)
+                elif all(mapping.get((e['venue_id'], e['venue_key'])) == slug
+                         and identities[slug] == 1
+                         and self.allowed(slug, registry, identities=(e['venue_id'], e['venue_key']),
+                                          urls=(e['requested_url'], e['final_url'])) for e in prior_events):
+                    self.write(slug, field, key, prior['applied'])
+                    accepted = prior_cids
                 else:
                     self.write(slug, field, key, base)
             if accepted:

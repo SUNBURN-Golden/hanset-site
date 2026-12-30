@@ -208,6 +208,35 @@ def excluded_venue(registry, names, urls):
     return False
 
 
+def allowed_official_identities(registry):
+    """{slug: {(host, path, query), ...}} for positive operator consent rows."""
+    result = {}
+    for row in registry:
+        if row['decision'] != 'allowed':
+            continue
+        identities = {_official_identity(url) for url in row['official_urls']}
+        for slug in row['slugs']:
+            result.setdefault(slug, set()).update(identities)
+    return result
+
+
+def consent_approves(registry, slug, url):
+    """Exact branch/URL consent. Mirror excluded_venue, never a count."""
+    candidate = _official_identity(url) if web_host(url) else None
+    if candidate is None:
+        return False
+    for row in registry:
+        if row['decision'] != 'allowed' or slug not in row['slugs']:
+            continue
+        for allowed_url in row['official_urls']:
+            host, path, query = _official_identity(allowed_url)
+            if (host == candidate[0]
+                    and (not path or path == candidate[1] or candidate[1].startswith(path + '/'))
+                    and (not query or query == candidate[2])):
+                return True
+    return False
+
+
 def permanent_closure(text):
     return isinstance(text, str) and bool(PERMANENT.fullmatch(text.strip().rstrip('.')))
 

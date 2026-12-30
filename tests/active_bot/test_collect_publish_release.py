@@ -121,11 +121,14 @@ def test_grounded_official_transition_through_outbox_to_release(tmp_path, monkey
                      'names': [], 'aliases': [], 'slugs': ['sample'], 'official_urls': [URL]}]
         with pytest.raises(publisher.rm.GateError):
             inputs.project(source, candidates, proposals, mapping, [], declined, DAY.date())
-        slots, _, applied, _, notes = inputs.project(source, candidates, proposals, mapping, [], [], DAY.date())
+        allowed = [{'venue_id': 'sample', 'venue_key': 'sample', 'slugs': ['sample'],
+                    'names': ['Sample Spa'], 'aliases': [], 'official_urls': [URL],
+                    'decision': 'allowed', 'decided_on': '2026-12-01'}]
+        slots, _, applied, _, notes = inputs.project(source, candidates, proposals, mapping, [], allowed, DAY.date(), DAY)
         assert applied == set(request['change_ids']) and not notes
         assert 'saunas.csv' in inputs.materialize()
         replay = publisher.PublicationInputs(stage)
-        assert replay.project(source, candidates, proposals, mapping, slots, [], DAY.date())[0] == slots
+        assert replay.project(source, candidates, proposals, mapping, slots, allowed, DAY.date(), DAY)[0] == slots
         assert replay.materialize() == {}
 
     dist = tmp_path / 'release'
@@ -141,8 +144,11 @@ def test_grounded_official_transition_through_outbox_to_release(tmp_path, monkey
     assert not revoked['facts'] and revoked['fact_candidates'][0]['review_state'] == 'evidence_hold'
     with closing(store.connect(settings.data_dir)) as db:
         changes.process_pending(db, [])  # The web authorization is independently withdrawn.
+        allowed = [{'venue_id': 'sample', 'venue_key': 'sample', 'slugs': ['sample'],
+                    'names': ['Sample Spa'], 'aliases': [], 'official_urls': [URL],
+                    'decision': 'allowed', 'decided_on': '2026-12-01'}]
         assert not publisher.PublicationInputs(stage).project(
-            db, candidates, proposals, mapping, [], [], DAY.date())[2]
+            db, candidates, proposals, mapping, [], allowed, DAY.date(), DAY)[2]
 
 
 @pytest.mark.parametrize('url', [

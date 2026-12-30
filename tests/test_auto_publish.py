@@ -26,11 +26,14 @@ URL = 'https://example.test/visit'
 TARGET = {'venue_id': 'venue-a', 'venue_key': SLUG, 'urls': [URL], 'domains': {'example.test'}}
 DAY = datetime(2026, 11, 20, 4, 15, tzinfo=publisher.KST)
 TEST_SECRET = 'synthetic-provider-sentinel'
-CONSENT = {'schema_version': 1, 'venues': [{
-    'venue_id': 'declined', 'venue_key': 'declined', 'slugs': ['runport-mapo'],
-    'names': ['RUNPORT'], 'aliases': ['Box B'], 'official_urls': ['https://declined.example.test/branch'],
-    'decision': 'declined', 'decided_on': '2026-10-19',
-}]}
+CONSENT = {'schema_version': 1, 'venues': [
+    {'venue_id': 'declined', 'venue_key': 'declined', 'slugs': ['runport-mapo'],
+     'names': ['RUNPORT'], 'aliases': ['Box B'], 'official_urls': ['https://declined.example.test/branch'],
+     'decision': 'declined', 'decided_on': '2026-10-19'},
+    {'venue_id': 'venue-a', 'venue_key': SLUG, 'slugs': [SLUG],
+     'names': [NAME], 'aliases': [], 'official_urls': [URL],
+     'decision': 'allowed', 'decided_on': '2026-11-20'},
+]}
 
 # The build shim emits an artifact consumed by the real manifest, privacy and
 # shape gates. It also detects a credential or managed date reaching pytest.
