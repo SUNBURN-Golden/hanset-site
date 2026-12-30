@@ -7,7 +7,7 @@ from . import CollectError
 from .change_feeds import _mapping
 from .official_review import _canonical
 from .plan import identity
-from .published_gaps import _duplicates, _published, _sources, _twin
+from .published_gaps import _duplicates, _inventory_inputs, _published, _sources, _twin
 
 
 _INPUT_ERRORS = (CollectError, OSError, sqlite3.Error, ValueError, TypeError, AttributeError,
@@ -27,6 +27,9 @@ class Gap:
 
 def load(settings, today, notes):
     """Only explicit mappings can introduce work. Hold collisions without guessing."""
+    snapshot = _inventory_inputs.get()
+    if snapshot is not None:
+        return _gaps(snapshot.mapping, snapshot.rows, snapshot.twin, notes)
     try:
         mapping = _mapping(settings.data_dir)
     except _INPUT_ERRORS:
@@ -38,6 +41,12 @@ def load(settings, today, notes):
         rows = _published(today, core_only=True)
         twin = _twin(settings) or {}
     except _INPUT_ERRORS:
+        rows, twin = {}, None
+    return _gaps(mapping, rows, twin, notes)
+
+
+def _gaps(mapping, rows, twin, notes):
+    if twin is None:
         notes['published_inputs_unavailable'] += len(mapping)
         return {key: Gap(frozenset(), hold='published_inputs_unavailable') for key in mapping}
     mapped = {key: slug for key, slug in mapping.items() if slug in rows}

@@ -3,8 +3,11 @@
 No lock acquisition, package installation, credential loading, network probes,
 scheduled actions or deployment. A local pointer is not proof of a live site.
 """
-from collections import Counter
+from collections import Counter, defaultdict
+import csv
 from datetime import datetime
+from io import StringIO
+import json
 from pathlib import Path
 import re
 import shlex
@@ -21,9 +24,12 @@ from .cron_install import FIELDS, valid_field
 from .deepseek import model_only
 from .diagnostic_db import ledger
 from .handoff import Outbox, digest, kst_timestamp
+from .plan import identity
 from .private_io import json_bytes, read, read_json
+from .promotion import timestamp
 from .promotion_policy import configured_policy
 from .schedules import GRACE, JOBS
+from .targets import canonical_requested_url
 
 _ERRORS = (TypeError, ValueError, KeyError, OSError, AttributeError, RecursionError)
 _SCHEMA = {
@@ -212,7 +218,7 @@ def _receipts(outbox, release_id):
             'baseline_has_automatic_receipt': release_id in deployed}
 
 
-def _release(outbox, rid, rm):
+def _release_record(outbox, rid, rm):
     if not digest(rid):
         raise ValueError
     path = outbox.root / 'releases' / rid / 'release.json'
@@ -225,7 +231,13 @@ def _release(outbox, rid, rm):
     manifest = rm.validate_manifest(record['manifest'])
     if any(re.search(r'[\\\x00-\x1f]', name) for name in manifest['artifacts']):
         raise ValueError
-    return kst_timestamp(record['created_at']), manifest
+    kst_timestamp(record['created_at'])
+    return record
+
+
+def _release(outbox, rid, rm):
+    record = _release_record(outbox, rid, rm)
+    return kst_timestamp(record['created_at']), record['manifest']
 
 
 def pending_state(outbox, baseline, rm):
@@ -368,3 +380,337 @@ def health(settings, clock=None):
             'databases': {name: _database(name, path, clock) for name, path in paths.items()},
             'promotion_policy': policy_status, 'publication_ready': Outbox(root).ready(),
             'deployments': deployments(root)}
+
+
+def _publication_checks():
+    # Import only pure generation/ledger validators. The CLI module adjusts
+    # sys.path for script use. Never instantiate its operational Publication.
+    original = sys.path[:]
+    try:
+        from scripts import auto_publish
+        return auto_publish
+    finally:
+        sys.path[:] = original
+
+
+def _safe_parents(path):
+    if any(p.is_symlink() for p in (path, *path.parents)):
+        raise ValueError
+
+
+def _slot_index(record):
+    slots, seen = {}, set()
+    for slot in record['managed_slots']:
+        key = slot['slug'], slot['field']
+        ids = slot['change_ids']
+        if (key in slots or not isinstance(slot['key'], str) or not isinstance(ids, list)
+                or not ids or ids != sorted(set(ids))
+                or not all(map(digest, ids)) or seen.intersection(ids)
+                or any(record['ledger']['changes'][cid]['disposition'] != 'deployed' for cid in ids)
+                or not isinstance(slot['base'], dict) or not isinstance(slot['applied'], dict)):
+            raise ValueError
+        slots[key] = slot
+        seen.update(ids)
+    return slots
+
+
+def _journal_matches(record, slot, name, kind, site):
+    """Check this slot in the files the publisher actually rewrote.
+
+    An older release may have different values for other slots. Unchanged
+    files are absent from the journal, including on carried-forward releases.
+    """
+    journal = record['inputs']
+    slug, field, key = slot['slug'], slot['field'], slot['key']
+    applied = slot['applied']
+    venue, row = {}, {}
+    if change := journal.get('site/content/venues.json'):
+        venues = json.loads(change['text'])
+        if [n for n, v in venues.items() if not n.startswith('_') and v['slug'] == slug] != [name]:
+            return False
+        venue = venues[name]
+        if venue['csv'] != kind:
+            return False
+    if change := journal.get(kind + '.csv'):
+        rows = csv.DictReader(StringIO(change['text'].removeprefix('\ufeff'), newline=''), strict=True)
+        if not rows.fieldnames or len(set(rows.fieldnames)) != len(rows.fieldnames):
+            return False
+        row, = (r for r in rows if r['name'] == name)
+        # Match the builder's entry gates even for a carried slot whose
+        # original checkout has since been replaced.
+        confidence = row['confidence'].strip().lower()
+        if kind == 'boxes':
+            if (confidence not in ('verified', 'partial')
+                    or (venue.get('status') and venue['status'] != confidence)):
+                return False
+        elif not confidence.startswith('high'):
+            return False
+        column = 'drop_in_price_krw' if kind == 'boxes' else 'price_krw'
+        if field == 'price_day_pass' and row[column] != applied['amount']:
+            return False
+    if not site.is_korea_entry(row, venue):
+        return False
+    if field == 'closures':
+        change = journal.get('site/content/closed_days.json')
+        return change is None or json.loads(change['text'])[slug] == applied['closure']
+    korean, english = applied['fact']
+    position = None
+    if change := journal.get('site/content/venues_en.json'):
+        en = json.loads(change['text'])[slug]
+        position, = (i for i, (label, _) in enumerate(en['facts']) if label == key)
+        if (en.get('slug', slug) != slug or en.get('csv', kind) != kind
+                or en['facts'][position] != english):
+            return False
+    if venue:
+        if (venue['price_hours_evidence'][key] != applied['evidence']
+                or korean not in venue['facts'] or (position is not None and venue['facts'][position] != korean)):
+            return False
+    return True
+
+
+class PublicationProof:
+    """Read the outbox for current transitions only. No readiness or upload actions."""
+
+    def __init__(self, root, site, now, events):
+        self.outbox = Outbox(root)
+        self.site = site
+        self.now, self.events = now, events
+        self.rm = release_module()
+        self.state = 'unknown'
+        self.ready = None
+        self.pending = 'unknown'
+        self.requests = defaultdict(list)
+        self.receipts = defaultdict(list)
+        self.releases, self.slots, self.entries = {}, {}, {}
+        self.current = None
+        self.data_matches = False
+        self.slots_known = False
+        try:
+            if not root.is_absolute() or '..' in root.parts or root == REPO_ROOT or REPO_ROOT in root.parents:
+                raise ValueError
+            base = self.outbox.root
+            _safe_parents(base)
+            if not base.exists():
+                return
+            for path in (self.outbox.requests, self.outbox.generations, self.outbox.receipts):
+                _safe_parents(path)
+            if (base / 'readiness.json').exists():
+                self.ready = self.outbox.ready()
+                if self.ready and kst_timestamp(read_json(base / 'readiness.json')['confirmed_at']) > now:
+                    self.ready = None
+            self.checks = _publication_checks()
+            if (base / 'ledger.json').exists():
+                self.entries = self.checks.validate_ledger(read_json(base / 'ledger.json'))['changes']
+            if (base / 'last-deployed.json').exists():
+                self.current, _, manifest = managed_release(self.outbox, self.rm)
+                record = self._verified_release(self.current)
+                if any(self.entries.get(cid) != entry for cid, entry in record['ledger']['changes'].items()):
+                    raise ValueError
+                self.slots = _slot_index(record)
+                self.slots_known = True
+                # The manifest covers selected public data. The publisher
+                # also records the exact checkout bytes of each rewritten
+                # file. A matching slot alone cannot reconcile a different
+                # checkout with the release that is currently selected.
+                self.data_matches = (
+                    manifest['applied_data_sha256'] == self.rm.data_hash(site.DATA)
+                    and all(self.rm.digest(read(site.DATA / name)) == revision['after']
+                            for name, revision in record['inputs'].items()))
+            self.pending = pending_state(self.outbox, self.current, self.rm)['state']
+            if self.pending == 'invalid':
+                raise ValueError
+            self._index()
+            self.state = 'ok'
+        except (*_ERRORS, IndexError, ImportError, self.rm.GateError):
+            self.state = 'invalid'
+
+    def _verified_release(self, rid):
+        if rid not in self.releases:
+            record = _release_record(self.outbox, rid, self.rm)
+            if kst_timestamp(record['created_at']) > self.now:
+                raise ValueError
+            self.checks.validate_ledger(record['ledger'])
+            for name, revision in record['inputs'].items():
+                if (name not in self.rm.PROJECTED_FILES or not digest(revision['before'])
+                        or self.rm.digest(revision['text'].encode()) != revision['after']):
+                    raise ValueError
+            self.releases[rid] = record
+        return self.releases[rid]
+
+    def _index(self):
+        if not self.events:
+            return
+        relevant = {}
+        for path in sorted(self.outbox.requests.glob('*.json')):
+            if not digest(path.stem):
+                continue
+            request = read_json(path)
+            if self.events.keys().isdisjoint(request['change_ids']):
+                continue
+            self.outbox.validate_request(request)
+            if path.stem != request['request_id'] or kst_timestamp(request['slot']) > self.now:
+                raise ValueError
+            candidates, proposals = self.checks.verified_artifacts(self.outbox, request)
+            relevant[path.stem] = request
+            for cid in self.events.keys() & candidates.keys():
+                self.requests[cid].append((request, candidates[cid], proposals))
+        attempts = {}
+        for path in sorted(self.outbox.receipts.glob('*/*/*.json')):
+            rid = path.parent.name
+            if rid not in relevant:
+                continue
+            _safe_parents(path)
+            receipt = read_json(path)
+            status = receipt['status']
+            completed = kst_timestamp(receipt['completed_at'])
+            if (type(receipt['schema_version']) is not int or receipt['schema_version'] != 1
+                    or receipt['request_id'] != rid or receipt['generation_digest'] != relevant[rid]['generation_digest']
+                    or status not in ('pending', 'deployed', 'failed', 'no_change')
+                    or completed.date().isoformat() != path.parent.parent.name
+                    or not kst_timestamp(relevant[rid]['slot']) <= completed <= kst_timestamp(
+                        receipt['recorded_at']) <= self.now):
+                raise ValueError
+            if status in ('failed', 'deployed'):
+                attempt = receipt['deployment_attempt_id']
+                binding = status, completed, receipt.get('release_id')
+                if (not re.fullmatch('[0-9a-f]{32}', attempt)
+                        or attempts.setdefault(attempt, binding) != binding):
+                    raise ValueError
+            self.receipts[rid].append(receipt)
+
+    def _deployed(self, receipt, cid, entry):
+        rid = receipt['release_id']
+        record = self._verified_release(rid)
+        if (record['ledger']['changes'].get(cid) != entry or entry['recorded_at'] != record['created_at']
+                or kst_timestamp(record['created_at']) > kst_timestamp(receipt['completed_at'])):
+            raise ValueError
+        bound = self.checks.receipt_binding(rid, record['manifest'])
+        folder = self.outbox.root / 'attempts' / receipt['deployment_attempt_id']
+        _safe_parents(folder)
+        for filename, outcome in (('upload-started', 'upload_started'), ('confirmed', 'confirmed')):
+            if read_json(folder / (filename + '.json')) != {**bound, 'outcome': outcome}:
+                raise ValueError
+        return record
+
+    def _proposal(self, event, slug, proposals):
+        from . import change_feeds, changes
+        for proposal in proposals:
+            if event['change_id'] not in proposal['change_ids']:
+                continue
+            support = [self.events[cid] for cid in proposal['change_ids']]
+            statements = ' · '.join(sorted({e['value'] for e in support}))
+            if (proposal['action'] == 'update' and proposal['state'] == 'closure_notice'
+                    and not proposal.get('review_reason') and proposal['source'] == 'Official page'
+                    and proposal['site_slug'] == slug and identity(proposal) == identity(event)
+                    and all(e['field'] == 'closures' and identity(e) == identity(event)
+                            and changes.closure_state(e['value']) == 'closure_notice' for e in support)
+                    and proposal['closed'] == statements and proposal['checked'] == max(e['checked'] for e in support)
+                    and proposal['url'] == proposal['resolved_url'] == event['requested_url']):
+                closure = {k: proposal[k] for k in ('closed', 'checked', 'url', 'source')}
+                if until := change_feeds._until(statements):
+                    closure['until'] = until
+                return closure
+        return None
+
+    def outcome(self, event, slug, key, displayed, same, *, name, kind, verify=None):
+        """A request receipt is batch-level evidence. Require the individual ledger entry."""
+        if self.state != 'ok' or self.pending != 'absent':
+            return 'unknown'
+        try:
+            return self._outcome(event, slug, key, displayed, same, name, kind, verify=verify)
+        except (*_ERRORS, IndexError, csv.Error, self.rm.GateError):
+            return 'unknown'
+
+    def _transition(self, event):
+        """Bind one current event to its own verified generation and terminal receipt."""
+        cid, field = event['change_id'], event['field']
+        entry = self.entries.get(cid)
+        outcomes = set()
+        for request, candidate, proposals in self.requests[cid]:
+            rid = request['request_id']
+            if entry and rid != entry['request_id']:
+                continue
+            urls = candidate['source_urls']
+            if (identity(event) != identity(candidate) or field not in candidate['fields']
+                    or not isinstance(urls, list) or event['requested_url'] not in urls
+                    or not all(self.rm.web_host(url) and canonical_requested_url(url) == url for url in urls)
+                    or (entry and request['generation_digest'] != entry['generation'])):
+                raise ValueError
+            records = self.receipts[rid]
+            # A scheduled slot can precede extraction, but a deployment
+            # cannot predate either the slot or the observed change.
+            earliest = max(kst_timestamp(request['slot']), timestamp(event['observed_at']))
+            if ((entry and kst_timestamp(entry['recorded_at']) < earliest)
+                    or any(kst_timestamp(r['completed_at']) < earliest for r in records)):
+                raise ValueError
+            done = [r for r in records if r['status'] != 'pending']
+            if not entry:
+                if any(cid in slot['change_ids'] for slot in self.slots.values()):
+                    raise ValueError
+                if not records:
+                    outcomes.add('pending')
+                elif done and all(r['status'] == 'failed' for r in done):
+                    outcomes.add('failed')
+                else:
+                    raise ValueError
+                continue
+            terminal, = [r for r in done if r['status'] in ('deployed', 'no_change')]
+            if any(kst_timestamp(r['completed_at']) > kst_timestamp(terminal['completed_at']) for r in records):
+                raise ValueError
+            disposition = entry['disposition']
+            if terminal['status'] == 'deployed':
+                original = self._deployed(terminal, cid, entry)
+                if not self.current or self.releases[self.current]['ledger']['changes'].get(cid) != entry:
+                    raise ValueError
+            elif entry['recorded_at'] != terminal['completed_at'] or disposition == 'deployed':
+                raise ValueError
+            if disposition != 'deployed':
+                return disposition, None, None
+            if candidate['review_reasons']:
+                raise ValueError
+            return disposition, original, proposals
+        return (outcomes.pop() if len(outcomes) == 1 else 'unknown'), None, None
+
+    def _outcome(self, event, slug, key, displayed, same, name, kind, *, verify=None):
+        status, original, proposals = self._transition(event)
+        if status != 'deployed':
+            return status
+        cid, field = event['change_id'], event['field']
+        slot = self.slots[slug, field]
+        current = self.releases[self.current]
+        if (not same or not self.data_matches
+                or not digest(original['manifest']['applied_data_sha256'])
+                or kst_timestamp(original['created_at']) > kst_timestamp(current['created_at'])
+                or cid not in slot['change_ids'] or slot['key'] != key or slot['applied'] != displayed
+                or _slot_index(original).get((slug, field)) != slot):
+            return 'unknown'
+        for record in ([current] if original is current else [original, current]):
+            artifact = record['manifest']['artifacts'][f'finder/{slug}/index.html']
+            if (not artifact['bytes'] or artifact['sha256'] == self.rm.digest(b'')
+                    or not _journal_matches(record, slot, name, kind, self.site)):
+                return 'unknown'
+        # The publisher can combine several sources into one slot. Every
+        # member must support that field in the release that applied it.
+        for other in slot['change_ids']:
+            if other == cid:
+                continue
+            support = self.events[other]
+            if (identity(support) != identity(event) or support['field'] != field
+                    or support['requested_url'] != support['final_url']
+                    or (field != 'closures' and (support['qualifier_key'] != event['qualifier_key']
+                                                or support['new_comparison_key'] != event['new_comparison_key']))):
+                return 'unknown'
+            disposition, release, _ = self._transition(support)
+            if disposition != 'deployed' or release != original:
+                return 'unknown'
+            if verify is not None and not verify(support):
+                return 'unknown'
+        if field == 'closures':
+            if not displayed['closure'] or displayed['closure'] != self._proposal(event, slug, proposals):
+                return 'unknown'
+        else:
+            evidence = displayed['evidence']
+            if (not evidence or evidence['source_kind'] != 'official_page'
+                    or evidence['source_url'] != event['requested_url'] or evidence['checked_on'] != event['checked']):
+                return 'unknown'
+        return 'reflected'

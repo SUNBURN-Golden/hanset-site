@@ -164,19 +164,24 @@ def load_policy(path=None, *, today=None):
         raise PolicyInvalid(detail) from None
 
 
-def configured_policy(settings, *, today):
-    """Return None for a missing default and distinguish it from an empty policy."""
+def resolve_policy(settings, *, today):
+    """Resolve once. Only the selection label may leave the diagnostic."""
     override = os.environ.get('HANSET_COLLECT_PROMOTION_POLICY')
     if override:
-        return load_policy(override, today=today)
+        return 'override', load_policy(override, today=today)
     path = settings.data_dir / 'promotion_policy.json'
     try:
         path.lstat()
     except FileNotFoundError:
-        return None
+        return 'absent', None
     except OSError:
         raise CollectError('promotion_policy_invalid') from None
-    return load_policy(path, today=today)
+    return 'default', load_policy(path, today=today)
+
+
+def configured_policy(settings, *, today):
+    """Return None for a missing default and distinguish it from an empty policy."""
+    return resolve_policy(settings, today=today)[1]
 
 
 def approval_for(claim, policy):

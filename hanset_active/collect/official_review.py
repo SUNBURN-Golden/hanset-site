@@ -453,7 +453,19 @@ class OfficialReview:
                     and self.reason(target, approval['source_url']))
 
 
-def evidence_gaps(db, inventory, claims, policy, now):
+def _refreshed_disposition(receipt, now):
+    """A later successful re-extraction overrides the original disposition.
+
+    Receipts may be sqlite3.Row (evidence_gaps) or dict (_latest); index both.
+    """
+    if receipt['refresh_result'] == 'applied':
+        at = timestamp(receipt['refresh_checked_at'])
+        if at is not None and at <= now:
+            return 'applied'
+    return receipt['disposition']
+
+
+def evidence_gaps(db, inventory, claims, policy, now, *, states=None):
     """Return exact authorized keys only. A policy never supplies a fetch job."""
     review = OfficialReview(inventory, claims=claims, now=now)
     audit, approved = audit_approvals(policy['approvals'], review)
@@ -475,8 +487,9 @@ def evidence_gaps(db, inventory, claims, policy, now):
     receipts = {}
     if approved and db and db.execute("SELECT 1 FROM sqlite_master WHERE name='web_receipt_scopes'").fetchone():
         refreshed = db.execute("SELECT 1 FROM sqlite_master WHERE name='evidence_refresh'").fetchone()
-        query = ('SELECT r.*,f.checked_at FROM receipts r LEFT JOIN evidence_refresh f USING(receipt_id)'
-                 if refreshed else 'SELECT r.*,NULL AS checked_at FROM receipts r')
+        query = ('SELECT r.*,f.checked_at AS refresh_checked_at,f.result AS refresh_result '
+                 'FROM receipts r LEFT JOIN evidence_refresh f USING(receipt_id)'
+                 if refreshed else 'SELECT r.*,NULL AS refresh_checked_at,NULL AS refresh_result FROM receipts r')
         for row in db.execute(query + " WHERE r.source_kind='web' ORDER BY r.created_at"):
             if row['requested_url'] in approved:
                 receipts[row['requested_url'], row['venue_id'], row['venue_key']] = row
@@ -487,49 +500,81 @@ def evidence_gaps(db, inventory, claims, policy, now):
         key = url, *identity(approval)
         if key in current:
             counts['current'] += 1
+            if states is not None:
+                states[key] = 'current'
             continue
         gaps.add(key)
         receipt = receipts.get(key)
         if receipt and receipt['content_hash'] in unconfirmed[key]:
-            counts['unconfirmed'] += 1
+            state = 'unconfirmed'
         elif receipt is None:
-            counts['missing'] += 1
+            state = 'missing'
             due.add(key)
         else:
-            counts['stale' if key in stale else 'without_direct_evidence'] += 1
-            if receipt['disposition'] in ('empty_extraction', 'applied', 'rules_only'):
-                counts[receipt['disposition']] += 1
-            at = timestamp(receipt['checked_at'] or receipt['created_at'])
-            if (key in stale and not receipt['checked_at']) or (at and now - at >= timedelta(days=1)):
+            disposition = _refreshed_disposition(receipt, now)
+            state = 'stale' if key in stale else 'without_direct_evidence'
+            if disposition in ('empty_extraction', 'applied', 'rules_only'):
+                counts[disposition] += 1
+            at = timestamp(receipt['refresh_checked_at'] or receipt['created_at'])
+            if (key in stale and not receipt['refresh_checked_at']) or (at and now - at >= timedelta(days=1)):
                 due.add(key)
+        counts[state] += 1
+        if states is not None:
+            states[key] = state
     counts.update(gaps=len(gaps), due=len(due))
     return gaps, due, counts
 
 
-def audit_approvals(approvals, review):
+def policy_approval_reasons(approvals):
+    """Policy-only blockers derived from the approval list itself, never from inventory.
+
+    Returns (reasons, blocked, duplicate_urls, approvals_count) where reasons[i]
+    is the first policy-only blocker for approval i, or None when a review must
+    decide (target_removed / ownership_or_binding_unverified / current).
+    """
     urls = Counter(row['source_url'] for row in approvals)
     origins = defaultdict(set)
     for row in approvals:
         origins[identity(row), row['registrable_domain']].add(row['document_origin_group'])
     blocked = Counter()
-    current = set()
+    reasons = []
     for row in approvals:
         url = row['source_url']
         if urls[url] > 1:
-            blocked['duplicate_source_url'] += 1
+            reason = 'duplicate_source_url'
         elif len(origins[identity(row), row['registrable_domain']]) > 1:
-            blocked['ambiguous_document_origin'] += 1
+            reason = 'ambiguous_document_origin'
         elif row['source_kind'] != 'web' or row.get('review_only'):
-            blocked['not_official_web'] += 1
-        elif identity(row) not in review.targets:
-            blocked['target_removed'] += 1
-        elif not review.matches(row):
-            blocked['ownership_or_binding_unverified'] += 1
+            reason = 'not_official_web'
         else:
-            current.add(url)
+            reason = None
+        if reason:
+            blocked[reason] += 1
+        reasons.append(reason)
+    return reasons, blocked, sum(n > 1 for n in urls.values()), len(approvals)
+
+
+def audit_approvals(approvals, review, *, reasons=None):
+    reasons_list, blocked, duplicate_urls, _ = policy_approval_reasons(approvals)
+    current = set()
+    for row, reason in zip(approvals, reasons_list):
+        url = row['source_url']
+        if reason is None:
+            if identity(row) not in review.targets:
+                reason = 'target_removed'
+            elif not review.matches(row):
+                reason = 'ownership_or_binding_unverified'
+            else:
+                current.add(url)
+            if reason:
+                # Only the review-dependent blockers are added here; the
+                # policy-only blockers were already counted by policy_approval_reasons.
+                blocked[reason] += 1
+        if reasons is not None:
+            reasons.append(reason)
     return {'approvals': len(approvals), 'current_official_urls': len(current),
             'blocked': sum(blocked.values()), 'blocked_reasons': blocked,
-            'duplicate_urls': sum(n > 1 for n in urls.values())}, current
+            'duplicate_urls': duplicate_urls}, current
 
 
 def public_evidence(settings, targets):
