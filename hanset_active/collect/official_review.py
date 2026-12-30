@@ -250,6 +250,53 @@ def direct_evidence(claim, now):
     return proof.get('version') == 1 and bool(HEX.fullmatch(proof.get('span_hash', '')))
 
 
+_HOLD_PRIORITY = ('claim_missing', 'evidence_mismatch', 'branch_mismatch', 'redirect',
+                  'evidence_expired', 'model_confirmation_required', 'binding_revoked',
+                  'direct_evidence_unavailable')
+
+
+def supporting_evidence(claims_by_id, event, now):
+    """(claim, None) when the event's exact URL/branch/field/qualifier/value is
+    still backed today by direct evidence, else (None, fixed_hold_reason).
+
+    claims_by_id: {claim_id: claim} from a single store.read_claims(db) call.
+    A redirect observation can never satisfy direct_evidence (requested==final).
+    """
+    claim_ids = event.get('claim_ids') or []
+    claims = [claims_by_id.get(cid) for cid in claim_ids]
+    if not claim_ids or any(claim is None for claim in claims):
+        return None, 'claim_missing'
+    if event.get('requested_url') != event.get('final_url'):
+        return None, 'redirect'
+    failures = []
+    for claim in claims:
+        item = normalized_claim(claim)
+        if item is None or item.get('reason'):
+            continue
+        if (item['field'] != event['field']
+                or item['qualifier_key'] != event['qualifier_key']
+                or item['value_json'] != event['new_value_json']
+                or item['comparison_key'] != event['new_comparison_key']):
+            failures.append('evidence_mismatch')
+            continue
+        if (claim.get('requested_url') != event['requested_url']
+                or claim.get('final_url') != event['final_url']):
+            failures.append('branch_mismatch')
+            continue
+        if direct_evidence(claim, now):
+            return claim, None
+        observed = timestamp(claim.get('seen_at'))
+        if not observed or now - observed > timedelta(days=90):
+            failures.append('evidence_expired')
+        elif not claim.get('model_confirmed'):
+            failures.append('model_confirmation_required')
+        elif claim.get('binding_current') == 0 or claim.get('policy_revoked'):
+            failures.append('binding_revoked')
+        else:
+            failures.append('direct_evidence_unavailable')
+    return None, (min(failures, key=_HOLD_PRIORITY.index) if failures else 'claim_missing')
+
+
 class OfficialReview:
     """Match inventory records conservatively. No model, network or writes."""
 

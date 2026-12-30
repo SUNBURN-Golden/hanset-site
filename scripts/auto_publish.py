@@ -588,9 +588,10 @@ class Publication:
         candidates = {cid: row for cid, row in candidates.items() if cid not in ledger['changes']}
         with tempfile.TemporaryDirectory(prefix='stage-', dir=self.logdir) as temporary:
             temp = Path(temporary)
-            stage, dist = temp / 'checkout', temp / 'candidate'
+            stage, stage_base, dist = temp / 'checkout', temp / 'checkout_base', temp / 'candidate'
             env = clean_env(temp)
             snapshot(self.root, stage, env)
+            snapshot(self.root, stage_base, env)
             paths = (self.active / DB_NAMES[0], self.twin / DB_NAMES[1], self.ig / DB_NAMES[2])
             try:
                 with ExitStack() as stack:
@@ -605,8 +606,10 @@ class Publication:
                     db.execute('BEGIN')
                     inputs = PublicationInputs(stage)
                     slots, closed, applied, superseded, notes = inputs.project(
-                        db, candidates, proposals, mapping, previous['managed_slots'], registry, today)
+                        db, candidates, proposals, mapping, previous['managed_slots'], registry, today, stamp)
                     journal = inputs.materialize()
+                    applied_publish = set(applied)
+                    previous_slots = previous['managed_slots']
             except Busy:
                 raise rm.GateError('backup', 'collector_busy') from None
             except (OSError, sqlite3.Error):
@@ -629,14 +632,16 @@ class Publication:
                       'inputs': journal, 'created_at': stamp.isoformat(),
                       'ledger': make_ledger(ledger, requests, applied, superseded, 'deployed', stamp.isoformat())}
             self.checkout(record)
-            self.upload(fd, deploy, python, stage, env, requests, record, previous_id, today.isoformat())
+            self.upload(fd, deploy, python, stage, env, requests, record, previous_id, today.isoformat(),
+                        stage_base, applied_publish, candidates, proposals, mapping, previous_slots, stamp)
             self.log_projection(notes)
 
     def log_projection(self, notes):
         for reason, cid in sorted(notes):
             log(self.logdir, 'projection', reason, f' change_id={cid}')
 
-    def upload(self, fd, deploy, python, stage, env, requests, record, previous_id, day):
+    def upload(self, fd, deploy, python, stage, env, requests, record, previous_id, day,
+               stage_base, applied_publish, candidates, proposals, mapping, previous_slots, stamp):
         release_id = self.save_release(record)
         attempt = uuid4().hex
         folder = directory(self.path / 'attempts' / attempt)
@@ -659,6 +664,31 @@ class Publication:
         try:
             with lock(self.ig / 'daemon.lock'):
                 if not self.current(requests):
+                    self.fail_pending(pending, 'publication_revoked')
+                    raise rm.GateError('request', 'publication_revoked')
+                # Re-project against a fresh read of the live consent, mapping
+                # and collector state, pinned to the publish-time `stamp`. Any
+                # approval/content withdrawal or drift since the first projection
+                # holds the upload and keeps the previous release.
+                hold = False
+                notes2 = ()
+                try:
+                    registry2 = require_consent(self.root, self.outbox, stamp.date())
+                    mapping2 = validate_mapping(self.ig)
+                    with closing(readonly(self.ig / DB_NAMES[2])) as db2:
+                        inputs2 = PublicationInputs(stage_base)
+                        _, _, applied_now, _, notes2 = inputs2.project(
+                            db2, candidates, proposals, mapping2, previous_slots, registry2,
+                            stamp.date(), stamp)
+                        inputs2.materialize()
+                except (rm.GateError, OSError, sqlite3.Error):
+                    hold = True
+                if not hold and (rm.data_hash(stage_base) != record['manifest']['applied_data_sha256']
+                                 or applied_now != applied_publish):
+                    hold = True
+                if hold:
+                    for reason, cid in sorted(notes2):
+                        log(self.logdir, 'projection', reason, f' change_id={cid}')
                     self.fail_pending(pending, 'publication_revoked')
                     raise rm.GateError('request', 'publication_revoked')
                 result = checked_command([deploy], stage, deploy_env, pass_fds=(fd,))
@@ -718,10 +748,15 @@ def synthetic_observation(db, target, at, value, *, confirmed=True, field='price
 
     url = target['urls'][0]
     fingerprint = rm.digest(rm.canonical(value))
+    quote = value if isinstance(value, str) else rm.canonical(value).decode()
     row = {**target, 'url': url, 'final_url': url, 'seen_at': at.isoformat(), 'content_hash': fingerprint,
            'source_authorization': source_authorization(target, url)}
+    # Facts-only grounded claims: the collector retains the span digest, never
+    # the text. `_facts_locator` hashes `quote` into `grounding.span_hash`, so
+    # these synthetic observations exercise the same direct-evidence path as a
+    # real scheduled refresh.
     claim = {**target, 'field': field, 'value': value,
-             'quote': value if isinstance(value, str) else rm.canonical(value).decode(),
+             'quote': quote, 'locator': {'char_offsets': [0, len(quote)]},
              'claim_id': fingerprint, 'source_url': url, 'source_kind': 'web', 'source_type': source_type,
              'status': 'source_claim', 'rights': 'internal_review_only', 'evidence_origin': 'web_verbatim',
              'evidence_role': 'page_span', 'verbatim_source': 1, 'model_confirmed': confirmed}
@@ -730,7 +765,8 @@ def synthetic_observation(db, target, at, value, *, confirmed=True, field='price
                  claims=[{**claim, 'rule_id': 'synthetic'}], venue_id=target['venue_id'],
                  venue_key=target['venue_key'], seen_at=at.isoformat(), grant_scope='default',
                  final_url=url, domains=target['domains'], hash_version=store.FULL_HASH_VERSION,
-                 authorization=row['source_authorization'] if source_type == 'own_site' else None)
+                 authorization=row['source_authorization'] if source_type == 'own_site' else None,
+                 facts_only=True)
     evidence = [c for c in store.read_claims(db) if c['source_url'] == url and c['content_hash'] == fingerprint]
     observation = changes.insert_observation(db, row, evidence if confirmed else [])
     changes.process_pending(db, [target])
@@ -788,8 +824,12 @@ def non_publishing_check(root):
         (stage / 'saunas.csv').write_text(f'name,website,price_krw\n{name},{url},15000\n')
         (stage / 'boxes.csv').write_text('name,website,drop_in_price_krw\n')
         inputs = PublicationInputs(stage)
+        allowed = [{'venue_id': 'venue-a', 'venue_key': slug, 'slugs': [slug],
+                    'names': [name], 'aliases': [], 'official_urls': [url],
+                    'decision': 'allowed', 'decided_on': '2026-11-20'}]
         with closing(readonly(ig / DB_NAMES[2])) as source:
-            _, _, applied, _, _ = inputs.project(source, candidates, proposals, validate_mapping(ig), [], [], start.date() + timedelta(days=2))
+            _, _, applied, _, _ = inputs.project(source, candidates, proposals, validate_mapping(ig), [], allowed,
+                                                 start.date() + timedelta(days=2), start + timedelta(days=2))
         self_check(applied == set(request['change_ids']) and 'saunas.csv' in inputs.materialize())
         self_check('17000' in (stage / 'saunas.csv').read_text())
 
