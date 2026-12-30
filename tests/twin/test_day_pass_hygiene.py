@@ -85,7 +85,9 @@ def active_run(env, observations, source='own_site', structured=False):
     active.venue('sample', BRANCH, URL)
     active.doc(URL, '2026-10-01T09:00:00+09:00', observations, 'sample', source)
     if structured:
-        validation = dict(version=ACTIVE_VALIDATION_VERSION, reason=None, evidence_hash='a' * 64)
+        validation = dict(version=ACTIVE_VALIDATION_VERSION, reason=None, evidence_hash='a' * 64,
+                          policy_version=stages.POLICY_VERSION, document_kind='venue', country_status='domestic',
+                          attribution_status='single_branch', branch_key_hash=stages.deterministic_id('branch', 'sample'))
         active.db.execute('UPDATE raw_documents SET blob_path=NULL')
         active.db.execute("UPDATE observations SET quote='', locator=?", (json.dumps({'validation': validation}),))
         active.db.commit()

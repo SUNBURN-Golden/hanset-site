@@ -44,7 +44,9 @@ def _page():
     )
 
 
-def _targets(path, url, **extra):
+def _targets(path, url, *, inventory=True, **extra):
+    if inventory and path.parent.name == 'ig' and not (path.parent.parent / 'active').exists():
+        connect(path.parent.parent / 'active' / 'active.sqlite3').close()
     path.write_text(json.dumps({'schema_version': 1, 'targets': [{
         'enabled': True, 'venue_id': 'venue-1', 'venue_key': 'silver-seoul',
         'name': 'Silver Sauna', 'official_urls': [url], **extra}]}))
@@ -149,7 +151,7 @@ def test_robots_naver_and_locks(server, tmp_path, monkeypatch):
     assert session.calls == []
     _targets(tmp_path / 'naver.json', 'https://naver.com/place')
     invalid = run_web(settings, targets_path=tmp_path / 'naver.json', clock=clock, qwen_session=session, testing=True)
-    assert invalid['reason'] == 'targets_invalid' and session.calls == []
+    assert invalid['reason'] == 'no_targets' and session.calls == []
     _targets(tmp_path / 'named.json', server.base + '/hours', name='runport sauna')
     # name is a required field already set by _targets; overwrite through a raw file.
     (tmp_path / 'named.json').write_text(json.dumps({'schema_version': 1, 'targets': [{
@@ -413,6 +415,7 @@ def _fake_workset(tmp_path, monkeypatch, size, *, source=None, distinct=True):
 
     settings = _settings(tmp_path)
     settings.data_dir.mkdir()
+    connect(settings.active_dir / 'active.sqlite3').close()
     targets = settings.data_dir / 'web_targets.json'
     urls = [f'https://spa-{n}.example.test/visit' for n in range(size)]
     if distinct:
@@ -736,7 +739,7 @@ def test_legacy_checkpoint_with_more_than_100_web_completions_imports(tmp_path, 
     state.data['completed'] = {**dict.fromkeys(urls, 'applied'), ig_url: 'applied'}
     state.data['counts']['pages'] = 110
     state.save()
-    result = run_web(settings, targets_path=path, clock=clock, testing=True)
+    result = run_web(settings, clock=clock, testing=True)
     assert result['reason'] == 'already_complete' and not fetched
     assert State(settings.data_dir, clock).data['completed'] == {ig_url: 'applied'}
     with sqlite3.connect(settings.active_dir / 'collect-runtime.sqlite3') as db:

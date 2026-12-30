@@ -150,8 +150,12 @@ def _usage(envelope):
             'completion': runtime.token_count(usage.get('completion_tokens')), 'cost': cost, 'currency': currency}
 
 
-def _response(request, endpoint, key, *, host_dir, timeout, **kwargs):
+def _response(request, endpoint, key, *, host_dir, timeout, attempt=None, **kwargs):
     with host_lock(host_dir, hostname(endpoint)):
+        if attempt is not None:
+            from . import source_metrics
+            source_metrics.checked_inputs(host_dir)
+            source_metrics.model_attempt(attempt)
         return _locked_response(request, endpoint, key, timeout=timeout, **kwargs)
 
 
@@ -351,13 +355,15 @@ class DeepSeek:
                    'temperature': 0, 'stream': False, 'max_tokens': output,
                    **extras}
         chars = len(content) + len(instruction)
+        from . import source_metrics
+        source_metrics.checked_inputs(self.state.active_dir)
         self.state.reserve_model(chars, output)
         attempt = runtime.dispatched(db, provider, model, 'completion', self.state.clock, chars, output)
         self.state.record_provider(provider)
         usage, outcome, completion_received = {}, 'model_interrupted', False
         metrics = {'channel': self.channel, 'split_child': self.split_child}
         try:
-            envelope = _response(self._session(provider).post, endpoint, key,
+            envelope = _response(self._session(provider).post, endpoint, key, attempt=attempt,
                                  host_dir=self.state.active_dir, timeout=timeout, json=payload)
             usage = _usage(envelope)
             completion_received = isinstance(envelope.get('choices'), list) and bool(envelope['choices'])

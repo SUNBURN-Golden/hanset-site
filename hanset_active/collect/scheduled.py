@@ -54,7 +54,7 @@ class Scheduled:
         self.stamps = root / 'stamps'
         self.checkpoint = self.stamps / 'wide_collect.completion.json'
         self.daily_checkpoint = self.stamps / 'daily_collect.completion.json'
-        self.outbox = Outbox(root)
+        self.outbox = Outbox(root, collector=settings.data_dir, active=settings.active_dir)
         self.metrics = DailyMetrics(root, settings, self.clock, testing=testing)
 
     def watchdog(self, launch):
@@ -224,6 +224,10 @@ class Scheduled:
         return subprocess.Popen(command, pass_fds=tuple(fds))
 
     def payload(self, name, slot, fds):
+        from .source_metrics import cycle
+        return cycle(self.settings, name, self.clock, lambda: self._payload(name, slot, fds), slot=slot)
+
+    def _payload(self, name, slot, fds):
         paths = (self.stamps / f'{name}.lock', *self.payload_paths(name))
         if len(paths) != len(fds):
             raise ValueError('inherited_lock_invalid')
@@ -287,14 +291,20 @@ class Scheduled:
                          admission=guard, testing=self.testing, collector_lock_held=collector_lock_held)
         print(json.dumps(public_result(result), ensure_ascii=False))
         complete = result.get('success') is True or result.get('state') == 'no_targets'
+        if (result.get('state') in ('no_targets', 'partial') or result.get('reason') == 'model_budget_exhausted'
+                or result.get('changes', {}).get('reason') not in ('ok', 'no_events')
+                or result.get('changes', {}).get('recovery_reason')):
+            from .source_metrics import count
+            count('incomplete')
         if complete and (name == 'wide_collect' or self.publishes_daily(name)):
             changes = result['changes']
-            export = {'reason': 'no_events'} if changes['reason'] == 'no_events' else changes['export']
             if changes['reason'] not in ('ok', 'no_events') or changes.get('recovery_reason'):
                 return False
+            export = {'reason': 'no_events'} if changes['reason'] == 'no_events' else changes['export']
             request = self.outbox.prepare(settings.data_dir, export, slot, job=name)
             path = self.checkpoint if name == 'wide_collect' else self.daily_checkpoint
-            replace(path, json_bytes({'slot': slot.isoformat(), 'request': request,
+            from .source_metrics import checkpoint
+            replace(path, json_bytes({**checkpoint(), 'slot': slot.isoformat(), 'request': request,
                                                  'completed_at': kst_now(clock).isoformat()}))
         return complete
 
@@ -322,6 +332,10 @@ class Scheduled:
                     or request.get('job', 'wide_collect') != name))):
             raise ValueError('publication_checkpoint_invalid')
         if request is not None:
+            self.outbox.validate_request(request)
+            if not self.outbox.current(request, register=True):
+                self.discard_checkpoint(path)
+                return False
             self.outbox.expose(request)
         success = stamp(self.stamps / f'{name}.ok')
         completed = completed or saved_at
@@ -334,6 +348,8 @@ class Scheduled:
             'request_id': request['request_id'] if request is not None else None,
             'exposed_at': kst_now(self.clock).isoformat(), 'run_token': token,
         }))
+        from .source_metrics import finish
+        finish(self.settings.active_dir, name, slot, saved.get('source_cycle'), request)
         self.discard_checkpoint(path)
         return True
 

@@ -6,7 +6,7 @@ import os
 from .tavily import MAX_QUERY, SearchOutcome, _search
 from ..config import load_profile
 from ..util.pii import strip_pii
-from ..util.urls import is_collect_denied, is_denied, is_excluded, literal_private
+from ..util.urls import is_collect_denied, is_excluded, literal_private
 
 _TARGET_TERMS = {'official_page': '공식 홈페이지', 'instagram_handle': '공식 인스타그램 site:instagram.com'}
 
@@ -34,8 +34,14 @@ def discover_known_venue(db, venue_id, gap_field, *, target='official_page', clo
         return SearchOutcome('skipped', 'tavily_gap_resolved')
     if not isinstance(target, str) or target not in _TARGET_TERMS:
         return SearchOutcome('skipped', 'tavily_unsupported_target')
+    if target == 'instagram_handle':
+        return SearchOutcome('skipped', 'tavily_unsupported_target')
     website = venue['website'] or ''
-    if ((not public_source and (is_excluded(venue['name'] or '', website) or (website and is_denied(website))))
+    from ..source_revocations import denied
+    from ..util.source_policy import search_denied
+    if denied(db, website) or search_denied(venue['name'] or ''):
+        return SearchOutcome('skipped', 'tavily_venue_excluded')
+    if ((not public_source and (is_excluded(venue['name'] or '', website) or (website and is_collect_denied(website))))
             or (public_source and website and (is_collect_denied(website) or literal_private(website)))):
         return SearchOutcome('skipped', 'tavily_venue_excluded')
     name = venue['name'] or ''

@@ -100,7 +100,7 @@ def test_official_directory_homepage_can_be_venue_source_metadata(env):
 @pytest.mark.parametrize('entrypoint', ['daemon', 'reextract'])
 def test_legacy_periods_close_without_replaying_article_evidence(env, monkeypatch, entrypoint):
     a, twin, run, csv = env
-    a.venue('article', ARTICLE, WIKI)
+    a.venue('article', ARTICLE, 'https://article.example')
     a.venue('gym', 'CrossFit Hannam', 'https://gym.example')
     a.venue('sauna', 'Spa Lei', 'https://spa.example')
     at = '2026-10-01T09:00:00+09:00'

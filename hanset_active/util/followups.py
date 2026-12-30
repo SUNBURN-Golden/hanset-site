@@ -32,7 +32,8 @@ def allows_followup(venue, url, strategy, portals=None):
     own-=set(portals)
     try: url=canonicalize(url)
     except (ValueError,UnicodeError): return False
-    if registrable_domain(url) not in own: return False
+    from ..collect.shared_hosts import excluded_host
+    if excluded_host(urlsplit(url).hostname) or registrable_domain(url) not in own: return False
     path=unquote(urlsplit(url).path).strip('/').casefold()
     home=r'(?:home|index|main)(?:\.(?:html?|php|aspx?))?'
     language=r'(?:[a-z]{2}(?:[-_][a-z]{2})?|english|korean|chinese|japanese)'

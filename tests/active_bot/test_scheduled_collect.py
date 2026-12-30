@@ -472,7 +472,21 @@ def test_web_reads_live_targets_and_drains_due_retries(job, monkeypatch, capsys)
     with closing(claim_connect(path.parent)) as db:
         quote, locator = db.execute('SELECT quote,locator_json FROM claims WHERE source_url=?', (A,)).fetchone()
         assert quote == '' and json.loads(locator)['grounding']['version'] == 1
-def export_fixture(settings, ids):
+def export_fixture(job, ids):
+    # Use a separate scoped history for handoff tests so it cannot influence
+    # the simulated collector's metrics, inventory reconciliation or promotion.
+    from tests.active_bot.test_collect_changes import observe, FIXTURES
+    settings = job.settings
+    job.outbox.collector = job.root / 'handoff-fixture'
+    with closing(claim_connect(job.outbox.collector)) as db, db:
+        if not db.execute('SELECT 1 FROM web_change_events').fetchone():
+            observe(db)
+            observe(db, value=FIXTURES['hours']['after'], day=2)
+        event = dict(db.execute('SELECT * FROM web_change_events LIMIT 1').fetchone())
+        for cid in ids:
+            event.update(change_id=cid, event_seq=db.execute('SELECT max(event_seq)+1 FROM web_change_events').fetchone()[0])
+            db.execute('INSERT OR IGNORE INTO web_change_events VALUES (' + ','.join('?' * len(event)) + ')',
+                       tuple(event.values()))
     root = settings.data_dir / 'official-web-changes'
     root.mkdir(parents=True, exist_ok=True)
     artifacts = {
@@ -518,7 +532,7 @@ def test_publication_readiness_checkpoint_and_overlapping_receipts(job, monkeypa
     assert not (job.stamps / 'wide_collect.attempt').exists()
     ready(job, monkeypatch)
     slot = at('20T09:15')
-    export = export_fixture(job.settings, [a, b])
+    export = export_fixture(job, [a, b])
     request = job.outbox.prepare(job.settings.data_dir, export, slot)
     assert job.outbox.prepare(job.settings.data_dir, export, slot) == request
     checkpoint(job, slot, request)
@@ -548,7 +562,7 @@ def test_publication_readiness_checkpoint_and_overlapping_receipts(job, monkeypa
     current[d]['official'] = False
     current[e]['hold'] = True
     next_slot = at('20T11:15')
-    second = job.outbox.prepare(job.settings.data_dir, export_fixture(job.settings, [b, c, d, e]), next_slot)
+    second = job.outbox.prepare(job.settings.data_dir, export_fixture(job, [b, c, d, e]), next_slot)
     assert FakeOperations(job.outbox, current, ops.path).consume(second) == [c]
     artifact = job.outbox.generations / second['generation_digest'] / ARTIFACTS[0]
     artifact.write_bytes(b'invalid')
@@ -563,7 +577,7 @@ def test_wide_stamps_and_metrics_close_with_absent_or_pending_receipts(job, monk
     for name in ('daily_collect', 'active', 'seed_discovery', 'twin'):
         job.write_stamp(name, 'ok', at('20T23:27'))
     slot = at('20T23:15')
-    request = job.outbox.prepare(job.settings.data_dir, export_fixture(job.settings, [sha(b'A')]), slot)
+    request = job.outbox.prepare(job.settings.data_dir, export_fixture(job, [sha(b'A')]), slot)
 
     def start(name, started, fds):
         assert name == 'wide_collect'
@@ -588,7 +602,7 @@ def test_metrics_cutoff_rollover_and_partial_append(job, monkeypatch):
     _targets(path, A, name='Seed Spa A', venue_id='sample', venue_key='sample')
     policy = job.settings.data_dir / 'promotion_policy.json'
     replace(policy, json_bytes({'schema_version': 1, 'approvals': [approval(A)]}))
-    request = job.outbox.prepare(job.settings.data_dir, export_fixture(job.settings, [sha(b'A')]), at('20T23:15'))
+    request = job.outbox.prepare(job.settings.data_dir, export_fixture(job, [sha(b'A')]), at('20T23:15'))
     job.outbox.expose(request)
 
     def receipt(name, status, completed, recorded, attempt):
@@ -637,6 +651,7 @@ def test_metrics_cutoff_rollover_and_partial_append(job, monkeypatch):
                    venue_id='sample', venue_key='sample', seen_at=job.clock.now().isoformat(), clock=job.clock,
                    **({'source_type': 'own_site', 'requested_url': A, 'final_url': A,
                        'authorization': source_authorization(target, A, A, testing=True),
+                       'hash_version': 'full-nfkc-1', 'grant_scope': 'default',
                        'domains': target['domains'], 'testing': True} if url == A else {}))
         from hanset_active.collect.service import run_promote
         assert run_promote(job.settings, policy_path=policy, clock=job.clock)['changed_candidates'] == 1
@@ -720,7 +735,8 @@ def test_metrics_preserves_observation_when_authorization_is_unavailable(job, ca
                         'quote': 'Sample confirmed opening hours', 'rule_id': 'sample.v1'}],
                venue_id='sample', venue_key='sample', seen_at=clock.now().isoformat(), clock=clock,
                source_type='own_site', requested_url=A, final_url=A, domains=target['domains'],
-               authorization=source_authorization(target, A, A, testing=True), testing=True)
+               authorization=source_authorization(target, A, A, testing=True), testing=True,
+               hash_version='full-nfkc-1', grant_scope='default')
         metrics.run()
         before = metrics._path(day).read_bytes()
         assert json.loads(before)['facts_total'] == 1
@@ -826,7 +842,7 @@ def test_guarded_active_persists_only_validated_evidence_and_twin_holds_missing(
             assert db.execute('SELECT blob_path FROM raw_documents').fetchone()[0] is None
             rows = db.execute('SELECT source_url,quote,locator FROM observations').fetchall()
             assert rows and all(row['source_url'] == A and not row['quote'] for row in rows)
-            assert all(json.loads(row['locator'])['validation']['version'] == 1 for row in rows)
+            assert all(json.loads(row['locator'])['validation']['version'] == 2 for row in rows)
             assert 'Sensitive-fixture-body' not in '\n'.join(db.iterdump())
             with closing(twin_connect(settings.twin_dir / 'twin.sqlite3')) as twin:
                 stages = [('fetch', incremental_fetch), ('changes', change_detect), ('extract', extract)]
@@ -849,7 +865,7 @@ def test_daily_checkpoint_and_signal_only_on_opt_in(job, monkeypatch, enabled):
     job.clock.start = at('20T04:16')
     job.write_stamp('active', 'ok', at('20T03:36'))
     slot = at('20T04:15')
-    export = export_fixture(job.settings, [sha(b'fixture-change')])
+    export = export_fixture(job, [sha(b'fixture-change')])
     result = {'state': 'ok', 'success': True, 'changes': {'reason': 'ok', 'export': export}}
     monkeypatch.setattr(scheduled, 'run_web', lambda *args, **kwargs: result)
     monkeypatch.setattr(scheduled, 'public_result', lambda result: result)
@@ -891,7 +907,7 @@ def test_failed_promotion_rolls_back_and_preserves_scheduled_handoff(job, monkey
     real_web = scheduled.run_web
     monkeypatch.setattr(scheduled, 'run_web', lambda *args, **kwargs: real_web(
         *args, **kwargs, qwen_session=WebModel(lambda items, _: _hours_answer(items))))
-    export = export_fixture(job.settings, [sha(b'fixture-change')])
+    export = export_fixture(job, [sha(b'fixture-change')])
     monkeypatch.setattr(service, '_change_cycle', lambda *args, **kwargs: {'reason': 'ok', 'export': export})
     persist = store.persist_candidates
 

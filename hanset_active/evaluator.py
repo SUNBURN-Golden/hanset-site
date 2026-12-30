@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 from .config import load_profile
 from .db import deterministic_id
 from .extract.html import extract
+from .extract.validation import ownership, page_identity
 from .extract.fields import extract as extract_fields
 from .scheduler import enqueue
 from .util.timeutil import kst_now
@@ -21,10 +22,10 @@ def jaccard(left,right):
     return len(a&b)/len(a|b) if a or b else 0.0
 
 def is_aggregator(url,profile=None):
-    host=(urlsplit(url).hostname or '').lower()
+    host=(urlsplit(url).hostname or '').lower().rstrip('.')
     return any(host==d or host.endswith('.'+d) if '*' not in d else host.startswith(d.split('*')[0]) for d in (profile or load_profile())['aggregator_domains'])
 
-def evaluate(url,documents, *, existing_texts=(), seed_domains=(), known_entities=(), known_fields=(), blocked=False, venue_name='',profile=None):
+def evaluate(url,documents, *, existing_texts=(), seed_domains=(), known_entities=(), known_fields=(), blocked=False, venue_name='',profile=None,venue=None,listing=False):
     profile=profile or load_profile()
     text='\n'.join(d.get('title','')+'\n'+d.get('text','') for d in documents)
     if is_excluded(url,text): return dict(relevance=0.,novelty=0.,extractability=0.,original=0.,total=0.,decision='inaccessible',reason='excluded')
@@ -41,10 +42,12 @@ def evaluate(url,documents, *, existing_texts=(), seed_domains=(), known_entitie
     has_dates=any(d.get('dates') for d in documents)
     has_struct=bool(fields) or any(d.get('structured',{}).get('tables') or any(l['kind'] in ('attachment','image_notice') for l in d.get('links',[])) for d in documents)
     extractability=(.5*has_text+.2*has_dates+.3*has_struct) if not blocked else 0.
-    aggregator=is_aggregator(url,profile)
+    aggregator=listing or is_aggregator(url,profile)
     canonical_elsewhere=any(d.get('canonical_url') and registrable_domain(d['canonical_url'])!=domain for d in documents)
     repost=bool(re.search(r'출처|\bvia\b|원문|repost',text,re.I))
-    name_original=bool(venue_name and (venue_name.casefold() in domain or any(venue_name.casefold() in d.get('title','').casefold() for d in documents)))
+    subject = venue or {'name': venue_name}
+    name_original = ownership(url, subject, profile=profile, listing=aggregator) and any(
+        page_identity(doc, url, subject) for doc in documents)
     original=float(name_original and not (aggregator or canonical_elsewhere or repost or copy))
     total=.35*relevance+.25*novelty+.25*extractability+.15*original
     decision='inaccessible' if blocked else 'deprioritized' if aggregator or copy or not(total>=.5 and relevance>=.4 and extractability>0) else 'registered'
@@ -55,6 +58,9 @@ def trial_task(db,url, *, clock=None,discovered_via='evaluator'):
 
 def trial(context,url, *, venue_name=''):
     domain=registrable_domain(url)
+    from .discover import listings
+    if is_aggregator(url, context.profile) or listings.excluded(context.db, domain):
+        return 'deprioritized'
     prior=context.db.execute('SELECT state FROM sources WHERE domain=?',(domain,)).fetchone()
     if prior and prior[0] in ('registered','deprioritized','inaccessible'): return prior[0]
     documents=[]; blocked=False;queue=[url];seen=set()

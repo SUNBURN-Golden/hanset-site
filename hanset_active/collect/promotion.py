@@ -7,6 +7,7 @@ from hanset_active.db import deterministic_id
 from hanset_active.util.timeutil import KST
 
 from .ground import FIELDS
+from .revocations import veto
 from .independence import Independence
 from .normalize import AVAILABILITY_FIELDS, LEGACY_VERSION, VERSION, normalize_value, stable_json
 from .plan import identity
@@ -41,7 +42,7 @@ def revalidate_bindings(claims, authorization, *, testing=False):
             source_url = canonical_requested_url(claim['source_url'], testing=testing)
         except (ValueError, TypeError):
             source_url = None
-        if (len(matches) != 1 or matches[0].get('manual_identity_ambiguous')
+        if (claim.get('outside_default') or len(matches) != 1 or matches[0].get('manual_identity_ambiguous')
                 or owners.get(source_url) != {venue}
                 or not isinstance(binding, dict) or source_url != binding.get('requested_url')
                 or claim['source_kind'] != 'web' or not final
@@ -86,7 +87,7 @@ def _eligibility(claim, policy, *, automatic=False):
     approval, reason = approval_for(claim, policy)
     if reason and not (automatic and reason == 'source_not_approved' and claim.get('source_kind') == 'web'):
         reasons.append(reason)
-    if claim.get('binding_current') == 0:
+    if (claim.get('binding_current') == 0 or claim.get('policy_revoked')) and 'invalid_source_url' not in reasons:
         reasons.append('source_binding_changed')
     if evidence_rejection(claim.get('quote', '') + '\n' + stable_json(claim['value'])):
         reasons.append('unsafe_evidence')
@@ -98,7 +99,8 @@ def _eligibility(claim, policy, *, automatic=False):
 def _official(claim):
     approval = claim['approval']
     if (not approval or approval['source_kind'] != 'web' or approval.get('review_only')
-            or claim.get('source_type') != 'own_site'):
+            or claim.get('source_type') != 'own_site' or claim.get('binding_current') != 1
+            or claim.get('outside_default')):
         return False
     return validated_authorization(claim['source_url'], claim.get('final_url'), claim.get('source_authorization'),
                                    {approval['registrable_domain']}) is not None
@@ -147,7 +149,7 @@ def empty_diagnostics():
 
 
 def assess(claims, existing, policy, *, now, authorization=None, venues=(), testing=False,
-           include_diagnostics=False):
+           include_diagnostics=False, review_directories=(), review_complete=True, review_authorization=None):
     """Reassess stored candidates even when approvals are absent or revoked.
 
     Current normalizable claims participate in disagreements, including legacy
@@ -158,28 +160,35 @@ def assess(claims, existing, policy, *, now, authorization=None, venues=(), test
     if include_diagnostics:
         by_field = empty_diagnostics()
     automatic = authorization is not None
-    if automatic:
+    if automatic or review_authorization is not None:
+        current = authorization if automatic else review_authorization
+        if not review_directories:
+            review_directories = next((t['directory_domains'] for t in current if t.get('directory_domains')), ())
         claims = [dict(claim) for claim in claims]
-        revalidate_bindings(claims, authorization, testing=testing)
+        revalidate_bindings(claims, current, testing=testing)
     # Scheduled facts-only observations have no retained text. Use the same
     # current approval and direct-evidence checks as the scheduled gap scan.
     from .official_review import OfficialReview, audit_approvals, direct_evidence
     reviewed = set()
     if automatic and policy['approvals'] and any(not c.get('quote') for c in claims):
-        review = OfficialReview({'authorization': authorization, 'recorded_venues': venues},
+        review = OfficialReview({'authorization': authorization, 'recorded_venues': venues,
+                                 'directory_domains': review_directories},
                                 claims=claims, now=now)
         _, reviewed = audit_approvals(policy['approvals'], review)
 
     def official(item):
-        if not _official(item):
+        if not review_complete or not _official(item):
             return False
         if automatic and not item.get('quote'):
             return item['requested_url'] in reviewed and direct_evidence(item, now)
         return True
 
-    independence = Independence(policy, targets=authorization or (), venues=venues, testing=testing)
+    independence = Independence(policy, targets=authorization or review_authorization or (), venues=venues, testing=testing)
     for raw in sorted(claims, key=lambda item: item['claim_id']):
         item = dict(raw)
+        if veto(item, review_directories):
+            item['policy_revoked'] = True
+            item['binding_current'] = 0
         item['normalization'] = normalize_value(item['field'], item['value'])
         approval, errors = _eligibility(item, policy, automatic=automatic)
         if not errors:
@@ -203,7 +212,7 @@ def assess(claims, existing, policy, *, now, authorization=None, venues=(), test
             counts['claims_eligible'] += int(item['promotion_eligible'])
             counts['claim_exclusions'].update(errors)
         evaluated.append(item)
-        if not item['normalization']['reason'] and not item.get('superseded'):
+        if not item['normalization']['reason'] and not item.get('superseded') and not item.get('policy_revoked'):
             groups[_group_key(item)].append(item)
 
     conflicts, conflicting_keys = [], set()

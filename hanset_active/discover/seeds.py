@@ -72,7 +72,13 @@ def _tavily(web, max_calls, transport):
     offset = progress.get('query', 0) % len(queries)
     resolution = progress.get('candidate', {})
     pending = {True: [], False: []}
+    from ..util.urls import is_collect_denied
+    from ..util.source_policy import search_denied
     for row in db.execute("SELECT * FROM seed_candidates WHERE status='new' ORDER BY id"):
+        if (row['source_url'] and is_collect_denied(row['source_url'])
+                or row['official_domain'] and is_collect_denied(row['official_domain'])
+                or search_denied(row['name'])):
+            continue
         pending[row['category'] in _PRIORITY].append(row)
     ordered = []
     for priority, rows in pending.items():

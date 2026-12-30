@@ -54,3 +54,23 @@ def test_strategies_followup_and_reopen(bot,gap):
 def test_box_fields(bot):
     vid=upsert_venue(bot.db,'Silver CrossFit',venue_type='crossfit_box')
     assert len(ensure_gaps(bot.db,vid))==4
+
+
+def test_retired_fact_relinks_only_live_same_value_confirmation(bot, gap):
+    from hanset_active.venues import apply_observation
+    first = observe(bot, gap)
+    apply_observation(bot.db, gap['venue_id'], first, clock=bot.clock)
+    bot.clock.sleep(86400)
+    second = observe(bot, gap, url='https://silver.example/info')
+    apply_observation(bot.db, gap['venue_id'], second, clock=bot.clock)
+    for oid, expected in [(first, 'filled'), (second, 'open')]:
+        with bot.db:
+            bot.db.execute("UPDATE observations SET source_url='https://hycoach.ai' WHERE obs_id=?", (oid,))
+        assert resolve(bot.db, gap['gap_id'], clock=bot.clock) == expected
+        current = bot.db.execute('SELECT * FROM venue_fields WHERE valid_to IS NULL').fetchone()
+        if oid == first:
+            assert current['obs_id'] == second
+            assert current['valid_from'] == bot.db.execute(
+                'SELECT observed_at FROM observations WHERE obs_id=?', (second,)).fetchone()[0]
+        else:
+            assert not current

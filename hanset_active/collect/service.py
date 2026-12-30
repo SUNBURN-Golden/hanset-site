@@ -246,12 +246,18 @@ def run_web(settings, *, targets_path=None, clock=None, session=None, qwen_sessi
                     resolution = ({'approvals': []}, {'reason': error.reason})
             resolved = resolution[0] if resolution else None
             # Materialize authorization before opening a writable active DB.
-            assembled = assemble_targets(settings, now=now, testing=testing, resolved=resolved,
-                                         include_watchlist=not targets_path)
+            if targets_path is not None:
+                assembled = dict(db_status='ok', directory_domains=(), recorded_venues=[])
+            else:
+                assembled = assemble_targets(settings, now=now, testing=testing, resolved=resolved)
             active = None
             if assembled['db_status'] == 'ok':
                 try:
                     active = stack.enter_context(closing(active_connect(settings.active_dir / 'active.sqlite3', create=False)))
+                    if targets_path is not None:
+                        from ..discover.listings import snapshot
+                        assembled['directory_domains'] = snapshot(active)
+                        assembled['recorded_venues'] = [dict(v) for v in active.execute('SELECT * FROM venues')]
                 except sqlite3.OperationalError:
                     # The database can disappear after the read-only snapshot.
                     assembled['db_status'] = 'unreadable'
@@ -259,22 +265,23 @@ def run_web(settings, *, targets_path=None, clock=None, session=None, qwen_sessi
                         assembled = assemble_targets(settings, now=now, testing=testing, resolved=resolved)
             assembled.update(resolved=resolved, assessment_at=now, started=started)
             audit = active if active is not None else stack.enter_context(closing(open_audit(settings.active_dir)))
-            fallback = (assembled['authorization'] if not targets_path and active is None
-                        and assembled['targets_status'] == 'ok' else None)
-            recovery = _change_cycle(settings, targets_path=targets_path, testing=testing, export=False,
-                                     clock=clock, fallback=fallback, resolved=resolved, now=now)
+            restored = set()
+            adhoc = {'reason': 'adhoc_targets_local_order', 'processed': 0}
+            recovery = adhoc if targets_path is not None else _change_cycle(settings, testing=testing, export=False,
+                                     clock=clock, resolved=resolved, now=now, restored=restored)
+            assembled['restored'] = restored
             try:
                 result = _run_web(settings, targets_path=targets_path, clock=clock, session=session, search=search,
                                   testing=testing, planner=planner, planner_session=planner_session,
                                   qwen_session=qwen_session, active=active, audit=audit, assembled=assembled,
                                   facts_only=admission is not None)
             finally:
-                changes = _change_cycle(settings, targets_path=targets_path, testing=testing, clock=clock,
-                                        fallback=fallback, resolved=resolved, now=now)
+                changes = adhoc if targets_path is not None else _change_cycle(settings, testing=testing, clock=clock,
+                                        resolved=resolved, now=now)
             result['changes'] = changes
-            if recovery.get('reason') not in ('ok', 'no_events'):
+            if targets_path is None and recovery.get('reason') not in ('ok', 'no_events'):
                 result['changes']['recovery_reason'] = recovery['reason']
-            result['promotion'] = _promote_after_web(settings, clock, targets_path=targets_path, testing=testing,
+            result['promotion'] = {'reason': 'promotion_adhoc_targets'} if targets_path is not None else _promote_after_web(settings, clock, targets_path=None, testing=testing,
                                                       resolution=resolution, now=now if resolution else None)
             # Persist only fixed side diagnostics, never exception strings.
             status = settings.data_dir / 'status.json'
@@ -333,7 +340,10 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
     if targets_path:
         disabled = []
         targets, targets_status = load_targets(path, testing=testing, disabled=disabled)
-        complete = targets_status in ('ok', 'empty')
+        from .targets import restrict_targets
+        complete = active is not None and targets_status in ('ok', 'empty')
+        targets = restrict_targets(targets, assembled['directory_domains'], complete=complete,
+                                   recorded=assembled['recorded_venues'])
         # Ad-hoc input never reads/writes the daily plan or invokes its model.
         targets = local_target_order(settings, targets, now=kst_now(clock))
         planning_notes = [{'code': 'adhoc_targets_local_order', 'count': 1}]
@@ -405,7 +415,7 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
                     incoming += 1
             summary.update(progress, cohort_size=len(cohort), cohort_remaining=remaining,
                            cohort_confirmed=confirmed, incoming_unconfirmed=incoming,
-                           bindings_restored=len(grants.restored), bindings_rejected=len(grants.rejected),
+                           bindings_restored=len(grants.restored | assembled.get('restored', set())), bindings_rejected=len(grants.rejected),
                            approved_refreshed=extraction.counts.get('approved_refreshed', 0))
             if router.quota:
                 summary['stop'] = 'quota'
@@ -451,6 +461,7 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
         return None
 
     def fetch_page(job_key, job):
+        from .targets import branch_destination
         identity_mode = job.get('identity_mode')
         scope = job['scope_domains'] & {registrable_domain(job_key)}
 
@@ -466,27 +477,48 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
         seen_at = kst_now(clock).isoformat()
         state.data['counts']['pages'] += 1
         state.save()
-        disposition, text = classify_page(fetched, scope)
+        from ..source_revocations import CONFIRMED
+        reason = getattr(fetched, 'denial_code', '')
+        if not reason:
+            disposition, text = classify_page(fetched, scope)
+            reason = getattr(fetched, 'denial_code', '')
+            if reason in CONFIRMED:
+                from ..source_revocations import record
+                record(fetcher.host_policy.db, (job_key, fetched.url), reason)
+        if reason:
+            disposition, text = 'denied', None
+        if reason in CONFIRMED and getattr(fetched, 'request_role', 'body') in ('', 'body'):
+            with history:
+                revocations.revoke_target(history, job_key, reason)
+            denied.add((job_key, *identity(job)))
         try:
             final = canonical_requested_url(fetched.url or job['url'], testing=testing, identity_mode=identity_mode)
         except ValueError:
             final = job_key
             disposition, text = 'denied', None
-        if not published_priority.allowed(job, fetched.url or job['url'], gaps):
+        if (not published_priority.allowed(job, fetched.url or job['url'], gaps)
+                or not branch_destination(job, job_key, final)):
             disposition, text = 'denied', None
         auth = job['source_authorization']
         authorization = validated_authorization(
             job['url'], final, {**auth, 'final_url': final} if auth and
             registrable_domain(final) in scope else None, job['domains'], testing=testing)
+        if disposition == 'ready' and authorization:
+            from .source_metrics import count
+            count('controls')
         transient = fetched.reason in ('host_backoff', 'resource_hold', 'robots_pending',
                                        'robots_unavailable', 'robots_redirect')
+        if (disposition in ('blocked', 'login_wall') and fetched.ok and fetched.status is not None
+                and not transient and fetched.status not in BACKOFF_STATUSES):
+            for denied_url in {job['url'], fetched.url} - {None, ''}:
+                fetcher._refuse(denied_url, disposition)
         if fetched.status not in BACKOFF_STATUSES and not transient:
             remember_web_target_block(history, job['url'], disposition, status=fetched.status,
                                       final_url=fetched.url or job['url'],
                                       clock=clock, testing=testing, identity_mode=identity_mode)
         if disposition != 'ready':
             remember_web_target_observation(
-                history, job['url'], disposition, content_hash=fetched.content_hash or None,
+                history, job['url'], disposition, scope=scope_id, content_hash=fetched.content_hash or None,
                 observed_at=seen_at, testing=testing, identity_mode=identity_mode)
         page = dict(fetched=fetched, disposition=disposition, text=text, source_authorization=authorization,
                     final_url=final, seen_at=seen_at, transient=transient)
@@ -516,7 +548,12 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
             return {'stop': 'model_unavailable', 'disposition': 'error'}
         if key in fetched_pages:
             prior, page = fetched_pages[key]
-            return page if same_request(prior, job) else None
+            # The response may have been revoked through another alias since
+            # it was cached. Require both endpoints before reusing it.
+            cached = dict(job, final_url=page.get('final_url'))
+            return page if same_request(prior, job) and not revocations.blocked(history, cached, scope_id) else None
+        if revocations.blocked(history, job, scope_id):
+            return None
         if key in scheduled and not same_request(scheduled[key], job):
             return None
         if cooling(key, job.get('identity_mode')):
@@ -530,32 +567,45 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
 
     try:
         history = claim_connect(settings.data_dir)
-        reopened = reopen_non_news_robots_holds(history, ledger, state, clock, testing)
+        history.audit_dir = settings.active_dir
+        reopened = {} if targets_path is not None else reopen_non_news_robots_holds(history, ledger, state, clock, testing)
         if any(reopened.values()):
             logging.getLogger(__name__).info('%s', json.dumps({'event': 'robots_hold_maintenance', **reopened}))
         prune_web_target_blocks(history, clock=clock)
         scope_id = deterministic_id('web-target-file', str(path)) if targets_path else 'default'
         grants = WebGrants(history, scope_id, complete=complete, testing=testing,
                            disabled={(row['venue_id'], row['venue_key']) for row in disabled})
-        needs_search = active is not None and any(identity(t) not in gaps and search_specs(t) for t in targets)
+        from . import revocations
+        with history:
+            revocations.enforce(history, assembled['directory_domains'])
+        denied = revocations.denied_bindings(history, scope_id)
+        held_searches = set(gaps) | {(venue_id, key) for _, venue_id, key in denied}
+        for target in targets:
+            if any(revocations.target_revoked(history, canonical_requested_url(url, testing=testing), scope_id)
+                   for url in target['urls']):
+                held_searches.add(identity(target))
+        needs_search = active is not None and any(identity(t) not in held_searches and search_specs(t) for t in targets)
         jobs, notes = resolve_jobs(
             targets,
             search=search if search is not None or not needs_search else _default_search(active_settings.data_dir, router),
             db=active if active is not None or search is None else audit,
             clock=clock,
             testing=testing,
-            lead_cache=grants.search_urls, no_search=gaps,
+            lead_cache=grants.search_urls, no_search=held_searches,
         )
         unsafe += sum(note['disposition'] == 'unsafe_url_skipped' for note in notes)
-        last_fetched, unchanged = web_target_history(history, clock=clock, testing=testing)
+        last_fetched, unchanged = web_target_history(history, clock=clock, testing=testing, scope=scope_id)
         notes.extend({'url': '', 'disposition': note['code']} for note in planning_notes)
-        completed = runtime.web_completed(ledger, state, testing=testing)
+        completed = runtime.web_completed(ledger, state, testing=testing, scope=scope_id)
         scheduled = {}
         waiting, reviews = reconfirm.holds(ledger, kst_now(clock)) if facts_only else (set(), set())
         eligible, eligibility_notes, unsafe_jobs = eligible_jobs(jobs, grant_scope=scope_id, testing=testing)
         notes.extend(eligibility_notes)
         unsafe += unsafe_jobs
-        grants.reconcile(eligible, assembled if facts_only and not targets_path else None, reviews)
+        grants.reconcile(eligible, assembled if not targets_path else None, reviews)
+        denied = revocations.denied_bindings(history, scope_id)
+        eligible = [j for j in eligible if (j['requested_url'], *identity(j)) not in denied
+                    and not revocations.blocked(history, j, scope_id)]
         if facts_only:
             from .official_review import evidence_gaps
             from .promotion import revalidate_bindings
@@ -607,12 +657,13 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
         for key, venue_id, venue_key, parent_url, fetch_url, identity_mode in ledger.execute(
                 '''SELECT requested_url,venue_id,venue_key,parent_url,fetch_url,identity_mode
                    FROM extraction_retries WHERE (retry_at<=? OR retry_state!='pending')
-                   AND parent_url IS NOT NULL''',
-                (kst_now(clock).isoformat(),)):
+                   AND parent_url IS NOT NULL AND scope=?''',
+                (kst_now(clock).isoformat(), scope_id)):
             # Approved subpages already have their own explicit root jobs.
             if (venue_id, venue_key) in gaps:
                 continue
-            if key in scheduled or key in completed or cooling(key, identity_mode):
+            if ((key, venue_id, venue_key) in denied or revocations.target_revoked(history, key, scope_id)
+                    or key in scheduled or key in completed or cooling(key, identity_mode)):
                 continue
             parent = parents.get((parent_url, venue_id, venue_key))
             if (parent and registrable_domain(key) == registrable_domain(parent_url)
@@ -691,7 +742,8 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
                             break
                         job_key, job = (pending or deferred).popitem(last=False)
                         identity_mode = job.get('identity_mode')
-                        if (job_key in completed or job_key in attempted
+                        if ((job_key, *identity(job)) in denied or revocations.blocked(history, job, scope_id)
+                                or job_key in completed or job_key in attempted
                                 or (job_key not in fetched_pages and cooling(job_key, identity_mode))):
                             continue
                         attempted.add(job_key)
@@ -701,12 +753,17 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
                         if page.get('stop') == 'active_body_cap':
                             stop_reason = 'active_body_cap'
                             break
+                        if page['disposition'] == 'ready' and revocations.blocked(
+                                history, dict(job, final_url=page['final_url']), scope_id):
+                            continue
                         fetched, disposition = page['fetched'], page['disposition']
                         authorization, seen_at = page['source_authorization'], page['seen_at']
                         transient = page['transient']
                         proxy_outage = page.get('stop') == 'proxy_unavailable'
                         target_key = (job['venue_id'], job['venue_key'])
-                        if (target_key not in gaps and job['depth'] == 0 and authorization and fetched.outcome == 'ok'
+                        if (target_key not in gaps and job['depth'] == 0
+                                and (authorization or not complete and job.get('manual_followup'))
+                                and fetched.outcome == 'ok'
                                 and disposition in ('ready', 'empty_body')
                                 and children.get(target_key, 0) < SUBPAGE_MAX):
                             fresh_children, deferred_children = [], []
@@ -714,7 +771,9 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
                             for fetch_url in select_subpages(fetched.content, fetched.url or job['url'],
                                                              job['domains'], testing=testing, limit=None, links=fetched.links):
                                 child_key = canonical_requested_url(fetch_url, testing=testing, identity_mode=LINK_IDENTITY)
-                                if (child_key in completed or child_key in attempted or cooling(child_key, LINK_IDENTITY)
+                                if ((child_key, *target_key) in denied or revocations.target_revoked(history, child_key, scope_id)
+                                        or child_key in completed or child_key in attempted
+                                        or cooling(child_key, LINK_IDENTITY)
                                         or (child_key, *target_key) in waiting):
                                     continue
                                 if digest(child_key) in unchanged:
@@ -731,6 +790,8 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
                                 # also keeps its place within the deferred queue.
                                 child = queue.get(child_key)
                                 if child is None:
+                                    from .source_metrics import count
+                                    count('children', job_key, fetch_url)
                                     child = {**job, 'url': fetch_url, 'source_authorization': None,
                                              'parent_url': job_key, 'discovered_subpage': True,
                                              'identity_mode': LINK_IDENTITY}
@@ -750,7 +811,7 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
                                                   clock, 'transport_retry', delay=600)
                                 stop_reason = 'transport_retry_pending'
                             elif not proxy_outage and fetched.status not in BACKOFF_STATUSES and not transient:
-                                runtime.complete_web(ledger, state.data['day'], job_key, disposition, venue=target_key)
+                                runtime.complete_web(ledger, state.data['day'], job_key, disposition, venue=target_key, scope=scope_id)
                             sample(job['url'], disposition)
                             continue
                         row = evidence_row(job_key, job, page)
@@ -914,13 +975,28 @@ def _assess_review(db, policy, clock, **inputs):
     return assess(read_claims(db), stored_candidates(db), policy, now=kst_now(clock), **inputs)
 
 
+def _explicit_inputs(settings, policy, now, testing=False):
+    # An approval file describes reviewer decisions. Only a complete snapshot
+    # can establish that an old ownership binding is still current.
+    inventory = assemble_targets(settings, now=now, testing=testing, committed_snapshot=True,
+                                 include_watchlist=False, resolved=policy)
+    complete = inventory['db_status'] == 'ok' and inventory['targets_status'] != 'invalid'
+    return dict(review_directories=inventory['directory_domains'], review_complete=complete,
+                review_authorization=inventory['authorization'] if complete else None,
+                venues=inventory['recorded_venues'], testing=testing)
+
+
 def _persist_review(settings, policy, clock, *, inventory=None, testing=False):
     """Caller holds daemon.lock. Claims were committed independently."""
     from .store import connect_readonly, persist_candidates
     with closing(claim_connect(settings.data_dir)) as db, db:
+        db.audit_dir = settings.active_dir
         db.execute('BEGIN IMMEDIATE')
         if inventory is None:
-            report = _assess_review(db, policy, clock)
+            inputs = _explicit_inputs(settings, policy, kst_now(clock), testing)
+            from .revocations import enforce
+            enforce(db, inputs['review_directories'])
+            report = _assess_review(db, policy, clock, **inputs)
         else:
             # Grant reconciliation commits on its own connection. Keep it on
             # the snapshot so candidate writes stay in the live transaction.
@@ -928,6 +1004,7 @@ def _persist_review(settings, policy, clock, *, inventory=None, testing=False):
             if snapshot is None:
                 raise CollectError('state_corrupt')
             with closing(snapshot):
+                snapshot.audit_dir = settings.active_dir
                 inputs = snapshot_assessment_inputs(snapshot, inventory, clock=clock, testing=testing)
                 report = _assess_review(snapshot, policy, clock, **inputs)
         changed = persist_candidates(db, report['fact_candidates'], at=kst_now(clock).isoformat())
@@ -972,8 +1049,11 @@ def run_report(settings, *, policy_path=None, clock=None, testing=False):
         with ExitStack() as stack:
             db = connect_readonly(settings.data_dir)
             if db is not None:
+                db.audit_dir = settings.active_dir
                 stack.enter_context(closing(db))
             inputs = {}
+            if db is not None and policy_path is not None:
+                inputs = _explicit_inputs(settings, policy, now, testing)
             if db is not None and policy_path is None:
                 try:
                     inventory = current_inventory(settings, now=now, testing=testing, committed_snapshot=True)
@@ -1067,16 +1147,44 @@ def _change_targets(settings, targets_path=None, *, testing=False, clock=None, r
         return None
 
 
-def _change_cycle(settings, *, targets_path=None, testing=False, export=True, rebaseline=False, clock=None, fallback=None, resolved=None, now=None):
+def _current_grants(db, settings, *, testing=False, clock=None, resolved=None, now=None, restored=None):
+    from . import revocations
+    from .diagnostic_db import ledger
+    now = now or kst_now(clock or Clock())
+    db.audit_dir = settings.active_dir
+    inventory = assemble_targets(settings, now=now, testing=testing, include_watchlist=False, resolved=resolved)
+    with db:
+        revocations.enforce(db, inventory['directory_domains'])
+    if inventory['targets_status'] == 'invalid' or inventory['db_status'] != 'ok':
+        return None
+    with ledger(settings.active_dir / 'collect-runtime.sqlite3') as runtime_db:
+        _, reviews = reconfirm.holds(runtime_db, now)
+    targets = inventory['authorization']
+    grants = WebGrants(db, 'default', complete=True, disabled=set(), testing=testing)
+    jobs, _ = resolve_jobs(targets, search=None, db=None, clock=clock, testing=testing, lead_cache=grants.search_urls)
+    eligible, _, _ = eligible_jobs(jobs, grant_scope='default', testing=testing)
+    grants.reconcile(eligible, inventory, reviews, recovery=True)
+    if restored is not None:
+        restored.update(grants.restored)
+    with db:
+        revocations.retire_changes(db)
+    return targets
+
+
+def _change_cycle(settings, *, targets_path=None, testing=False, export=True, rebaseline=False, clock=None, resolved=None, now=None, restored=None):
     """Caller holds daemon.lock. Side failures never invalidate collection."""
     from . import changes
     from .change_feeds import export_changes
     db = None
     try:
+        if targets_path is not None:
+            # Temporary input has no authority over the default publication scope.
+            return {'reason': 'adhoc_targets_local_order', 'processed': 0}
         db = claim_connect(settings.data_dir)
-        targets = _change_targets(settings, targets_path, testing=testing, clock=clock, resolved=resolved, now=now)
-        if targets is None and fallback is not None:
-            result = changes.process_pending(db, fallback, testing=testing, complete=False)
+        db.audit_dir = settings.active_dir
+        targets = _current_grants(db, settings, testing=testing, clock=clock, resolved=resolved, now=now, restored=restored)
+        if targets is None:
+            return {'reason': 'targets_invalid', 'processed': 0}
         elif changes.needs_rebaseline(db) and not rebaseline:
             result = changes.process_pending(db, targets, testing=testing)
         elif rebaseline:
@@ -1134,6 +1242,8 @@ def run_export_changes(settings, *, as_of=None):
         with ProcessLock(settings.data_dir / 'daemon.lock'):
             db = claim_connect(settings.data_dir)
             try:
+                if _current_grants(db, settings) is None:
+                    return _review_error('authorization_unavailable')
                 result = export_changes(db, settings.data_dir, as_of=as_of)
             finally:
                 db.close()

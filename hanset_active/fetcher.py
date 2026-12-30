@@ -13,7 +13,9 @@ from .crawl_policy import LEGACY, KoreanNewsRobots, is_korean_news
 from .host_policy import BACKOFF_STATUSES, HostPolicy, origin
 from .locks import host_lock, hostname
 from .util.timeutil import Clock, kst_now, kst_day
-from .util.urls import (canonicalize, registrable_domain, is_collect_denied, is_denied, is_excluded,
+from . import source_revocations as decisions
+from .util.source_policy import collection_denial
+from .util.urls import (admitted_url, deny_category, canonicalize, registrable_domain, is_denied, is_excluded,
                         literal_private, same_fetch_target)
 from .util.pii import strip_pii
 from .web_proxy import Egress, configured, is_heavy
@@ -58,6 +60,12 @@ class FetchResult:
     identity_url: str = ''
     # Transient link metadata for one-hop discovery before body sanitization.
     links: list[tuple[str, str]] | None = None
+    # Fixed reason only. A refused Location must never enter the caller's logs.
+    denial_code: str = ''
+    requested_key: str = ''
+    denied_key: str = ''
+    denied_hop: int = 0
+    request_role: str = 'body'
     @property
     def text(self):
         return self.content.decode('utf-8',errors='replace')
@@ -132,11 +140,16 @@ class Fetcher:
             if self._host_policy is None:
                 self._host_policy = HostPolicy(self.settings.data_dir, self.clock, self.settings.min_interval)
             return self._host_policy
-    def _reason_denied(self,url, *, registration=False):
-        if self.public_scope and (not registration or getattr(self, 'facts_only', False)):
-            if is_collect_denied(url):
-                return 'denied host'
-        else:
+    def _revoked(self, url):
+        with self._guard:
+            return bool(self.host_policy.db.execute(
+                "SELECT 1 FROM source_decisions WHERE subject_kind='target' AND subject_key=?",
+                (decisions.key(url),)).fetchone())
+
+    def _reason_denied(self,url, *, registration=False, rendering=False):
+        if collection_denial(url, rendering=rendering):
+            return 'denied host'
+        if not self.public_scope or (registration and not getattr(self, 'facts_only', False)):
             if is_denied(url,self.settings.profile['denied_domains']) or is_denied(url):
                 return 'denied host'
             if is_excluded(url, unquote(url)):
@@ -196,10 +209,11 @@ class Fetcher:
 
     def register_candidate(self,url: str) -> bool:
         try:
+            if not admitted_url(url): return False
             url=canonicalize(url)
         except ValueError:
             return False
-        if self._reason_denied(url,registration=True):
+        if not admitted_url(url) or self._reason_denied(url,registration=True) or self._revoked(url):
             return False
         with self._guard:
             # tasks' unique dedupe key makes registration and budget use atomic.
@@ -224,8 +238,12 @@ class Fetcher:
                 self._inaccessible(hostname(url), reason)
 
     def _request(self,url,kind,headers=None, *, service_key=None, audit_source=None):
+        if collection_denial(url, rendering=kind == 'browser_aux'):
+            return None, b'', 'denied host', None
         domain=registrable_domain(url)
         with self._lock(url):
+            if self._revoked(url):
+                return None, b'', 'source_revoked', None
             stopped, _ = self._stopped_reason(url)
             if stopped:
                 return None, b'', stopped, None
@@ -235,6 +253,9 @@ class Fetcher:
                     return None,b'', 'cap_reached', None
             if reason := self._wait(url):
                 return None, b'', reason, None
+            # The news delay can outlive a concurrent decision on another host.
+            if self._revoked(url):
+                return None, b'', 'source_revoked', None
             status=None
             body=b''
             response=None
@@ -246,6 +267,8 @@ class Fetcher:
                 outbound=url + (("&" if urlsplit(url).query else "?") + urlencode({"serviceKey": service_key}) if service_key else "")
                 # Per-dispatch proxies keep the snapshot stable during fallback on another host.
                 proxies = dict.fromkeys(('http', 'https'), request_proxy or None)
+                from .collect.source_metrics import count
+                count('http', url)
                 response=self.session.get(outbound,proxies=proxies,headers={**(headers or {}), 'User-Agent': USER_AGENT},allow_redirects=False,timeout=(self.settings.timeout,self.settings.timeout),stream=True)
                 status=response.status_code
                 # Refusal headers take precedence over body reads and egress fallback.
@@ -340,6 +363,8 @@ class Fetcher:
                 break
             try:
                 destination = urljoin(target, location)
+                if collection_denial(destination) or self._revoked(destination):
+                    break
                 if ((self.public_scope and not _safe_public_query(destination))
                         or (url_allowed and not url_allowed(destination))):
                     break
@@ -421,6 +446,14 @@ class Fetcher:
         """Guard each request and apply any caller-supplied URL scope before redirects."""
         if kind not in ('body','robots','sitemap','feed','api','browser_aux'):
             raise ValueError('Unsupported request kind')
+        from .collect.source_metrics import count
+        if parent_url and (collection_denial(parent_url) or self._revoked(parent_url)):
+            return FetchResult('', 'denied', reason='denied parent', denial_code='denied_parent', request_role=kind)
+        if veto := collection_denial(url, rendering=kind == 'browser_aux'):
+            count('denied')
+            reason = 'denied host' if veto == 'denied_host' else 'deny_pattern'
+            return FetchResult('', 'denied', reason=reason, denial_code=veto, request_role=kind,
+                               requested_key=decisions.key(url), denied_key=decisions.key(url))
         if service_key and (kind!='api' or urlsplit(url).netloc!='apis.data.go.kr'
                             or urlsplit(url).scheme!='https' or not self.public_scope):
             raise ValueError('invalid_license_request')
@@ -442,14 +475,17 @@ class Fetcher:
             elif outcome == 'ok' and kind == 'body' and ref['task_id'] is None:
                 self._resolve_taskless_errors(request_identity, identity_url, url)
             effective_url = self._audit_url(url, kind, preserve_encoding=True)
-            return FetchResult(effective_url,outcome,reason=reason,fetched_at=kst_now(self.clock).isoformat(),source_ref=ref,identity_url=identity_url,**kw)
+            return FetchResult(effective_url,outcome,reason=reason,fetched_at=kst_now(self.clock).isoformat(),source_ref=ref,identity_url=identity_url,
+                               requested_key=decisions.key(request_identity), request_role=kind, **kw)
 
         try:
             if self.public_scope and (not _safe_public_query(url) or
                                       self._unsafe_public_url(url, kind)):
                 return FetchResult('', 'denied', reason='unsafe_url')
+            if self._revoked(url):
+                return result('denied', 'source_revoked', denial_code='source_revoked', denied_key=decisions.key(url))
             if url_allowed and not url_allowed(url):
-                return result('denied','outside requested URL scope')
+                return result('denied','outside requested URL scope',denial_code='outside_scope')
             url=canonicalize(url,preserve_path=preserve_path)
         except (ValueError,UnicodeError):
             return result('denied','invalid URL')
@@ -461,11 +497,14 @@ class Fetcher:
             raise ValueError('Only scoped search API authentication is supported')
         https_probed=False
         retried_direct=False
+        chain = {request_identity}
         hop=0
         while hop <= redirect_limit:
-            reason=self._reason_denied(url)
+            reason=self._reason_denied(url, rendering=True) if kind == 'browser_aux' else self._reason_denied(url)
             if reason:
                 return result('denied',reason)
+            if self._revoked(url):
+                return result('denied', 'source_revoked', denial_code='source_revoked')
             stopped, retry = self._stopped_reason(url)
             if stopped:
                 return result('blocked', stopped, retry_after=retry)
@@ -480,6 +519,10 @@ class Fetcher:
                 denied=self._reason_denied(upgraded)
                 if denied:
                     return result('denied',denied)
+                if self._revoked(upgraded):
+                    return result('denied','source_revoked',denial_code='source_revoked',denied_key=decisions.key(upgraded))
+                if url_allowed and not url_allowed(upgraded):
+                    return result('denied','unsafe redirect',denial_code='outside_scope')
                 allowed,reason=self._robots_allowed(upgraded,url_allowed=url_allowed,audit_source=audit_source)
                 url=upgraded
             if not allowed:
@@ -497,12 +540,17 @@ class Fetcher:
                               stopped or ('proxy_unavailable' if reason == PROXY_RETRY_DIRECT else reason),
                               retry_after=retry)
             response,body,error,outcome=self._request(url,kind,headers=api_headers if (urlsplit(url).scheme,urlsplit(url).netloc)==auth_origin else None, service_key=service_key, audit_source=audit_source)
+            chain.add(url)
             if error == PROXY_RETRY_DIRECT and not retried_direct:
                 retried_direct=True
                 continue
+            if error == 'source_revoked':
+                return result('denied', error, denial_code=error)
             if error:
                 stopped, retry = self._stopped_reason(url)
                 if stopped:
+                    if request_identity != url and stopped == 'resource_hold':
+                        self._refuse(request_identity, 'blocked')
                     return result('blocked', stopped, retry_after=retry)
                 return result('cap_reached' if error=='cap_reached' else 'error',
                               'proxy_unavailable' if error == PROXY_RETRY_DIRECT else error)
@@ -516,17 +564,29 @@ class Fetcher:
                 if not location:
                     return result('error','redirect limit',status=status)
                 try:
+                    if any(ord(c) < 32 or ord(c) == 127 for c in location):
+                        raise ValueError('invalid redirect')
                     destination=urljoin(url,location)
+                    veto = collection_denial(destination, rendering=kind == 'browser_aux')
+                    if veto or self._revoked(destination):
+                        count('denied')
+                        if kind == 'body':
+                            with self._guard:
+                                decisions.record(self.host_policy.db, chain, veto or 'source_revoked')
+                        if veto in ('access_restricted', 'challenge'):
+                            self._refuse(request_identity, 'blocked')
+                        return result('denied', 'unsafe redirect', status=status, denial_code=veto or 'source_revoked',
+                                      denied_key=decisions.key(destination), denied_hop=hop+1)
                     if ((self.public_scope and (not _safe_public_query(destination) or
                                                   self._unsafe_public_url(destination, kind)))
                             or (url_allowed and not url_allowed(destination))):
-                        return result('denied','unsafe redirect',status=status)
+                        return result('denied','unsafe redirect',status=status,denial_code='outside_scope',denied_hop=hop+1)
                     # Keep the request path separate from its persistence identity.
                     redirect=canonicalize(destination,preserve_path=True)
                 except (ValueError,UnicodeError):
-                    return result('denied','invalid redirect',status=status)
+                    return result('denied','invalid redirect',status=status,denial_code='invalid_url',denied_hop=hop+1)
                 if subpage and (urlsplit(redirect).scheme!='https' or registrable_domain(redirect)!=initial_domain):
-                    return result('denied','unsafe subpage redirect',status=status)
+                    return result('denied','unsafe subpage redirect',status=status,denial_code='outside_scope',denied_hop=hop+1)
                 if same_fetch_target(redirect,url):
                     return result('error','redirect_self_loop',status=status)
                 if hop==redirect_limit:
@@ -542,6 +602,16 @@ class Fetcher:
             if outcome is None:
                 outcome=detect_outcome(body,ct,status,
                                        allow_short=self.policy.allow_short)
+            if outcome in ('blocked', 'login_wall') and request_identity != url:
+                self._refuse(request_identity, outcome)
+            if kind == 'body' and outcome in ('ok', 'empty_body') and 'html' in ct:
+                from .util.documents import html_verdict
+                if veto := html_verdict(body, url)['reason']:
+                    count('response_denied')
+                    with self._guard:
+                        decisions.record(self.host_policy.db, chain, veto or 'source_revoked')
+                    return result('denied', veto, status=status, denial_code=veto,
+                                  denied_key=decisions.key(url), denied_hop=hop)
             # Excluded response bodies never leave this boundary or enter logs.
             if not self.public_scope and is_excluded(url,body.decode('utf-8',errors='replace')):
                 return result('denied','excluded',status=status)

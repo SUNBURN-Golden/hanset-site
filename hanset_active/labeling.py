@@ -4,7 +4,6 @@ import re
 from .db import deterministic_id
 from .util.pii import strip_pii
 from .util.timeutil import kst_now
-from .util.urls import registrable_domain
 VERSION='1.0.0'
 class ModelHook:
     def infer(self, *args, **kwargs):
@@ -12,7 +11,7 @@ class ModelHook:
 
 def claim_status(source_type, *, ambiguous=False, hosted_on_own_domain=False, ocr_confidence=None):
     if ambiguous or (ocr_confidence is not None and ocr_confidence<60): return 'unverified'
-    return 'fact' if source_type in ('own_site','official_directory') or (source_type=='attachment' and hosted_on_own_domain) else 'source_claim'
+    return 'fact' if source_type == 'own_site' else 'source_claim'
 
 def labels(text, *, source_type='third_party', content_type='', **kwargs):
     text=strip_pii(text)
@@ -29,12 +28,30 @@ def labels(text, *, source_type='third_party', content_type='', **kwargs):
     return out
 
 def store_observation(db, venue_key, evidence, *, source_url, source_type, raw_id=None, extraction_id=None, clock=None, own_domain=None):
+    from .source_revocations import denied
+    from .collect.config import official_site
+    from .discover.listings import excluded
+    from .util.urls import registrable_domain
+    if not source_url or denied(db, source_url):
+        return None
+    raw = db.execute('SELECT url,canonical_url,parent_url FROM raw_documents WHERE raw_id=?', (raw_id,)).fetchone()
+    if raw and denied(db, *raw):
+        return None
+    if source_type == 'own_site' and (not official_site(source_url) or excluded(db, registrable_domain(source_url))):
+        source_type = 'third_party'
     value=json.dumps(evidence['value'],ensure_ascii=False,sort_keys=True)
     value=strip_pii(value); source_url=strip_pii(source_url)
     vh=deterministic_id(value); oid=deterministic_id(venue_key,evidence['field'],vh,raw_id or source_url)
-    status=claim_status(source_type,ambiguous=evidence.get('ambiguous',False),hosted_on_own_domain=bool(own_domain and registrable_domain(source_url)==registrable_domain(own_domain)))
+    status=claim_status(source_type,ambiguous=evidence.get('ambiguous',False),ocr_confidence=evidence.get('ocr_confidence'))
     with db:
-        db.execute('INSERT OR IGNORE INTO observations(obs_id,venue_key,field,value_json,value_text,value_hash,unit,label_status,source_url,source_type,quote,locator,raw_id,extraction_id,extractor_version,rule_id,observed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (oid,venue_key,evidence['field'],value,value,vh,evidence.get('unit'),status,source_url,source_type,strip_pii(evidence['quote'])[:240],json.dumps(evidence['locator']),raw_id,extraction_id,evidence.get('extractor_version',VERSION),evidence['rule_id'],kst_now(clock).isoformat()))
+        inserted = db.execute('INSERT OR IGNORE INTO observations(obs_id,venue_key,field,value_json,value_text,value_hash,unit,label_status,source_url,source_type,quote,locator,raw_id,extraction_id,extractor_version,rule_id,observed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (oid,venue_key,evidence['field'],value,value,vh,evidence.get('unit'),status,source_url,source_type,strip_pii(evidence['quote'])[:240],json.dumps(evidence['locator']),raw_id,extraction_id,evidence.get('extractor_version',VERSION),evidence['rule_id'],kst_now(clock).isoformat()))
+    if not inserted.rowcount:
+        return oid
+    from .collect.source_metrics import count
+    count('observations', source_url)
+    if status == 'fact':
+        count('controls')
+        count('facts', source_url, invalid=source_type != 'own_site')
     return oid
 
 def store_labels(db, raw_id, extraction_id, items, clock=None):

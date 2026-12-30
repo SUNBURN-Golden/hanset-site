@@ -1299,7 +1299,7 @@ def test_collector_startup_detaches_legacy_usage_recovery(tmp_path, monkeypatch,
         return worker
 
     monkeypatch.setattr(codex_exec, '_spawn', capture_worker)
-    name = 'assemble_targets' if channel == 'web' else '_run_ingest'
+    name = '_run_web' if channel == 'web' else '_run_ingest'
     original = getattr(service, name)
 
     def mark_entry(*args, **kwargs):
@@ -1372,7 +1372,7 @@ def test_historical_jsonl_export_does_not_block_collector_startup(tmp_path, monk
 
     monkeypatch.setattr(codex_exec, '_spawn', capture_worker)
     if channel == 'web':
-        name, collector, reason = 'assemble_targets', run_web, 'no_targets'
+        name, collector, reason = '_run_web', run_web, 'no_targets'
         targets = tmp_path / 'empty-targets.json'
         targets.write_text('{"schema_version":1,"targets":[]}')
         options = {'targets_path': targets, 'testing': True}

@@ -72,7 +72,7 @@ def test_reported_outage_commits_evidence_and_retains_retry(case, monkeypatch):
             assert claim['source_url'] == url and claim['venue_id'] == 'spa-0000'
             assert claim['content_hash'] == digest(layout.replace('\n', ' '))
         assert web_receipt(db, url, claims[0]['content_hash']) is None
-        assert db.execute('SELECT disposition FROM web_target_observations').fetchone()[0] == 'pending_extraction'
+        assert db.execute('SELECT disposition FROM temporary_web_history').fetchone()[0] == 'pending_extraction'
         assert not recent_unchanged_web_targets(db, clock=clock)
         assert not db.execute('SELECT 1 FROM web_change_observations').fetchone()
         assert not db.execute('SELECT 1 FROM web_change_baselines').fetchone()
@@ -178,7 +178,7 @@ def test_rule_adapter_locates_the_match_occurrence_and_filters_evidence(monkeypa
 
 
 def test_rules_only_replay_and_upgrade_keep_claim_ids_and_candidate_links(case, monkeypatch):
-    settings, path, url, pages, clock = case
+    settings, _, url, pages, clock = case
     pages[url] += '\n샤워실 이용 가능'
     # Simulate a field being omitted by the older rule pass while present on the page.
     fallback = web_extraction.rule_claims
@@ -189,9 +189,9 @@ def test_rules_only_replay_and_upgrade_keep_claim_ids_and_candidate_links(case, 
 
     monkeypatch.setattr(web_extraction, 'rule_claims', legacy_claims)
     down = Session(Response(429, b'{}'))
-    first = run_web(settings, targets_path=path, clock=clock, testing=True, qwen_session=down)
+    first = run_web(settings, clock=clock, testing=True, qwen_session=down)
     assert first['counts']['claims'] == 4
-    second = run_web(settings, targets_path=path, clock=clock, testing=True, qwen_session=down)
+    second = run_web(settings, clock=clock, testing=True, qwen_session=down)
     assert len(down.calls) == 2
     assert (second['state'], second['reason'], second['collected']) == ('partial', 'model_rate_limited', False)
     assert [second['counts'][key] for key in ('claims', 'committed', 'unchanged', 'pending', 'rules_fallback')] == [
@@ -223,7 +223,7 @@ def test_rules_only_replay_and_upgrade_keep_claim_ids_and_candidate_links(case, 
     ]
     model = WebModel(lambda items, _: _envelope({'items': [{'index': 0, 'claims': answers}]}))
     clock.sleep(91 * 86400)
-    recovered = run_web(settings, targets_path=path, clock=clock, testing=True, qwen_session=model)
+    recovered = run_web(settings, clock=clock, testing=True, qwen_session=model)
     assert recovered['success'] and recovered['collected'] and len(model.calls) == 1
     assert [recovered['counts'][key] for key in ('claims', 'committed', 'pending', 'rules_fallback')] == [1, 1, 0, 0]
     assert recovered['rejections'] == {'quote_not_in_text': 1}
@@ -260,7 +260,7 @@ def test_rules_only_replay_and_upgrade_keep_claim_ids_and_candidate_links(case, 
         assert db.execute('SELECT count(*) FROM web_completions').fetchone()[0] == 1
         assert not db.execute('SELECT 1 FROM extraction_retries').fetchone()
     clock.sleep(86400)
-    cached = run_web(settings, targets_path=path, clock=clock, testing=True, qwen_session=model)
+    cached = run_web(settings, clock=clock, testing=True, qwen_session=model)
     assert cached['counts']['unchanged'] == 1 and len(model.calls) == 1
 
 
@@ -361,7 +361,7 @@ def test_recovery_after_receipt_commit_with_no_runtime_index(case, monkeypatch):
         assert db.execute('SELECT disposition FROM receipts').fetchone()[0] == 'empty_extraction'
         claims = read_claims(db)
         assert len(claims) == 4 and all(claim['reconciliation'] is None for claim in claims)
-        assert json.loads(db.execute('SELECT values_json FROM web_change_observations').fetchone()[0]) == []
+        assert not db.execute('SELECT 1 FROM web_change_observations').fetchone()
 
 
 @pytest.fixture

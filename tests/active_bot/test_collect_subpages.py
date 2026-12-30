@@ -21,11 +21,11 @@ def html(links='', text=TEXT):
     return f'<html><nav>{links}</nav><main>{text}</main></html>'.encode()
 
 
-def setup_run(tmp_path, monkeypatch, urls=None):
+def setup_run(tmp_path, monkeypatch, urls=None, *, inventory=True):
     settings = _settings(tmp_path)
     settings.data_dir.mkdir()
     path = settings.data_dir / 'web_targets.json'
-    _targets(path, ROOT)
+    _targets(path, ROOT, inventory=inventory)
     if urls:
         data = json.loads(path.read_text())
         data['targets'][0]['official_urls'] = urls
@@ -203,7 +203,7 @@ def test_slash_children_use_canonical_checkpoint_and_attempted_keys(tmp_path, mo
         ROOT + '/other': html('<a href="/facilities">Facilities</a><a href="/sauna">Sauna</a>'),
     })
     capture_extraction(monkeypatch)
-    result = service.run_web(settings, targets_path=path, clock=clock, testing=True)
+    result = service.run_web(settings, clock=clock, testing=True)
     assert result['success'] and result['counts']['pages'] == 3
     assert calls == [ROOT, ROOT + '/sauna/', ROOT + '/other']
 
@@ -271,7 +271,7 @@ def test_real_fetcher_loopback_children_claims_and_duplicate(server, tmp_path, m
     with sqlite3.connect(settings.data_dir / 'collector.sqlite3') as db:
         claim = db.execute('SELECT source_url,status,rights,evidence_origin FROM claims').fetchone()
         assert claim == (server.base + '/price', 'source_claim', 'internal_review_only', 'web_verbatim')
-        assert db.execute('SELECT count(*) FROM web_change_observations').fetchone()[0] == 1
+        assert db.execute('SELECT count(*) FROM web_change_observations').fetchone()[0] == 0
     clock.sleep(86400)
     again = service.run_web(settings, targets_path=path, clock=clock, qwen_session=session, testing=True)
     assert again['success'] and again['counts']['pages'] == 2

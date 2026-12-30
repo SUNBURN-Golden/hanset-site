@@ -10,7 +10,9 @@ Instagram use stays on the approved desktop. This repository only ingests the
 desktop's operator-summary batch.
 
 `hanset_active.connectors.instagram.InstagramConnector` gates the separate
-desktop workflow. Web collection accepts public Naver and RUNPORT sources.
+desktop workflow. Automated collection rejects Naver, Instagram and hycoach.ai,
+including aliases and subdomains. This restriction also applies to saved jobs and
+redirects. Public links and approved desktop summaries remain separate.
 Declined listings stay outside publication and outreach workflows.
 
 ## What a successful run means
@@ -409,9 +411,9 @@ interval only to Korean news hosts in `hanset_active/profiles/kr_news_domains.tx
 The collector caches usable robots policies by origin for 24 hours. The request
 lock covers all schemes and ports of the exact hostname. Other hosts make one
 request at a time with no crawl delay. Sitemap discovery may read robots.txt
-for sitemap URLs. Public Naver non-news pages are eligible as third-party source
-claims. Naver pages and Korean news outlets are ineligible as official venue
-sources. A 429 or 503 stops the hostname for the run. The collector records
+for sitemap URLs. The source policy runs before the robots gate. Korean news
+outlets and directories cannot establish venue ownership. An eligible Korean
+branch listing can contribute a third-party claim. A 429 or 503 stops the hostname for the run. The collector records
 Retry-After and resource holds. It releases legacy robots holds only when the
 stored effective URL proves a non-news denial and records the release counts
 in the run result.
@@ -853,3 +855,43 @@ a VIRAL topic file without publishing or sending. See
 [OFFICIAL_WEB_CHANGES.md](OFFICIAL_WEB_CHANGES.md) for commands, authorization,
 bootstrap/rebaseline, artifact hashes and human review requirements. The
 review runs through the web wrapper.
+
+## Source review and recovery
+
+Use an isolated, consistent snapshot with the active, ig, twin, publication and
+stamps directories under a single private root. Include the shared fetch audit
+and runtime ledgers. Run the following command offline.
+
+```sh
+python3 -m hanset_active collect source-impact --root "$SNAPSHOT" --json
+```
+
+The historical investigation identified **75 observations** and **851 queued
+crawl tasks**. These are separate measures. Use `unique` for affected records
+per table. The groups in `by_source` overlap. Treat missing stores, unresolved
+lineage and an incomplete report as review items. The report does not authorize
+a repair. The optional `--targets`, `--policies`, `--linux` and `--seeds` inputs
+must also come from private snapshots.
+
+For an operator maintenance window, pause ingestion, promotion and request
+consumption together. Save the databases, inventories, checkpoints and outbox
+at one cutoff. Record a maintenance ID, policy version, decision revision and
+before images privately. Rehearse on a copy first. A complete prior manual
+inventory may be supplied as `ig/web_targets.before-policy.json` to prove
+policy-only removals. Temporary `--targets` runs cannot rebuild the default
+baseline or publish changes.
+
+Apply shared decisions before reconciling dependent grants in every scope.
+Check independent parents, confirmations and dates before retiring evidence.
+Review retries, open Twin periods, candidate support and pending generations.
+Withdraw a mixed request as a whole and regenerate from surviving events.
+Resolve uncertain uploads manually. Preserve immutable receipts and history.
+Compare reports and repeat reconciliation to verify zero additional changes.
+For rollback, restore only unchanged affected records in reverse revision
+order from the before images. If newer writes conflict, restore the consistent
+snapshot under the same pause. Current policy still gates restored records.
+
+After resuming, check `cycles` per job. Require `two_consecutive` for the
+same policy and consecutive KST slots with actual controls, complete attempt
+records and zero violations. A refused request is recorded separately from
+a forbidden transmission. An empty run cannot establish a clean cycle.

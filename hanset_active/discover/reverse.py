@@ -10,7 +10,8 @@ def followups(db,venue,field,documents=(), *, strategy,clock=None,depth=0):
     if depth>2: return []
     config=next(f for f in load_profile()['fields'] if f['id']==field)
     keywords=config['keywords_ko']+config['keywords_en']
-    tasks=[]; portals=portal_domains()
+    from .listings import known
+    tasks=[]; portals=portal_domains() | known(db)
     if strategy in ('search','directory'):
         payload={'query':f'"{venue["name"]}" {keywords[0]}','field':field,'strategy':strategy}
         task=enqueue(db,kind=strategy,payload=payload,venue_id=venue['venue_id'],task_class='backfill',discovered_via='reverse:'+strategy,clock=clock,gap_importance=config['importance'])

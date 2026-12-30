@@ -102,6 +102,8 @@ async function handle(message) {
   if (message.action === 'retry') {
     const [tab] = await chrome.tabs.query({active: true, currentWindow: true});
     const tabJobs = Object.values(await jobs()).filter(job => job.tab_id === tab.id);
+    const denied = tabJobs.find(job => !clipper.allowed(job));
+    if (denied) return clipper.deny(denied);
     const ready = tabJobs.find(job => job.state === 'ready');
     if (ready) return clipper.deliver(ready);
 

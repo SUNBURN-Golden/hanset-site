@@ -66,7 +66,8 @@ def brand_domain(website):
     if '.' not in host or not re.fullmatch(r'[a-z]{2,63}|xn--[a-z0-9-]+', host.split('.')[-1]):
         return None
     domain = registrable_domain(host)
-    if domain in MULTI_LABEL_SUFFIXES or is_listing_url(host) or excluded_host(host):
+    from hanset_active.util.urls import is_collect_denied
+    if is_collect_denied(url) or domain in MULTI_LABEL_SUFFIXES or is_listing_url(host) or excluded_host(host):
         return None
     return domain
 
@@ -238,6 +239,13 @@ def apply_snapshot(db, entity_id, attribute, source_url, values, *, at, clock=No
                  if snippet_id is not None
                  and _snippet_evidence(by_hash[h]['locator'], by_hash[h]['quote'], by_hash[h]['status'])
                  != _snippet_evidence(json.loads(open_rows[h]['evidence_locator']), open_rows[h]['quote'], open_rows[h]['status'])}
+    def attribution(locator):
+        validation = (locator or {}).get('validation') or {}
+        return tuple(validation.get(k) for k in ('branch_key_hash', 'attribution_status', 'attribution_basis'))
+
+    revisions.update(h for h in by_hash.keys() & open_rows.keys()
+                     if any(by_hash[h][k] != open_rows[h][k] for k in ('source_type', 'status'))
+                     or attribution(by_hash[h]['locator']) != attribution(json.loads(open_rows[h]['evidence_locator'])))
     new_hashes |= revisions
     gone |= revisions
     at = _bump(db, slot, at) if new_hashes else at
@@ -253,6 +261,11 @@ def apply_snapshot(db, entity_id, attribute, source_url, values, *, at, clock=No
              dumps(v['locator']), (v.get('quote') or None) and v['quote'][:240], v['origin_ref'], v['collected_at'], at,
              'internal_review_only' if v['source_type'] == 'verified_csv' else 'public_page_factual',
              retention, at if snippet_id is None else v['collected_at'], now_iso(clock)))
+        if source_url and source_url.startswith(('http://', 'https://')):
+            from hanset_active.collect.source_metrics import count
+            count('facts', source_url)
+            if v['source_type'] == 'own_site' and v['status'] == 'fact':
+                count('controls')
         created.append(fid)
     successor = created[0] if len(created) == 1 else None
     for h in gone:

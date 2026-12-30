@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import sqlite3
+from contextlib import closing
 
 from ..util.timeutil import KST
 from .change_feeds import ARTIFACTS, manifest_status, sha
@@ -28,7 +30,9 @@ def kst_timestamp(value):
 
 
 class Outbox:
-    def __init__(self, root):
+    def __init__(self, root, *, collector=None, active=None):
+        self.active = active or root / 'active'
+        self.collector = collector or root / 'ig'
         self.root = root / 'publication' / 'v1'
         self.generations = self.root / 'generations'
         self.requests = self.root / 'requests'
@@ -66,7 +70,35 @@ class Outbox:
             raise ValueError('export_invalid')
         self._stage_generation(export_dir / 'official-web-changes', generation)
         ids = self.verify_generation(generation)
-        return self.request(slot, generation, ids, job=job) if ids else None
+        if not ids:
+            return None
+        request = self.request(slot, generation, ids, job=job)
+        if not self.current(request, register=True):
+            raise ValueError('publication_revoked')
+        from .source_metrics import count
+        count('publication')
+        return request
+
+    def current(self, request, *, register=False):
+        from .diagnostic_db import ledger, LedgerConnection
+        from .revocations import request_live, available
+        path = self.collector / 'collector.sqlite3'
+        try:
+            if register and path.is_file() and not path.is_symlink():
+                with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=rw', uri=True, timeout=1, factory=LedgerConnection)) as db, db:
+                    db.audit_dir = self.active
+                    db.row_factory = sqlite3.Row
+                    db.execute('BEGIN IMMEDIATE')
+                    if not available(db):
+                        raise ValueError('publication_check_unavailable')
+                    return request_live(db, request, register=True)
+            with ledger(path) as db:
+                if db is None or not available(db):
+                    raise ValueError('publication_check_unavailable')
+                db.audit_dir = self.active
+                return request_live(db, request)
+        except (sqlite3.Error, OSError, KeyError, ValueError, TypeError):
+            raise ValueError('publication_check_unavailable') from None
 
     def _stage_generation(self, source, generation):
         directory(self.generations)
@@ -129,6 +161,8 @@ class Outbox:
         self.validate_request(request)
         if self.verify_generation(request['generation_digest']) != request['change_ids']:
             raise ValueError('request_generation_mismatch')
+        if not self.current(request, register=True):
+            raise ValueError('publication_revoked')
         path = self.requests / (request['request_id'] + '.json')
         data = json_bytes(request)
         # All writes to this outbox are made under their scheduled job lock; the request ID includes the job.

@@ -17,7 +17,7 @@ from hanset_active.db import deterministic_id
 from hanset_active.extract import fields
 from hanset_active.util.timeutil import kst_now
 
-from . import CollectError
+from . import CollectError, revocations
 from .config import BLOCK_COOLDOWN_DAYS, UNCHANGED_COOLDOWN_DAYS, outside
 from .ground import FIELDS, secrets, valid_claim_value
 from .safety import evidence_rejection, venue_identity_safe
@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS receipts (
     content_hash TEXT NOT NULL,
     disposition TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    UNIQUE (source_kind, source_url, content_hash)
+    storage_scope TEXT NOT NULL DEFAULT 'default',
+    UNIQUE (storage_scope, source_kind, source_url, content_hash)
 );
 CREATE TABLE IF NOT EXISTS claims (
     claim_id TEXT PRIMARY KEY,
@@ -219,6 +220,10 @@ def _valid_hash(value):
     return isinstance(value, str) and bool(_HASH.fullmatch(value))
 
 
+class ClaimConnection(sqlite3.Connection):
+    audit_dir = None
+
+
 def connect(directory):
     directory = outside(directory)
     directory.mkdir(parents=True, exist_ok=True)
@@ -226,15 +231,22 @@ def connect(directory):
     path = directory / 'collector.sqlite3'
     if path.is_symlink():
         raise CollectError('state_corrupt')
-    db = sqlite3.connect(path, timeout=30)
+    db = sqlite3.connect(path, timeout=30, factory=ClaimConnection)
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA journal_mode=WAL')
     db.execute('PRAGMA foreign_keys=ON')
     db.executescript(SCHEMA)
     db.executescript(CANDIDATE_SCHEMA)
+    # Replacing the old global UNIQUE constraint requires rebuilding receipts.
+    legacy = not any(c[1] == 'storage_scope' for c in db.execute('PRAGMA table_info(receipts)'))
+    if legacy:
+        db.execute('PRAGMA foreign_keys=OFF')
     with db:
         db.execute('BEGIN IMMEDIATE')
         _migrate(db)
+        if legacy and db.execute('PRAGMA foreign_key_check').fetchone():
+            raise CollectError('state_corrupt')
+    db.execute('PRAGMA foreign_keys=ON')
     db.executescript(CHANGE_SCHEMA)
     db.executescript(BLOCK_SCHEMA)
     with db:
@@ -245,6 +257,7 @@ def connect(directory):
     from .web_grants import SCHEMA as GRANT_SCHEMA
     db.executescript(GRANT_SCHEMA)
     db.executescript(RECONFIRM_SCHEMA)
+    db.executescript(revocations.SCHEMA)
     os.chmod(path, 0o600)
     return db
 
@@ -255,13 +268,27 @@ def _migrate(db):
         'evidence_origin': 'TEXT', 'evidence_role': 'TEXT', 'verbatim_source': 'INTEGER',
         'locator_json': 'TEXT', 'extraction_method': 'TEXT', 'rules_version': 'TEXT', 'rules_input_hash': 'TEXT',
     })
-    new_receipt_keys = _add_columns(db, 'receipts', {
+    receipt_columns = {
         'final_url': 'TEXT', 'authorization_json': 'TEXT', 'hash_version': 'TEXT',
         'requested_url': 'TEXT', 'venue_id': 'TEXT', 'venue_key': 'TEXT',
         'binding_current': 'INTEGER',
         'identity_mode': 'TEXT',
         'rules_version': 'TEXT',
-    })
+    }
+    new_receipt_keys = _add_columns(db, 'receipts', receipt_columns)
+    columns = [r[1] for r in db.execute('PRAGMA table_info(receipts)')]
+    if 'storage_scope' not in columns:
+        db.execute(SCHEMA.split(';', 1)[0].replace('receipts', 'scoped_receipts'))
+        _add_columns(db, 'scoped_receipts', receipt_columns)
+        names = ','.join(columns)
+        db.execute(f'INSERT INTO scoped_receipts(rowid,{names}) SELECT rowid,{names} FROM receipts')
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='web_receipt_scopes'").fetchone():
+            db.execute("""UPDATE scoped_receipts SET storage_scope=(
+                SELECT min(scope) FROM web_receipt_scopes s WHERE s.receipt_id=scoped_receipts.receipt_id)
+                WHERE receipt_id IN (SELECT receipt_id FROM web_receipt_scopes
+                    GROUP BY receipt_id HAVING max(scope='default')=0)""")
+        db.execute('DROP TABLE receipts')
+        db.execute('ALTER TABLE scoped_receipts RENAME TO receipts')
     if 'requested_url' in new_receipt_keys:
         from .targets import canonical_requested_url
         for row in db.execute("SELECT receipt_id, source_url FROM receipts WHERE source_kind='web'"):
@@ -471,7 +498,7 @@ def _observation_time(value):
 
 
 def remember_web_target_observation(db, url, disposition, *, observed_at, content_hash=None,
-                                    testing=False, identity_mode=None):
+                                    testing=False, identity_mode=None, scope=None):
     """Scheduling metadata only; never refresh or relabel historical evidence."""
     from .targets import canonical_requested_url
     key = digest(canonical_requested_url(url, testing=testing, identity_mode=identity_mode))
@@ -479,6 +506,10 @@ def remember_web_target_observation(db, url, disposition, *, observed_at, conten
     if at is None or (content_hash is not None and not _valid_hash(content_hash)):
         raise CollectError('state_corrupt')
     with db:
+        if scope and scope != 'default':
+            db.execute('INSERT OR REPLACE INTO temporary_web_history VALUES (?,?,?,?,?)',
+                       (scope, key, content_hash, disposition, at.isoformat()))
+            return
         db.execute('''INSERT INTO web_target_observations
                         (url_hash,content_hash,disposition,observed_at,identity_mode) VALUES (?,?,?,?,?)
                       ON CONFLICT(url_hash) DO UPDATE SET
@@ -487,7 +518,7 @@ def remember_web_target_observation(db, url, disposition, *, observed_at, conten
                    (key, content_hash, disposition, at.isoformat(), identity_mode))
 
 
-def web_target_history(db, *, clock=None, testing=False):
+def web_target_history(db, *, clock=None, testing=False, scope='default'):
     """Return last fetch times and unchanged deferrals by canonical URL hash."""
     from .targets import canonical_requested_url
     @cache
@@ -500,6 +531,9 @@ def web_target_history(db, *, clock=None, testing=False):
     scheduling = {row['url_hash']: (row['content_hash'], row['disposition'],
                                    _observation_time(row['observed_at']))
                   for row in db.execute('SELECT * FROM web_target_observations')}
+    if scope != 'default':
+        scheduling.update({r['url_hash']: (r['content_hash'], r['disposition'], _observation_time(r['observed_at']))
+                           for r in db.execute('SELECT * FROM temporary_web_history WHERE scope=?', (scope,))})
     history, receipts, applied = {}, {}, set()
 
     def latest(key, content_hash, disposition, at):
@@ -508,7 +542,9 @@ def web_target_history(db, *, clock=None, testing=False):
 
     for row in db.execute(
             "SELECT source_url,content_hash,disposition,created_at,identity_mode FROM receipts "
-            "WHERE source_kind='web' ORDER BY rowid"):
+            "WHERE source_kind='web' AND (NOT EXISTS (SELECT 1 FROM web_receipt_scopes s "
+            "WHERE s.receipt_id=receipts.receipt_id) OR EXISTS (SELECT 1 FROM web_receipt_scopes s "
+            "WHERE s.receipt_id=receipts.receipt_id AND s.scope IN ('default',?))) ORDER BY rowid", (scope,)):
         key = safe_key(row['source_url'], row['identity_mode'])
         at = _observation_time(row['created_at'])
         if key is None or at is None or not _valid_hash(row['content_hash']):
@@ -541,24 +577,24 @@ def recent_unchanged_web_targets(db, *, clock=None, testing=False):
     return web_target_history(db, clock=clock, testing=testing)[1]
 
 
-def web_receipt(db, requested_url, text_hash, legacy_hash=None):
+def web_receipt(db, requested_url, text_hash, legacy_hash=None, *, scope='default'):
     """Find model coverage even if the runtime cache index missed its write."""
     rows = db.execute("""
-        SELECT * FROM receipts WHERE source_kind='web' AND requested_url=? AND
+        SELECT * FROM receipts WHERE storage_scope=? AND source_kind='web' AND requested_url=? AND
          ((content_hash=? AND hash_version=?) OR
           (content_hash IN (?,?) AND hash_version IS NULL))
         AND disposition IN ('applied','empty_extraction')
         ORDER BY hash_version IS NULL, rowid
         LIMIT 1
-        """, (requested_url, text_hash, FULL_HASH_VERSION, legacy_hash, text_hash))
+        """, (scope, requested_url, text_hash, FULL_HASH_VERSION, legacy_hash, text_hash))
     return rows.fetchone()
 
 
-def stored_receipt(db, kind, url, text_hash):
+def stored_receipt(db, kind, url, text_hash, *, scope='default'):
     """Find a receipt by storage identity, including rules-only evidence."""
     return db.execute(
-        'SELECT * FROM receipts WHERE source_kind=? AND source_url=? AND content_hash=?',
-        (kind, url, text_hash)).fetchone()
+        'SELECT * FROM receipts WHERE storage_scope=? AND source_kind=? AND source_url=? AND content_hash=?',
+        (scope, kind, url, text_hash)).fetchone()
 
 
 def validated_authorization(url, final, authorization, domains, *, testing=False):
@@ -653,6 +689,8 @@ def record(db, *, kind, url, text_hash, disposition, claims, venue_id, venue_key
     if not venue_identity_safe(venue_id, venue_key, credentials):
         raise CollectError('runtime_error')
     if kind == 'web':
+        if parent_url and revocations.collection_denial(parent_url):
+            return 'binding_changed', []
         from .targets import canonical_requested_url
         try:
             canonical = canonical_requested_url(url, testing=testing, identity_mode=identity_mode)
@@ -662,6 +700,9 @@ def record(db, *, kind, url, text_hash, disposition, claims, venue_id, venue_key
             final_url = canonical_requested_url(final_url, testing=testing, identity_mode=identity_mode) if final_url else None
         except ValueError:
             raise CollectError('runtime_error') from None
+        if any(revocations.target_revoked(db, key, grant_scope or 'default')
+               for key in (requested_url, final_url, parent_url)):
+            return 'binding_changed', []
         authorization = validated_authorization(url, final_url, authorization, domains, testing=testing)
         if hash_version == FULL_HASH_VERSION:
             source_type = 'own_site' if authorization else 'third_party'
@@ -672,6 +713,10 @@ def record(db, *, kind, url, text_hash, disposition, claims, venue_id, venue_key
             raise CollectError('runtime_error')
     if source_type is None:
         source_type = 'own_site' if kind == 'web' else 'sns'
+    if kind == 'web' and source_type == 'own_site':
+        from .config import official_site
+        if not official_site(url) or final_url and not official_site(final_url):
+            source_type = 'third_party'
     if source_type not in ({'own_site', 'third_party'} if kind == 'web' else {'sns'}):
         raise CollectError('runtime_error')
     auth_json = json.dumps(authorization) if authorization else None
@@ -680,11 +725,23 @@ def record(db, *, kind, url, text_hash, disposition, claims, venue_id, venue_key
     reconcile_rules = rules_only and kind == 'web'
     db.execute('BEGIN IMMEDIATE')
     try:
-        existing = stored_receipt(db, kind, url, text_hash)
+        storage_scope = grant_scope or 'default'
+        existing = stored_receipt(db, kind, url, text_hash, scope=storage_scope)
         refreshing = (refresh and kind == 'web' and facts_only and not rules_only and authorization
                       and final_url == requested_url and grant_scope == 'default'
                       and hash_version == FULL_HASH_VERSION)
         if existing:
+            if kind == 'web' and grant_scope not in (None, 'default') and db.execute(
+                    "SELECT 1 FROM web_receipt_scopes WHERE receipt_id=? AND scope='default'",
+                    (existing['receipt_id'],)).fetchone() and existing['disposition'] == 'rules_only':
+                db.commit()
+                return 'binding_changed', []
+            if kind == 'web' and (revocations.blocked(db, existing, grant_scope or 'default')
+                                  or parent_url and revocations.collection_denial(parent_url)):
+                db.commit()
+                return 'binding_changed', []
+            if authorization and revocations.effective_auth(db, existing, grant_scope or 'default') == authorization:
+                binding = (venue_id, venue_key, final_url, existing['authorization_json'], hash_version)
             if refreshing and (existing['disposition'] not in ('applied', 'empty_extraction', 'rules_only')
                                or not existing['binding_current'] or existing['identity_mode'] != identity_mode
                                or existing['requested_url'] != requested_url or not db.execute(
@@ -699,7 +756,13 @@ def record(db, *, kind, url, text_hash, disposition, claims, venue_id, venue_key
                                                'authorization_json', 'hash_version')) != binding:
                 db.commit()
                 return 'binding_changed', []
-        receipt_id = existing['receipt_id'] if existing else deterministic_id('collector-receipt', kind, url, text_hash)
+        identity = ('collector-receipt', kind, url, text_hash)
+        if storage_scope != 'default':
+            identity += (storage_scope,)
+        receipt_id = existing['receipt_id'] if existing else deterministic_id(*identity)
+        if not existing and db.execute('SELECT 1 FROM receipts WHERE receipt_id=?', (receipt_id,)).fetchone():
+            # A pre-migration temporary receipt may own the historical ID.
+            receipt_id = deterministic_id(*identity, storage_scope)
         kept = {}
         for claim in claims:
             field, value, quote = claim['field'], claim['value'], claim['quote']
@@ -754,17 +817,19 @@ def record(db, *, kind, url, text_hash, disposition, claims, venue_id, venue_key
             db.execute(
                 """INSERT INTO receipts (receipt_id,source_kind,source_url,content_hash,disposition,created_at,
                    requested_url,final_url,authorization_json,hash_version,venue_id,venue_key,binding_current,
-                   identity_mode,rules_version)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   identity_mode,rules_version,storage_scope)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (receipt_id, kind, url, text_hash, stored_as, kst_now(clock).isoformat(), requested_url,
                  final_url, auth_json, hash_version, venue_id, venue_key, 1 if hash_version else None,
-                 identity_mode, rules_version if rules_complete else None))
+                 identity_mode, rules_version if rules_complete else None, storage_scope))
         if refreshing:
             db.execute('INSERT OR REPLACE INTO evidence_refresh VALUES (?,?,?)',
                        (receipt_id, seen_at, stored_as))
         if grant_scope is not None:
             from .web_grants import record_receipt_scope
-            record_receipt_scope(db, grant_scope, receipt_id, parent_url)
+            if not record_receipt_scope(db, grant_scope, receipt_id, parent_url):
+                db.rollback()
+                return 'binding_changed', []
             if existing:
                 db.execute('UPDATE receipts SET binding_current=1 WHERE receipt_id=?', (receipt_id,))
         for claim_id, claim in kept.items():
@@ -809,9 +874,14 @@ def read_claims(db, *, receipt_id=None, include_superseded=False):
             SELECT max(observed_at) FROM verified_observations WHERE claim_id=c.claim_id AND observed_at>c.seen_at)'''
         metadata += ',o.observed_at,o.locator_json AS verified_locator'
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='web_receipt_scopes'").fetchone():
-        metadata += ''',EXISTS (SELECT 1 FROM web_receipt_scopes s WHERE s.receipt_id=r.receipt_id)
+        metadata += ''',(SELECT parent_url FROM web_receipt_scopes s WHERE s.receipt_id=r.receipt_id
+                              AND s.scope='default' AND s.binding_current=1) AS parent_url,
+            EXISTS (SELECT 1 FROM web_receipt_scopes s WHERE s.receipt_id=r.receipt_id)
             AND NOT EXISTS (SELECT 1 FROM web_receipt_scopes s
-                WHERE s.receipt_id=r.receipt_id AND s.binding_current=1) AS grants_revoked'''
+                WHERE s.receipt_id=r.receipt_id AND s.binding_current=1) AS grants_revoked,
+            EXISTS (SELECT 1 FROM web_receipt_scopes s WHERE s.receipt_id=r.receipt_id)
+            AND NOT EXISTS (SELECT 1 FROM web_receipt_scopes s
+                WHERE s.receipt_id=r.receipt_id AND s.scope='default' AND s.binding_current=1) AS outside_default'''
     reconciliations = {row[1] for row in db.execute('PRAGMA table_info(claim_reconciliations)')}
     if 'reconciliation_id' in reconciliations:
         joins += _LATEST_RECONCILIATION
@@ -838,6 +908,7 @@ def read_claims(db, *, receipt_id=None, include_superseded=False):
         method, reconciliation = row.get('extraction_method'), row.get('reconciliation')
         superseded = reconciliation == 'superseded'
         confirmed = reconciliation == 'model_confirmed'
+        policy_revoked = row['source_kind'] == 'web' and revocations.blocked(db, row)
         claims.append({
             'claim_id': row['claim_id'],
             'venue_id': row['venue_id'],
@@ -858,8 +929,11 @@ def read_claims(db, *, receipt_id=None, include_superseded=False):
             'original_caption': False,
             'requested_url': row.get('requested_url'),
             'final_url': row.get('final_url'),
-            'source_authorization': json.loads(row['authorization_json']) if row.get('authorization_json') else None,
-            'binding_current': 0 if row.get('grants_revoked') else row.get('binding_current'),
+            'receipt_id': row['receipt_id'],
+            'source_authorization': revocations.effective_auth(db, row),
+            'policy_revoked': policy_revoked,
+            'outside_default': bool(row.get('outside_default')),
+            'binding_current': 0 if policy_revoked or row.get('grants_revoked') else row.get('binding_current'),
             'locator': json.loads(row.get('verified_locator') or row.get('locator_json') or 'null'),
             'receipt_disposition': row['receipt_disposition'],
             'extraction_method': method,
@@ -917,7 +991,8 @@ def connect_snapshot(path):
     if path.is_symlink() or not path.is_file() and path.exists():
         raise CollectError('state_corrupt')
     image = _readonly_image(path)
-    db = sqlite3.connect(':memory:')
+    db = sqlite3.connect(':memory:', factory=ClaimConnection)
+    db.audit_dir = path.parent.parent / 'active' if path.name == 'collector.sqlite3' else path.parent
     try:
         db.deserialize(image)
         db.row_factory = sqlite3.Row
@@ -1049,6 +1124,9 @@ def persist_candidates(db, candidates, *, at):
             WHERE {differs}''', params)
         changed += result.rowcount
         if result.rowcount:
+            from .source_metrics import count
+            count('promotion', invalid=any(revocations.revoked(db, 'claim', cid)
+                                           for cid in item['current_supporting_claim_ids']))
             item.setdefault('created_at', at)
             item['changed_at'] = at
         for claim_id in item['supporting_claim_ids']:
@@ -1110,15 +1188,16 @@ def expire_reconfirm(db, now):
 
 
 def reconfirm_candidates(db, scope, now):
-    return db.execute(_RECONFIRM_ROWS + """
+    rows = db.execute(_RECONFIRM_ROWS + """
         AND x.disposition IS NOT 'model_confirmed' AND (a.outcome IS NOT 'reserved' OR a.lease_until<=?)
         AND (a.retry_at IS NULL OR a.retry_at<=?)""", (scope, FULL_HASH_VERSION, now.isoformat(), now.isoformat()))
+    return (r for r in rows if not revocations.blocked(db, r, scope))
 
 
 def _current_attempt(db, claim):
     current = db.execute(_RECONFIRM_ROWS + ' AND c.claim_id=?',
                          (claim['scope'], FULL_HASH_VERSION, claim['claim_id'])).fetchone()
-    if current and all(current[k] == claim[k] for k in (
+    if current and not revocations.blocked(db, current, claim['scope']) and all(current[k] == claim[k] for k in (
             'receipt_id', 'requested_url', 'source_url', 'final_url', 'authorization_json',
             'parent_url', 'identity_mode', 'venue_id', 'venue_key', 'content_hash', 'value_json', 'field',
             'locator_json', 'quote', 'rules_input_hash', 'rules_version', 'source_type')):

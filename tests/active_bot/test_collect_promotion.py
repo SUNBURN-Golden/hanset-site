@@ -123,8 +123,8 @@ def test_official_web_required(setup, urls, expected):
 @pytest.mark.parametrize('kind', ['single', 'shared_host', 'mirror', 'same_origin', 'independent'])
 def test_review_only_web_approvals_require_independent_agreement(setup, kind):
     settings, clock = setup
-    first = 'https://blog.naver.com/seed-spa-a'
-    second = 'https://blog.naver.com/box-b' if kind == 'shared_host' else 'https://runport.example.test/hours'
+    first = 'https://blog.review.test/seed-spa-a'
+    second = 'https://blog.review.test/box-b' if kind == 'shared_host' else 'https://runport.example.test/hours'
     urls = [first] if kind == 'single' else [first, second]
     for url in urls:
         add(settings, url, source_type='third_party', text_hash='same-document' if kind == 'mirror' else None)
@@ -373,11 +373,11 @@ def test_report_and_dry_run_preserve_database_bytes_and_permissions(setup):
 
 def test_known_domain_boundary_validation_and_attested_unknown_suffix(setup):
     settings, _clock = setup
-    bad = policy(settings, approval('https://news.alpha.co.kr/hours', registrable_domain='news.alpha.co.kr'))
+    bad = policy(settings, approval('https://spa.alpha.co.kr/hours', registrable_domain='spa.alpha.co.kr'))
     with pytest.raises(CollectError):
         load_policy(bad)
-    good = policy(settings, approval('https://news.alpha.co.kr/hours', registrable_domain='alpha.co.kr'),
-                  approval('https://news.beta.co.nz/hours', registrable_domain='beta.co.nz'))
+    good = policy(settings, approval('https://spa.alpha.co.kr/hours', registrable_domain='alpha.co.kr'),
+                  approval('https://spa.beta.co.nz/hours', registrable_domain='beta.co.nz'))
     assert len(load_policy(good)['approvals']) == 2
 
 
@@ -479,6 +479,8 @@ def test_guarded_final_domain_official_qualification_and_rebinding(setup, monkey
     enable_qwen(monkeypatch)
     settings.data_dir.mkdir()
     target = settings.data_dir / 'web_targets.json'
+    from hanset_active.db import connect as active_connect
+    active_connect(settings.active_dir / 'active.sqlite3').close()
     final = 'https://hours.alpha.test/visit'
     entry = {'venue_id': 'sample', 'venue_key': 'sample', 'name': 'Seed Spa A', 'official_urls': [A]}
     target.write_text(json.dumps({'schema_version': 1, 'targets': [entry]}))
@@ -487,7 +489,7 @@ def test_guarded_final_domain_official_qualification_and_rebinding(setup, monkey
                         lambda self, url, **kwargs: FetchResult(final, 'ok', status=200,
                                                                 content=body, content_type='text/html'))
     model = WebModel(lambda items, _: _hours_answer(items))
-    collected = run_web(settings, targets_path=target, clock=clock, qwen_session=model, testing=True)
+    collected = run_web(settings, clock=clock, qwen_session=model, testing=True)
     assert collected['collected']
     path = policy(settings, approval(A))
     dry = run_promote(settings, policy_path=path, dry_run=True, clock=clock)
@@ -507,7 +509,7 @@ def test_guarded_final_domain_official_qualification_and_rebinding(setup, monkey
     if not same_content:
         body = body.replace(b'06:00-19:00', b'06:00-20:00')
     clock.sleep(86400)
-    collected = run_web(settings, targets_path=target, clock=clock, qwen_session=model, testing=True)
+    collected = run_web(settings, clock=clock, qwen_session=model, testing=True)
     assert collected['counts']['unchanged' if same_content else 'committed'] == 1
     assert len(model.calls) == (1 if same_content else 2)
     held = run_promote(settings, policy_path=path, clock=clock)
@@ -615,7 +617,8 @@ def test_web_checks_current_official_binding_without_relabeling_or_using_adhoc_t
                venue_key='sample', seen_at=SEEN, claims=[{'field': 'hours', 'value': HOURS,
                                                          'quote': 'Sample evidence', 'rule_id': 'sample.v1'}],
                source_type='own_site', requested_url=A, final_url=A, domains=target['domains'],
-               authorization=source_authorization(target, A, testing=True), testing=True)
+               authorization=source_authorization(target, A, testing=True), testing=True,
+               hash_version='full-nfkc-1', grant_scope='default')
     missing = run_backfill(settings, clock=clock, testing=True)
     assert missing['warning'] == 'promotion_policy_absent'
     assert missing['new_candidates'] == missing['facts_total'] == 0
@@ -643,7 +646,13 @@ def test_web_checks_current_official_binding_without_relabeling_or_using_adhoc_t
     assert run_web(settings, clock=clock, testing=True)['promotion'] == {'reason': 'ok', 'changed_candidates': 1}
     after = persisted(settings)
     assert after['fact_candidates'][0][9] == 'evidence_hold'
-    assert after['claims'] == before['claims'] and after['receipts'] == before['receipts']
+    assert after['claims'] == before['claims']
+    # With an actual default scope, inventory retirement must clear the
+    # binding bit while preserving every other historical receipt column.
+    with closing(connect(settings.data_dir)) as db:
+        bit = next(r[0] for r in db.execute('PRAGMA table_info(receipts)') if r[1] == 'binding_current')
+    original, = before['receipts']
+    assert original[bit] == 1 and after['receipts'] == [(*original[:bit], 0, *original[bit+1:])]
     assert after['fact_candidate_claims'] == before['fact_candidate_claims']
 
 

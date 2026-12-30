@@ -66,7 +66,7 @@ def test_directory_detail_evidence_and_official_trial(bot,server):
     assert json.loads(venue['domains'])==['silver.example']
     rows=bot.db.execute('SELECT * FROM observations').fetchall()
     assert {'name','website','address','price_day_pass','hours'}<={r['field'] for r in rows}
-    assert all(r['source_type']=='official_directory' and r['label_status']=='fact' for r in rows)
+    assert all(r['source_type']=='official_directory' and r['label_status']=='source_claim' for r in rows)
     assert bot.db.execute("SELECT kind FROM tasks WHERE url=?",(official,)).fetchone()[0]=='trial'
     assert bot.db.execute("SELECT count(*) FROM venue_links WHERE kind='sns'").fetchone()[0]==1
     assert bot.db.execute("SELECT count(*) FROM venue_links WHERE kind='excluded_link'").fetchone()[0]==0

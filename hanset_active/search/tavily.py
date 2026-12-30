@@ -17,6 +17,7 @@ from ..util.pii import strip_pii
 from ..fetcher import USER_AGENT
 from ..locks import host_lock, hostname
 from ..util.timeutil import kst_now
+from ..util.source_policy import search_denied
 from ..util.urls import canonicalize, is_collect_denied, is_denied, is_excluded, literal_private
 
 _KEY_PATH = Path('/workspace/.secrets/tavily_key')
@@ -88,7 +89,7 @@ def credential_status():
 
 def query_status(query, *, public_source=False):
     """Validate broad input without touching credentials or persistent state."""
-    if (not isinstance(query, str) or not query.strip() or len(query) > MAX_QUERY
+    if (search_denied(query) or not isinstance(query, str) or not query.strip() or len(query) > MAX_QUERY
             or any(not c.isprintable() for c in query) or (not public_source and is_excluded(_decoded(query)))
             or strip_pii(_decoded(query)) != _decoded(query) or _CREDENTIAL_URL.search(_decoded(query))):
         return 'tavily_invalid_query'
@@ -158,7 +159,7 @@ def _lead(row, target, secret, *, public_source=False):
             return None
         url = canonicalize(raw, preserve_path=public_source)
         candidate_text = [row.get(key, '') for key in ('title', 'content')]
-        if literal_private(url) or (not public_source and is_excluded(decoded, *(v for v in candidate_text if isinstance(v, str)))):
+        if is_collect_denied(raw) or literal_private(url) or (not public_source and is_excluded(decoded, *(v for v in candidate_text if isinstance(v, str)))):
             return None
         handle = None
         if target == 'instagram_handle':
@@ -194,6 +195,10 @@ def _retry_after(value, clock):
 
 def _request(query, target, credential, reservation, *, clock=None, transport=None,
              dispatch_guard=None, on_dispatch=None, public_source=False):
+    from ..collect.source_metrics import count
+    if target == 'instagram_handle' or search_denied(query) or is_collect_denied(ENDPOINT):
+        count('denied')
+        return 'tavily_venue_excluded', (), 0, None
     session = None
     response = None
     try:
@@ -216,6 +221,7 @@ def _request(query, target, credential, reservation, *, clock=None, transport=No
                 on_dispatch()
             except Exception:
                 return 'tavily_budget_unavailable', (), 0, None
+        count('search', ENDPOINT, invalid=search_denied(query))
         response = transport(
             ENDPOINT,
             headers={'Authorization': 'Bearer ' + credential.value, 'User-Agent': USER_AGENT},
@@ -278,6 +284,8 @@ def _request(query, target, credential, reservation, *, clock=None, transport=No
 
 def _search(query, target, *, clock=None, transport=None, dispatch_guard=None, on_dispatch=None, public_source=False, host_dir=None):
     """Internal: callers validate a known venue or a bounded discovery query."""
+    if target == 'instagram_handle' or search_denied(query) or is_collect_denied(ENDPOINT):
+        return SearchOutcome('skipped', 'tavily_invalid_query')
     if not _allowed(dispatch_guard):
         return SearchOutcome('skipped', 'tavily_run_limit')
     credential = _load_credential()

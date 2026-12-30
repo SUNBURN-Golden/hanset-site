@@ -9,16 +9,18 @@ from urllib.parse import urlsplit, urljoin, unquote
 from bs4 import BeautifulSoup
 from . import evaluator, gaps, labeling, venues
 from .collect.safety import evidence_rejection
-from .collect.config import official_site
-from .crawl_policy import is_korean_news, is_naver
+from .util.followups import portal_domains
 from .db import deterministic_id
 from .fetcher import FetchResult
-from .discover import Discovery, directories, links, mentions
+from .util.documents import classify
+from .util.urls import is_collect_denied, task_denial
+from .discover import Discovery, directories, links, listings, mentions
 from .discover.search import (Tavily, Nominatim, Wikipedia, Brave, DDGHtml,
                               DiscoveryDeferred, provider_retry_at)
 from .search.tavily import ENDPOINT as TAVILY_ENDPOINT
 from .extract import html, pdf, ocr, feed, sitemap, browser, fields
-from .extract.validation import active_validation
+from .extract.validation import (active_validation, eligible_host, entities, generic_route,
+                                 ownership, page_identity, page_matcher, with_aliases)
 from .scheduler import enqueue
 from .util.hashing import content_hash
 from .util.pii import strip_pii
@@ -58,12 +60,13 @@ class Executor:
         self.task = None
         self.facts_only = getattr(fetcher, 'facts_only', False) is True
         self.documents = {}
-        query = 'SELECT structured FROM extractions'
+        from .source_revocations import denied
+        query = 'SELECT structured,url,canonical_url,parent_url FROM extractions JOIN raw_documents USING(raw_id)'
         if self.facts_only:
             query += ' JOIN active_evidence_ready USING(raw_id)'
         for row in self.db.execute(query):
             saved = json.loads(row[0] or '{}').get('_active_page')
-            if saved:
+            if saved and not denied(self.db, saved.get('url'), *row[1:]):
                 self.documents[saved['url']] = saved
         self.heartbeat = lambda: None
         self.context = Discovery(fetcher, getter=self.get, budget=max_requests,
@@ -120,6 +123,9 @@ class Executor:
 
     def get(self, url, *, kind='body', **kwargs):
         task = self.task or {}
+        from .source_revocations import denied
+        if denied(self.db, url) or task_denial(self.db, task):
+            return FetchResult('', 'denied', reason='source_policy')
         checkpoint_id = deterministic_id('fetched',task.get('task_id'),url)
         saved = self.db.execute('SELECT cursor FROM run_checkpoints WHERE checkpoint_id=?',(checkpoint_id,)).fetchone() if task.get('task_id') else None
         if saved:
@@ -127,6 +133,8 @@ class Executor:
             if raw:
                 identity_url = raw['canonical_url']
                 effective_url = raw['url'] or identity_url
+                if denied(self.db, identity_url, effective_url, raw['parent_url']):
+                    return FetchResult('', 'denied', reason='source_policy')
                 if (self.facts_only and (effective_url in self.documents or identity_url in self.documents)
                         and task.get('kind') not in ('search', 'directory')
                         and self.db.execute('SELECT 1 FROM active_evidence_ready WHERE raw_id=?', (saved[0],)).fetchone()):
@@ -172,8 +180,38 @@ class Executor:
         if canonical: document['canonical_url'] = urljoin(url,canonical['href'])
         return document
 
+    def _directory_link(self, venue, page, detail):
+        # Generic aggregators have no trusted adapter. Only follow a unique
+        # labelled official link on an already attributed detail page.
+        if detail:
+            website = detail['website']
+            via = 'directory:' + detail['directory_id']
+        else:
+            targets = {link['url'] for link in page.get('links', ())
+                       if link['kind'] == 'external' and not link.get('navigation')
+                       and re.fullmatch(r'(?:official )?(?:website|homepage)|(?:공식\s*)?홈페이지',
+                                        link['text'], re.I)}
+            if len(targets) != 1:
+                return
+            website = targets.pop()
+            via = 'directory:detail'
+        if (not website or not eligible_host(website, self.context.profile)
+                or registrable_domain(website) in listings.known(self.db) | {registrable_domain(page['url'])}):
+            return
+        trial = self.context.candidate(website, text=venue['name'], via=via,
+                                       parent_url=page['url'], low_prior=True)
+        if trial:
+            with self.db:
+                self.db.execute('UPDATE tasks SET venue_id=? WHERE task_id=?', (venue['venue_id'], trial))
+
     def process(self, result):
+        if (task_denial(self.db, self.task) or any(u and is_collect_denied(u)
+                                                for u in (result.url, result.identity_url))):
+            return
         doc = self._extract(result)
+        verdict = classify(doc, result.url)
+        if verdict['reason']:
+            return
         text = strip_pii(doc.get('text', ''))
         if not self.facts_only and is_excluded(result.url, text, json.dumps(doc, ensure_ascii=False)):
             return
@@ -182,7 +220,8 @@ class Executor:
         identity_url = result.identity_url or result.url
         domain = registrable_domain(result.url)
         now = kst_now(self.clock).isoformat()
-        source_id = deterministic_id(domain)
+        source = self.db.execute('SELECT * FROM sources WHERE domain=?', (domain,)).fetchone()
+        source_id = source['source_id'] if source else deterministic_id(domain)
         raw_hash = result.content_hash or content_hash(result.content, result.content_type)
         if self.facts_only:
             # Keep legacy captures and observation IDs intact.
@@ -218,37 +257,82 @@ class Executor:
         if self.fetcher.settings.testing:
             delay = float(os.environ.get('HANSET_ACTIVE_TEST_EXECUTOR_SLEEP', '0'))
             if delay: time.sleep(min(delay, 60))
-        directory_detail = directories.detail(result.content,result.url,self.context.profile) if doc['extractor'] in ('html','browser') else None
+        profile = self.context.profile
+        listing = (listings.excluded(self.db, domain)
+                   or listings.observe(self.db, result.url, doc, self.clock, profile=profile))
+        aggregator = (listing or evaluator.is_aggregator(result.url, profile)
+                      or bool(source and source['source_type'] == 'aggregator'))
+        directory = (aggregator or domain in portal_domains(profile)
+                     or bool(source and source['source_type'] == 'official_directory'))
+        subjects = {e['name'] for e in entities(doc)}
+        scoped = (verdict['document_kind'] not in ('event', 'listing') and doc['extractor'] not in ('sitemap', 'feed')
+                  and not generic_route(result.url) and len(subjects) <= 1)
+        directory_detail = None
+        if scoped and doc['extractor'] in ('html', 'browser') and not re.search(
+                r'/[A-Z]{2}N\d+/?$', urlsplit(result.url).path):
+            directory_detail = directories.detail(result.content, result.url, profile)
+        if directory_detail:
+            website = directory_detail['website']
+            if website and (not eligible_host(website, profile) or registrable_domain(website) in listings.known(self.db)):
+                directory_detail['website'] = ''
+            if (not page_identity(doc, result.url, directory_detail)
+                    or re.search(r'\b(?:directory|listings?|search results)\b', directory_detail['name'], re.I)):
+                directory_detail = None
         rejected_directory = bool(directory_detail and directory_detail['low_prior'] and
-            evaluator.evaluate(result.url,[doc],venue_name=directory_detail['name'],profile=self.context.profile)['decision']!='registered')
+            evaluator.evaluate(result.url,[doc],venue_name=directory_detail['name'],profile=profile)['decision']!='registered')
         directory_venue = None
-        if directory_detail and re.search(r'/[A-Z]{2}N\d+/?$',urlsplit(result.url).path):
-            directory_detail = None  # editorial article (…N<id>), not a venue page (…P<id>)
         if self.facts_only and directory_detail and any(
                 evidence_rejection(directory_detail.get(key) or '') for key in ('name', 'website', 'address')):
             directory_detail = None
+        if directory_detail and task.get('venue_id'):
+            target = self.db.execute('SELECT * FROM venues WHERE venue_id=?', (task['venue_id'],)).fetchone()
+            if not target or not page_identity(doc, result.url, with_aliases(self.db, target)):
+                directory_detail = None
         if directory_detail and directory_detail['name'] and not rejected_directory:
             directory_venue = venues.upsert_venue(self.db,directory_detail['name'],website=directory_detail['website'],
                 discovered_via='directory:'+directory_detail['directory_id'],clock=self.clock,
                 context=(directory_detail.get('category','') or '')+' '+doc.get('title','')+' '+unquote(urlsplit(result.url).path))
             page['directory_address']=directory_detail['address']
-            if directory_detail['website'] and directory_venue:
-                trial=self.context.candidate(directory_detail['website'],text=directory_detail['name'],via='directory:'+directory_detail['directory_id'],parent_url=result.url,low_prior=True)
-                if trial:
-                    with self.db: self.db.execute('UPDATE tasks SET venue_id=? WHERE task_id=?',(directory_venue,trial))
-        venue = self.db.execute('SELECT * FROM venues WHERE venue_id=?', (directory_venue or task.get('venue_id'),)).fetchone()
-        if venue is None:
-            venue = next((v for v in self.db.execute('SELECT * FROM venues') if domain in json.loads(v['domains'] or '[]')), None)
+        explicit = task.get('venue_id') or directory_venue
+        matches = []
+        owners = []
+        if scoped:
+            matches_page = page_matcher(doc, result.url)
+            aliases = {}
+            for vid, alias in self.db.execute('SELECT venue_id,alias FROM venue_aliases'):
+                aliases.setdefault(vid, []).append(alias)
+            for row in self.db.execute('SELECT * FROM venues'):
+                candidate = dict(row, aliases=aliases.get(row['venue_id'], ()))
+                if matches_page(candidate):
+                    matches.append(candidate)
+                    if len(matches) > 1:
+                        break
+                elif (page['attachment'] and not directory and not matches and len(owners) < 2
+                      and ownership(result.url, candidate, profile=profile)):
+                    owners.append(candidate)
+        # A nameless price sheet may inherit one verified host owner. Never
+        # let a task hint resolve ambiguity or override a named subject.
+        owned_attachment = not matches and len(owners) == 1
+        if owned_attachment:
+            matches = owners
+        venue = matches[0] if len(matches) == 1 else None
+        if explicit and venue and venue['venue_id'] != explicit:
+            venue = None
+        if directory and venue and not page['attachment'] and not rejected_directory:
+            self._directory_link(venue, page, directory_detail)
         name = venue['name'] if venue else ''
-        if not name:
-            entities = [m['name'] for m in doc.get('mentions',[]) if m.get('kind') in ('LocalBusiness','HealthClub','SportsActivityLocation','Hotel','DaySpa')]
-            if entities: name = entities[0]
-            elif page_type != 'directory_listing' and re.search(r'sauna|spa|사우나|찜질방|CrossFit|HYROX', doc.get('title',''), re.I):
-                name = doc['title'].split('|')[0].strip()
-        source = self.db.execute('SELECT * FROM sources WHERE domain=?', (domain,)).fetchone()
-        if not source or source['state'] not in ('registered','deprioritized','inaccessible') or (name and source['state']=='deprioritized' and source['reason']=='rule_scores'):
-            old_texts = [] if self.facts_only else [(r['domain'], Path(r['blob_path']).read_text(errors='replace')) for r in self.db.execute('SELECT domain,blob_path FROM raw_documents WHERE domain<>?',(domain,)) if r['blob_path'] and Path(r['blob_path']).is_file()]
-            scores = evaluator.evaluate(result.url,[doc],venue_name=name,existing_texts=old_texts, profile=self.context.profile,
+        if (scoped and not matches and not explicit and not directory and not page['attachment']
+                and page_type != 'directory_listing' and eligible_host(result.url, profile)
+                and not self.db.execute('SELECT 1 FROM venues WHERE domains LIKE ?', ('%"' + domain + '"%',)).fetchone()):
+            proposed = next(iter(subjects), doc.get('title', '').split('|')[0].strip())
+            if (subjects or re.search(r'sauna|spa|사우나|찜질방|CrossFit|HYROX', proposed, re.I)) and ownership(
+                    result.url, {'name': proposed}, profile=profile):
+                name = proposed
+        if (not source or source['state'] not in ('registered','deprioritized','inaccessible')
+                or (aggregator and source['state'] == 'registered')
+                or (name and source['state']=='deprioritized' and source['reason']=='rule_scores')):
+            old_texts = [] if self.facts_only or directory else [(r['domain'], Path(r['blob_path']).read_text(errors='replace')) for r in self.db.execute('SELECT domain,blob_path FROM raw_documents WHERE domain<>?',(domain,)) if r['blob_path'] and Path(r['blob_path']).is_file()]
+            scores = evaluator.evaluate(result.url,[doc],venue_name=name,venue=venue,listing=aggregator,existing_texts=old_texts, profile=profile,
                 seed_domains=[r[0] for r in self.db.execute('SELECT domain FROM seed_domains')])
             with self.db:
                 self.db.execute('INSERT INTO sources(source_id,domain,url,state,reason,quality,first_seen_at,last_seen_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(domain) DO UPDATE SET state=excluded.state,reason=excluded.reason,quality=excluded.quality,last_seen_at=excluded.last_seen_at',
@@ -258,24 +342,27 @@ class Executor:
             source = self.db.execute('SELECT * FROM sources WHERE domain=?',(domain,)).fetchone()
         if rejected_directory:
             return None if self.facts_only else raw_id
-        if name and venue is None and not directory_detail and (not self.facts_only or not evidence_rejection(name)):
+        if (name and venue is None and not directory_detail and source['reason'] != 'copy'
+                and evaluator.evaluate(result.url, [doc], venue_name=name, profile=profile)['original']
+                and (not self.facts_only or not evidence_rejection(name))):
             vid = venues.upsert_venue(self.db,name,website=result.url,discovered_via=task.get('discovered_via',''),clock=self.clock,context=doc.get('title',''))
-            venue = self.db.execute('SELECT * FROM venues WHERE venue_id=?',(vid,)).fetchone() if vid else None
-        # Registered relevance alone does not prove a page is an original source.
-        original = evaluator.evaluate(result.url,[doc],venue_name=name,profile=self.context.profile)['original']
-        own_site_eligible = not (is_korean_news(result.url) or is_naver(result.url))
-        if original and own_site_eligible and not directory_detail:
-            with self.db: self.db.execute("UPDATE sources SET source_type='own_site' WHERE source_id=?",(source_id,))
-        source_type = 'aggregator' if evaluator.is_aggregator(result.url,self.context.profile) else 'own_site' if own_site_eligible and venue and (original or source['source_type']=='own_site') else 'third_party'
-        if directory_detail and own_site_eligible: source_type = 'official_directory'
-        if own_site_eligible and venue and doc['extractor'] in ('pdf','ocr') and domain in json.loads(venue['domains'] or '[]'):
-            source_type = 'attachment'
-        if self.facts_only and not (
-                source_type == 'own_site' and original and venue and official_site(result.url)
-                and domain == registrable_domain(venue['website'] or '')):
-            source_type = 'third_party'
+            if vid:
+                venue = with_aliases(self.db, self.db.execute(
+                    'SELECT * FROM venues WHERE venue_id=?', (vid,)).fetchone())
+        original = venue and not directory and source['reason'] != 'copy' and evaluator.evaluate(
+            result.url, [doc], venue_name=name, venue=venue, profile=profile)['original']
+        source_type = ('attachment' if page['attachment'] else
+                       'official_directory' if directory_detail else
+                       'aggregator' if directory else 'own_site' if original else 'third_party')
+        if directory or source_type == 'own_site':
+            classification = 'aggregator' if directory and page['attachment'] else source_type
+            if classification == 'own_site':
+                from .collect.source_metrics import count
+                count('own_site', result.url, invalid=directory)
+            with self.db:
+                self.db.execute('UPDATE sources SET source_type=? WHERE domain=?', (classification, domain))
         labeling.store_labels(self.db,raw_id,eid,labeling.labels(text,source_type=source_type,content_type=result.content_type,
-            hosted_on_own_domain=source_type=='attachment',ocr_confidence=doc.get('mean_confidence')),self.clock)
+            ocr_confidence=doc.get('mean_confidence')),self.clock)
         evidence = fields.extract_document(doc)
         if directory_detail:
             for field in ('name','address','website'):
@@ -285,13 +372,20 @@ class Executor:
                         rule_id='directory.'+field+'.v1',extractor_version='1.0.0',ambiguous=False))
         if venue:
             for item in evidence:
+                validation = active_validation(item, doc, result.url, result.content_type, venue,
+                                               owned_attachment=owned_attachment, profile=profile)
+                if validation['reason'] in ('roundup_other_section', 'off_topic_page'):
+                    continue
                 if self.facts_only:
-                    item = self.validate_observation(item, doc, result, venue)
+                    item = self.validate_observation(item, validation)
                     if item is None:
                         continue
+                elif validation['reason']:
+                    item = dict(item, ambiguous=True)
                 oid = labeling.store_observation(self.db,venue['venue_key'],item,source_url=result.url,source_type=source_type,
                     raw_id=raw_id,extraction_id=eid,clock=self.clock,own_domain=venue['website'])
-                venues.apply_observation(self.db,venue['venue_id'],oid,clock=self.clock)
+                if source_type == 'own_site' and not item.get('ambiguous'):
+                    venues.apply_observation(self.db,venue['venue_id'],oid,clock=self.clock,profile=profile)
             gaps.ensure_gaps(self.db,venue['venue_id'],clock=self.clock)
             if directory_detail:
                 from .discover.reverse import followups
@@ -301,7 +395,7 @@ class Executor:
                             gaps.record_attempt(self.db,gap['gap_id'],strategy,task_id=tid,url=tid,state='pending',clock=self.clock)
         if doc['extractor'] in ('html','browser'):
             self.check_structure(source_id,urlsplit(identity_url).path or '/',raw_id,result.content,{e['field'] for e in evidence},page)
-        state = source['state']
+        state = 'deprioritized' if directory else source['state']
         if state == 'registered' and not directory_detail:
             links.discover(self.context,doc,parent_url=result.url,venue_id=venue['venue_id'] if venue else None,depth=task.get('depth',0),source_state=state)
             mentions.discover(self.context,doc,parent_url=result.url,depth=task.get('depth',0))
@@ -312,6 +406,7 @@ class Executor:
                 if target: self.context.candidate(urljoin(result.url,target),text=str(item),via=doc['extractor'],parent_url=result.url,low_prior=True)
         elif venue:
             links.discover(self.context,doc,parent_url=result.url,venue_id=venue['venue_id'],source_state='deprioritized' if directory_detail else state)
+        page['venue_id'] = venue['venue_id'] if venue else None
         stored = self.checkpoint_page(page) if self.facts_only else page
         self.documents[result.url] = stored
         with self.db:
@@ -329,10 +424,9 @@ class Executor:
                                 (raw_id, kst_now(self.clock).isoformat()))
         return raw_id
 
-    def validate_observation(self, item, doc, result, venue):
+    def validate_observation(self, item, validation):
         if evidence_rejection(json.dumps(item['value'], ensure_ascii=False)) or evidence_rejection(item['quote']):
             return None
-        validation = active_validation(item, doc, result.url, result.content_type, venue)
         return {**item, 'quote': '', 'ambiguous': item['ambiguous'] or bool(validation['reason']),
                 'locator': {'validation': validation}}
 
@@ -340,7 +434,7 @@ class Executor:
         from .config import load_profile
 
         checkpoint = {key: page[key] for key in ('url', 'outcome', 'unavailable', 'attachment', 'counterpart',
-                                                 'needs_extractor_review') if key in page}
+                                                 'needs_extractor_review', 'venue_id') if key in page}
         text = page.get('text', '')
         checkpoint['facts_only'] = True
         checkpoint['field_mentions'], checkpoint['field_cues'] = [], []
@@ -383,16 +477,21 @@ class Executor:
     def update_gaps(self, venue_id, *, terminal=False):
         venue = self.db.execute('SELECT domains FROM venues WHERE venue_id=?',(venue_id,)).fetchone()
         domains = json.loads(venue[0] or '[]')
-        pages = [p for p in self.documents.values() if registrable_domain(p['url']) in domains]
+        excluded = portal_domains(self.context.profile) | listings.known(self.db)
+        allowed = set(domains) - excluded
+        pages = [p for p in self.documents.values() if registrable_domain(p['url']) in allowed
+                 and p.get('venue_id') == venue_id]
         for gap in self.db.execute('SELECT * FROM gaps WHERE venue_id=?',(venue_id,)).fetchall():
             for _ in range(6):
-                if gaps.resolve(self.db,gap['gap_id'],pages,clock=self.clock) != 'open': break
+                if gaps.resolve(self.db,gap['gap_id'],pages,clock=self.clock,profile=self.context.profile) != 'open': break
                 new = gaps.advance(self.db,gap['gap_id'],pages,clock=self.clock)
                 if new: break
             exhausted = terminal or self.db.execute("SELECT count(DISTINCT strategy) FROM gap_attempts WHERE gap_id=? AND state!='pending'",(gap['gap_id'],)).fetchone()[0] == 6
-            gaps.resolve(self.db,gap['gap_id'],pages,exhausted=exhausted,clock=self.clock)
+            gaps.resolve(self.db,gap['gap_id'],pages,exhausted=exhausted,clock=self.clock,profile=self.context.profile)
 
     def execute(self, task):
+        if task_denial(self.db, task):
+            raise TaskFailure('denied', terminal=True)
         self.task = dict(task)
         self.context.task_id=task['task_id']
         payload = json.loads(task.get('payload') or '{}')

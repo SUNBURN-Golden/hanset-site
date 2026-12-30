@@ -14,7 +14,7 @@ def extract(html: str | bytes, url: str = '') -> dict:
     for node in soup.select('script[type="application/ld+json"]'):
         try:
             structured.append(json.loads(node.string or node.get_text()))
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             pass
     title = soup.title.get_text(' ',strip=True) if soup.title else ''
     links=[]
@@ -46,6 +46,7 @@ def extract(html: str | bytes, url: str = '') -> dict:
         elif 'sitemap' in href.lower():
             kind='sitemap'
         links.append(dict(url=strip_pii(href),kind=kind,text=anchor,hreflang=a.get('hreflang')))
+        if a.find_parent(['nav','header','footer','template']): links[-1]['navigation'] = True
     ugc = re.compile(r'tripadvisor|review|comment|reply|trip-lst|guestbook', re.I)
     for node in list(soup.find_all(True)):
         if node.attrs is not None and ugc.search(' '.join(node.get('class', [])) + ' ' + (node.get('id') or '')):
@@ -55,7 +56,8 @@ def extract(html: str | bytes, url: str = '') -> dict:
     for node in soup.select('script,style,nav,footer,header,noscript,template'):
         node.decompose()
     main = soup.select_one('main,article,[role="main"]') or soup.body or soup
+    primary = main.find('h1')
     text = main.get_text('\n',strip=True)
     dates = re.findall(r'\b\d{4}[-./]\d{1,2}[-./]\d{1,2}\b|\d{4}년\s*\d{1,2}월\s*\d{1,2}일',text)
     amounts = re.findall(r'(?:₩\s*[\d,]+|[\d,]+\s*(?:원|KRW)|[\d만천]+원)',text,re.I)
-    return dict(extractor=NAME,extractor_version=VERSION,title=title,text=text,structured={'jsonld':structured,'tables':tables,'headings':headings},mentions=[{'name':o['name'],'kind':o.get('@type','entity')} for item in structured for o in (item if isinstance(item,list) else [item]) if isinstance(o,dict) and 'name' in o],links=links,dates=dates,amounts=amounts,lang='ko' if re.search('[가-힣]',text) else 'en')
+    return dict(extractor=NAME,extractor_version=VERSION,title=title,text=text,structured={'jsonld':structured,'tables':tables,'headings':headings,'primary':primary.get_text(' ',strip=True) if primary else ''},mentions=[{'name':o['name'],'kind':o.get('@type','entity')} for item in structured for o in (item if isinstance(item,list) else [item]) if isinstance(o,dict) and 'name' in o],links=links,dates=dates,amounts=amounts,lang='ko' if re.search('[가-힣]',text) else 'en')

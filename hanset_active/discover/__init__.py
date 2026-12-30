@@ -8,7 +8,7 @@ from collections import Counter
 from ..config import load_profile
 from ..db import deterministic_id
 from ..scheduler import enqueue
-from ..util.urls import canonicalize, is_denied, is_excluded, registrable_domain
+from ..util.urls import canonicalize, is_collect_denied, is_excluded, registrable_domain
 from ..venues import upsert_venue
 from ..util.timeutil import kst_now
 
@@ -43,6 +43,8 @@ class Discovery:
         region_match=any(w.casefold() in text for r in self.profile['regions'] for w in r['aliases'])
         return min(1,.6*type_match+.4*region_match)
     def get(self,url, *, kind='body', **kwargs):
+        if is_collect_denied(url) or kwargs.get('parent_url') and is_collect_denied(kwargs['parent_url']):
+            return None
         try: url=canonicalize(url)
         except ValueError: return None
         domain=registrable_domain(url)
@@ -51,6 +53,8 @@ class Discovery:
         return self.getter(url,kind=kind,**kwargs)
     def candidate(self,url, *, text='', name='', city='', region='', website='', depth=0, via='search', parent_url=None, parent_task_id=None, low_prior=False, domain_limit=None):
         public = getattr(self.fetcher, 'facts_only', False)
+        if any(u and is_collect_denied(u) for u in (url, website, parent_url)):
+            return None
         if depth>2 or depth<0 or (not public and is_excluded(url,text,name,website)): return None
         try: url=canonicalize(url)
         except ValueError: return None
@@ -59,8 +63,15 @@ class Discovery:
             from ..collect.safety import evidence_rejection
             if any(evidence_rejection(value) for value in (url, name, website, parent_url or '')):
                 return None
-        if (is_denied(url) if not self.fetcher.public_scope else self.fetcher._reason_denied(url)) or url in self.seen or (not low_prior and self.relevance(text+' '+name+' '+url)<self.threshold): return None
+        if (is_collect_denied(url) if not self.fetcher.public_scope else self.fetcher._reason_denied(url)) or url in self.seen or (not low_prior and self.relevance(text+' '+name+' '+url)<self.threshold): return None
+        from ..util.urls import task_denial
+        parent_task_id = parent_task_id or self.task_id
+        if parent_task_id and task_denial(self.db, {'parent_task_id': parent_task_id}):
+            return None
         if not self.fetcher.register_candidate(url): return None
+        if parent_url or parent_task_id:
+            from ..collect.source_metrics import count
+            count('children', url, parent_url)
         self.seen.add(url)
         self.candidate_counts[registrable_domain(url)]+=1
         task=self.db.execute('SELECT task_id FROM tasks WHERE dedupe_key=?',(url,)).fetchone()[0]
@@ -78,4 +89,4 @@ class Discovery:
             from ..collect.safety import evidence_rejection
             if evidence_rejection(name + ' ' + region):
                 return None
-        return enqueue(self.db,kind='search',payload={'query':f'"{name}" {type_term} {region}'},depth=depth,discovered_via=via,parent_url=parent_url,clock=self.clock,novelty=1)
+        return enqueue(self.db,kind='search',payload={'query':f'"{name}" {type_term} {region}'},depth=depth,discovered_via=via,parent_url=parent_url,parent_task_id=self.task_id,clock=self.clock,novelty=1)

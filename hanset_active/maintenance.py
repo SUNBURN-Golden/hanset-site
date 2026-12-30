@@ -10,7 +10,7 @@ from .host_policy import origin
 from .locks import hostname
 from .util.followups import allows_followup, portal_domains, FOCUSED_STRATEGIES
 from .util.timeutil import kst_now
-from .util.urls import canonicalize, is_denied, is_excluded, registrable_domain
+from .util.urls import canonicalize, is_collect_denied, is_excluded, registrable_domain
 
 def prune_offsite_followups(db, clock=None, apply=False):
     vias=tuple('reverse:'+s for s in FOCUSED_STRATEGIES); portals=portal_domains()
@@ -30,7 +30,7 @@ def prune_offsite_followups(db, clock=None, apply=False):
 def _accept_domain(domain, portals):
     if not domain or domain in portals: return ''
     probe='https://'+domain
-    if is_denied(probe) or is_excluded(domain, probe): return ''
+    if is_collect_denied(probe) or is_excluded(domain, probe): return ''
     return domain
 
 def _add_domain(found, value, portals):
@@ -68,6 +68,8 @@ def _tracked_domains(db):
 def _robots_class(url):
     """Only an effective HTTP URL with a usable hostname proves a policy class."""
     try:
+        if is_collect_denied(url):
+            return 'unresolved'
         canonicalize(url, preserve_path=True)
         parts = urlsplit(url)
         if hostname(url) not in ('naver.com', 'daum.net') or parts.path not in ('', '/'):

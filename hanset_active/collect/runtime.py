@@ -51,17 +51,17 @@ CREATE TABLE IF NOT EXISTS model_usage (
 CREATE TABLE IF NOT EXISTS extraction_cache (
     source_kind TEXT NOT NULL, requested_url TEXT NOT NULL, content_hash TEXT NOT NULL,
     receipt_id TEXT NOT NULL,
-    PRIMARY KEY (source_kind, requested_url, content_hash)
+    scope TEXT NOT NULL DEFAULT 'default', PRIMARY KEY (scope, source_kind, requested_url, content_hash)
 );
 CREATE TABLE IF NOT EXISTS web_completions (
     day TEXT NOT NULL, requested_url TEXT NOT NULL, disposition TEXT NOT NULL,
-    PRIMARY KEY (day, requested_url)
+    scope TEXT NOT NULL DEFAULT 'default', PRIMARY KEY (scope, day, requested_url)
 );
 CREATE TABLE IF NOT EXISTS extraction_retries (
     requested_url TEXT NOT NULL, venue_id TEXT NOT NULL, venue_key TEXT NOT NULL,
     content_hash TEXT, reason TEXT NOT NULL, retry_at TEXT NOT NULL,
     parent_url TEXT, fetch_url TEXT NOT NULL,
-    PRIMARY KEY (requested_url, venue_id, venue_key)
+    scope TEXT NOT NULL DEFAULT 'default', PRIMARY KEY (scope, requested_url, venue_id, venue_key)
 );
 '''
 
@@ -79,6 +79,20 @@ def connect(directory):
         db.executescript(_SCHEMA)
         with db:
             db.execute('BEGIN IMMEDIATE')
+            # Old rows belong to default. Rebuild only work indices whose natural
+            # keys lacked a scope. Usage and provider health remain shared.
+            for table in ('extraction_retries', 'extraction_cache', 'web_completions'):
+                old = [r[1] for r in db.execute(f'PRAGMA table_info({table})')]
+                if 'scope' not in old:
+                    start = _SCHEMA.index(f'CREATE TABLE IF NOT EXISTS {table}')
+                    db.execute(f'ALTER TABLE {table} RENAME TO legacy_{table}')
+                    db.execute(_SCHEMA[start:_SCHEMA.index(';', start)])
+                    if table == 'extraction_retries':
+                        for name, definition in _RETRY_COLUMNS.items():
+                            db.execute(f'ALTER TABLE {table} ADD COLUMN {name} {definition}')
+                    columns = ','.join(old)
+                    db.execute(f'INSERT INTO {table} ({columns}) SELECT {columns} FROM legacy_{table}')
+                    db.execute(f'DROP TABLE legacy_{table}')
             retries = {row[1] for row in db.execute('PRAGMA table_info(extraction_retries)')}
             for name, sql_type in _RETRY_COLUMNS.items():
                 if name not in retries:
@@ -289,12 +303,12 @@ def export_usage(directory, db, *, limit=None, wait_for_lock=False):
         logging.getLogger(__name__).warning('usage_export_deferred')
 
 
-def web_completed(db, state, *, testing):
+def web_completed(db, state, *, testing, scope='default'):
     from .targets import canonical_requested_url
 
     day = state.data['day']
     imported = []
-    for url, disposition in tuple(state.data['completed'].items()):
+    for url, disposition in tuple(state.data['completed'].items()) if scope == 'default' else ():
         if url.startswith('https://www.instagram.com/'):
             continue
         try:
@@ -307,18 +321,18 @@ def web_completed(db, state, *, testing):
         del state.data['completed'][url]
     if imported:
         with db:
-            db.executemany('INSERT OR IGNORE INTO web_completions VALUES (?,?,?)', imported)
+            db.executemany('INSERT OR IGNORE INTO web_completions(day,requested_url,disposition) VALUES (?,?,?)', imported)
         state.save()
-    return {row[0] for row in db.execute('SELECT requested_url FROM web_completions WHERE day=?', (day,))}
+    return {row[0] for row in db.execute('SELECT requested_url FROM web_completions WHERE day=? AND scope=?', (day, scope))}
 
 
-def complete_web(db, day, key, disposition, *, venue=None):
+def complete_web(db, day, key, disposition, *, venue=None, scope='default'):
     with db:
-        db.execute('INSERT OR REPLACE INTO web_completions VALUES (?,?,?)', (day, key, disposition))
+        db.execute('INSERT OR REPLACE INTO web_completions VALUES (?,?,?,?)', (day, key, disposition, scope))
         # A terminal fetch is not a successful extraction. A different
         # venue cannot clear another venue's retry or source review either.
-        where = "requested_url=? AND reason!='source_binding_changed'"
-        params = (key,)
+        where = "requested_url=? AND scope=? AND reason!='source_binding_changed'"
+        params = (key, scope)
         if venue:
             where += ' AND venue_id=? AND venue_key=?'
             params += venue
@@ -330,8 +344,8 @@ def complete_web(db, day, key, disposition, *, venue=None):
 def _retry_record(db, row):
     return db.execute('''SELECT reason, content_hash, failures, first_failed_at,
                                 extractor_version, retry_state, retry_at
-                         FROM extraction_retries WHERE requested_url=? AND venue_id=? AND venue_key=?''',
-                      (row['requested_url'], row['venue_id'], row['venue_key'])).fetchone()
+                         FROM extraction_retries WHERE requested_url=? AND venue_id=? AND venue_key=? AND scope=?''',
+                      (row['requested_url'], row['venue_id'], row['venue_key'], row.get('grant_scope') or 'default')).fetchone()
 
 
 def extractor_version():
@@ -357,6 +371,9 @@ def retry_web(db, row, clock, reason, *, delay=0, immediate_first=False):
     """Keep a failure streak across restart markers and transient fetch errors."""
     from hanset_active.util.urls import canonicalize
 
+    from ..source_revocations import denied
+    if denied(db, row.get('url'), row.get('parent_url'), row.get('final_url')):
+        return
     fetch_url = canonicalize(row['url'], preserve_path=True)
     now, version = kst_now(clock), extractor_version()
     content = row.get('content_hash')
@@ -392,16 +409,20 @@ def retry_web(db, row, clock, reason, *, delay=0, immediate_first=False):
                 state = 'cooldown'
         db.execute('''INSERT OR REPLACE INTO extraction_retries
             (requested_url, venue_id, venue_key, content_hash, reason, retry_at, parent_url, fetch_url,
-             identity_mode, failures, first_failed_at, last_failed_at, extractor_version, retry_state)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+             identity_mode, failures, first_failed_at, last_failed_at, extractor_version, retry_state, scope)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
             (row['requested_url'], row['venue_id'], row['venue_key'], content, reason,
              (now + timedelta(seconds=delay)).isoformat(), row.get('parent_url'), fetch_url,
-             row.get('identity_mode'), failures, first, last, version, state))
+             row.get('identity_mode'), failures, first, last, version, state, row.get('grant_scope') or 'default'))
 
 
 def restore_binding(db, row):
+    from .revocations import veto
+    from ..source_revocations import denied
+    if veto(row) or row.get('policy_revoked') or denied(db, row.get('requested_url'), row.get('final_url'), row.get('parent_url')):
+        return
     with db:
         db.execute("""UPDATE extraction_retries SET reason='pending_extraction',retry_state='pending',
                       failures=0,first_failed_at=NULL,last_failed_at=NULL
-                      WHERE requested_url=? AND venue_id=? AND venue_key=? AND reason=?""",
-                   (row['requested_url'], row['venue_id'], row['venue_key'], BINDING_CHANGED))
+                      WHERE requested_url=? AND venue_id=? AND venue_key=? AND reason=? AND scope=?""",
+                   (row['requested_url'], row['venue_id'], row['venue_key'], BINDING_CHANGED, row.get('grant_scope') or 'default'))

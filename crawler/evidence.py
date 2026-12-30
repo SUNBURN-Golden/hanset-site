@@ -1,10 +1,11 @@
 """Field-level evidence, scoped conflicts, explicit operator review."""
 import datetime as dt
-from .config import Rejected, policy_for
+from .config import Rejected, collection_url, policy_for
 from .schema import STAGES, digest
 
 
 def observations(cfg, url, venue_id, facts, now, reservation_id):
+    collection_url(url)
     try:
         p = policy_for(cfg, url, now=now)
     except Rejected:

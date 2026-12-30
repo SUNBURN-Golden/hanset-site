@@ -4,7 +4,8 @@ import json
 
 from hanset_active.util.urls import registrable_domain
 
-from .targets import fetch_url_allowed
+from . import revocations
+from .targets import branch_destination, canonical_requested_url, fetch_url_allowed
 
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS inventory_retirements (
@@ -25,8 +26,16 @@ CREATE INDEX IF NOT EXISTS web_receipt_scopes_by_receipt ON web_receipt_scopes(r
 
 
 def record_receipt_scope(db, scope, receipt_id, parent_url):
+    receipt = db.execute('SELECT * FROM receipts WHERE receipt_id=?', (receipt_id,)).fetchone()
+    if not receipt or revocations.blocked(db, dict(receipt, parent_url=parent_url), scope):
+        return False
     db.execute('DELETE FROM inventory_retirements WHERE scope=? AND receipt_id=?', (scope, receipt_id))
-    db.execute('INSERT OR REPLACE INTO web_receipt_scopes VALUES (?,?,?,1)', (scope, receipt_id, parent_url))
+    db.execute('INSERT OR IGNORE INTO web_grant_parents VALUES (?,?,?)', (scope, receipt_id, parent_url or ''))
+    db.execute('''INSERT INTO web_receipt_scopes VALUES (?,?,?,1)
+        ON CONFLICT(scope,receipt_id) DO UPDATE SET binding_current=1,
+        parent_url=CASE WHEN web_receipt_scopes.binding_current AND web_receipt_scopes.parent_url IS NULL
+                        THEN NULL ELSE excluded.parent_url END''', (scope, receipt_id, parent_url))
+    return True
 
 
 class WebGrants:
@@ -43,13 +52,18 @@ class WebGrants:
         if urls is None:
             row = self.db.execute('SELECT urls_json FROM web_search_grants WHERE scope=? AND grant_id=?',
                                   (self.scope, grant)).fetchone()
-            return json.loads(row[0]) if row else []
+            return [u for u in json.loads(row[0]) if not revocations.target_revoked(self.db, u, self.scope)] if row else []
+        urls = [u for u in urls if not revocations.target_revoked(self.db, u, self.scope)]
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO web_search_grants VALUES (?,?,?)',
                             (self.scope, grant, json.dumps(urls)))
         return urls
 
-    def reconcile(self, jobs, inventory=None, reviews=()):
+    def reconcile(self, jobs, inventory=None, reviews=(), *, recovery=False):
+        with self.db:
+            revocations.enforce(self.db, (inventory or {}).get('directory_domains', ()))
+        if inventory and (inventory.get('db_status', 'ok') != 'ok' or inventory.get('targets_status') == 'invalid'):
+            self.complete = False
         roots = defaultdict(list)
         owners = defaultdict(set)
         for job in jobs:
@@ -59,6 +73,13 @@ class WebGrants:
         from .store import FULL_HASH_VERSION
 
         review = OfficialReview(inventory) if inventory and self.complete and self.scope == 'default' else None
+        prior = (inventory or {}).get('previous_authorization', [])
+        previous = {(r['venue_id'], r['venue_key']): r for r in prior}
+        old_owners = defaultdict(set)
+        for target in prior:
+            for url in target['official_urls']:
+                old_owners[canonical_requested_url(url, testing=self.testing, historical=True)].add(
+                    (target['venue_id'], target['venue_key']))
         tracked = self.db.execute("SELECT 1 FROM sqlite_master WHERE name='inventory_retirements'").fetchone()
         markers = {r[0] for r in self.db.execute(
             'SELECT receipt_id FROM inventory_retirements WHERE scope=?', (self.scope,))} if tracked else set()
@@ -67,14 +88,26 @@ class WebGrants:
             JOIN receipts r USING(receipt_id) WHERE s.scope=?''', (self.scope,))
         for receipt in rows:
             venue = receipt['venue_id'], receipt['venue_key']
+            if revocations.blocked(self.db, receipt, self.scope):
+                self.rejected.add(receipt['receipt_id'])
+                continue
             if not self.complete and venue not in self.disabled:
                 if not receipt['active'] or not receipt['binding_current']:
                     self.rejected.add(receipt['receipt_id'])
+                continue
+            if recovery and not receipt['authorization_json']:
+                # A live search may still refresh a third-party grant. Recovery
+                # only evaluates evidence which can back an official change.
                 continue
             source = receipt['parent_url'] or receipt['requested_url']
             rid = receipt['receipt_id']
             candidates = roots.get((source, *venue), ())
             job = next((j for j in candidates if self._matches(receipt, j)), None)
+            if (not job and review and venue in previous and owners[source] == old_owners[source] == {venue}
+                    and (source, *venue) not in reviews and len(candidates) == 1):
+                if revocations.transition(self.db, receipt, candidates[0], previous[venue],
+                                          review.targets.get(venue), review, self.scope):
+                    job = candidates[0]
             if not job:
                 if receipt['active']:
                     retired.append(rid)
@@ -115,10 +148,15 @@ class WebGrants:
 
     def _restore(self, ids):
         for rid in ids:
+            receipt = self.db.execute('SELECT * FROM receipts WHERE receipt_id=?', (rid,)).fetchone()
+            if revocations.blocked(self.db, receipt, self.scope):
+                continue
             self.db.execute('UPDATE web_receipt_scopes SET binding_current=1 WHERE scope=? AND receipt_id=?',
                             (self.scope, rid))
             self.db.execute('UPDATE receipts SET binding_current=1 WHERE receipt_id=?', (rid,))
             self.db.execute('DELETE FROM inventory_retirements WHERE scope=? AND receipt_id=?', (self.scope, rid))
+            from .source_metrics import count
+            count('own_site', receipt['requested_url'], receipt['final_url'])
             self.restored.add(rid)
 
     def verify(self, row):
@@ -130,13 +168,16 @@ class WebGrants:
             self._restore(ids)
 
     def _matches(self, receipt, job):
+        if revocations.blocked(self.db, receipt, self.scope):
+            return False
         final = receipt['final_url']
         scope = job['scope_domains'] & {registrable_domain(job['url'])}
-        if not fetch_url_allowed(final, scope, testing=self.testing):
+        if (not fetch_url_allowed(final, scope, testing=self.testing)
+                or not branch_destination(job, receipt['requested_url'], final)):
             return False
         auth = job['source_authorization']
         if receipt['parent_url']:
             return bool(auth and fetch_url_allowed(receipt['requested_url'], scope, testing=self.testing))
-        stored = json.loads(receipt['authorization_json']) if receipt['authorization_json'] else None
+        stored = revocations.effective_auth(self.db, receipt, self.scope)
         return stored == ({**auth, 'final_url': final} if auth else None)
 

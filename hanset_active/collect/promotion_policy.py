@@ -13,7 +13,7 @@ from hanset_active.crawl_policy import is_korean_news, is_naver
 from hanset_active.util.urls import MULTI_LABEL_SUFFIXES, is_collect_denied, is_excluded, literal_private, registrable_domain
 
 from . import CollectError
-from .config import canonical_instagram, handle_valid, outside
+from .config import official_site, canonical_instagram, handle_valid, outside
 from .normalize import stable_json
 from .targets import canonical_requested_url
 
@@ -41,7 +41,7 @@ def _policy_object(pairs):
     return row
 
 
-def source_identity(url, kind, *, review_only=False):
+def source_identity(url, kind, *, review_only=False, historical=False):
     if not isinstance(url, str) or len(url) > 2000:
         raise ValueError
     if kind == 'instagram':
@@ -50,8 +50,8 @@ def source_identity(url, kind, *, review_only=False):
         return canonical_instagram(url)[0]
     if kind != 'web':
         raise ValueError
-    canonical = canonical_requested_url(url, max_length=2000)
-    if literal_private(canonical) or is_collect_denied(canonical):
+    canonical = canonical_requested_url(url, max_length=2000, historical=historical)
+    if literal_private(canonical) or (not historical and is_collect_denied(canonical)):
         raise ValueError
     if not review_only and any(is_naver(item) or is_korean_news(item) or is_excluded(item)
                                for item in (url, canonical)):
@@ -122,6 +122,7 @@ def load_policy(path=None, *, today=None):
         if not isinstance(rows, list) or len(rows) > MAX_APPROVALS:
             raise ValueError
         approvals = []
+        retired = 0
         for row in rows:
             detail = 'approval_schema'
             required = _KEYS - {'official_handle', 'review_only'}
@@ -138,7 +139,7 @@ def load_policy(path=None, *, today=None):
             review_only = row.get('review_only', False)
             if type(review_only) is not bool or ('review_only' in row and row['source_kind'] != 'web'):
                 raise ValueError
-            url = source_identity(row['source_url'], row['source_kind'], review_only=review_only)
+            url = source_identity(row['source_url'], row['source_kind'], review_only=review_only, historical=True)
             detail = 'domain_boundary'
             if row['domain_boundary_reviewed'] is not True or not _reviewed_domain(url, row['registrable_domain']):
                 raise ValueError
@@ -149,9 +150,14 @@ def load_policy(path=None, *, today=None):
                 canonical_instagram(url, handle=row['official_handle'])
             elif 'official_handle' in row:
                 raise ValueError
+            if row['source_kind'] == 'web' and (is_collect_denied(url) or not review_only and not official_site(url)):
+                retired += 1
+                continue
             approvals.append({**row, 'source_url': url})
+        if retired and not approvals:
+            raise ValueError
         approvals.sort(key=stable_json)
-        return {'approvals': approvals, 'fingerprint': hashlib.sha256(stable_json(approvals).encode()).hexdigest()}
+        return {'approvals': approvals, 'retired': retired, 'fingerprint': hashlib.sha256(stable_json(approvals).encode()).hexdigest()}
     except PolicyInvalid:
         raise
     except (OSError, UnicodeError, ValueError, TypeError, KeyError, RuntimeError, CollectError):

@@ -15,6 +15,10 @@ def _signature(path):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+class LedgerConnection(sqlite3.Connection):
+    audit_dir = None
+
+
 @contextmanager
 def ledger(path, *, seconds=3):
     """Use WAL when present. Avoid creating sidecars on a checkpointed store.
@@ -33,7 +37,7 @@ def ledger(path, *, seconds=3):
     if journal or bool(wal) != bool(shm):
         raise sqlite3.OperationalError('database_transition')
     uri = path.as_uri() + '?mode=ro' + ('' if wal else '&immutable=1')
-    db = sqlite3.connect(uri, uri=True, timeout=0.25)
+    db = sqlite3.connect(uri, uri=True, timeout=0.25, factory=LedgerConnection)
     try:
         deadline = monotonic() + seconds
         db.set_progress_handler(lambda: monotonic() >= deadline, 1000)

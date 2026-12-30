@@ -31,7 +31,7 @@ class FixtureProvider(SearchProvider):
         # Mention searches discover a source on a second local hostname.
         target=self.server.base.replace('127.0.0.1','localhost')+'/second' if 'Meadow' in query else self.server.base+'/venue'
         from urllib.parse import urlencode
-        self.server.add('/search?'+urlencode(self.params(query,lang,limit)),json.dumps([{'url':target,'title':'Seoul sauna spa hotel','website':target}]),headers={'Content-Type':'application/json'})
+        self.server.add('/search?'+urlencode(self.params(query,lang,limit)),json.dumps([{'url':target,'title':'Seoul sauna spa hotel','name':'Meadow Sauna' if 'Meadow' in query else 'Aurora Sauna','website':target}]),headers={'Content-Type':'application/json'})
         return super().search(query,lang,limit)
 
 
@@ -41,7 +41,7 @@ def setup_profile(bot,tmp_path,server):
     p['venue_types']=p['venue_types'][:1]
     p['languages']=['en']
     p['query_templates']=['{type_term} {region_term}']
-    p['directories']=[{'id':'fixture','kind':'html_list','url':server.base+'/list','max_pages':2}]
+    p['directories']=[]  # Loopback is the venue host. Exercise pagination via an explicit task.
     path=tmp_path/'profile.json'
     path.write_text(json.dumps(p))
     bot.settings.profile_path=path
@@ -66,7 +66,7 @@ def test_discovery_pagination_idempotence_and_change(bot,server,tmp_path):
     result=run(bot,max_requests=60,max_minutes=2,providers=[FixtureProvider(server,bot)],initialize=False)
     assert result['completed']==0
     enqueue(bot.db,kind='search',payload={'query':'Seoul sauna'})
-    enqueue(bot.db,kind='directory',payload=bot.settings.profile['directories'][0],task_class='backfill')
+    enqueue(bot.db,kind='directory',payload={'id':'fixture','kind':'html_list','url':server.base+'/list','max_pages':2},task_class='backfill')
     result=run(bot,max_requests=60,max_minutes=2,providers=[FixtureProvider(server,bot)],initialize=False)
     assert result['completed']>0
     metrics=report(bot.db)
@@ -90,20 +90,25 @@ def test_discovery_pagination_idempotence_and_change(bot,server,tmp_path):
 
 @pytest.mark.skipif(not shutil.which('pdftotext'),reason='pdftotext unavailable')
 def test_pdf_pipeline(bot,server,documents):
-    server.add('/venue',page(extra='<a href="/rates.pdf">Price PDF</a>'))
-    server.add('/rates.pdf',documents['pdf'],headers={'Content-Type':'application/pdf'})
+    venues.upsert_venue(bot.db, "Aurora Sauna", website=server.base)
+    server.add('/venue',page(extra='<a href="/aurora-sauna/rates.pdf">Price PDF</a>').replace("Day pass 25000 KRW", ""))
+    server.add('/aurora-sauna/rates.pdf',documents['pdf'],headers={'Content-Type':'application/pdf'})
     enqueue(bot.db,kind='trial',url=server.base+'/venue')
     run(bot,max_requests=12,max_minutes=1,providers=[],initialize=False)
     assert report(bot.db)['pdfs_collected']==1
     assert bot.db.execute("SELECT count(*) FROM observations WHERE source_type='attachment'").fetchone()[0]>0
+    assert bot.db.execute("SELECT label_status FROM observations WHERE source_type='attachment' AND field='price_day_pass'").fetchone()[0] == 'source_claim'
+    assert not bot.db.execute("SELECT 1 FROM venue_fields WHERE field='price_day_pass'").fetchone()
+    assert bot.db.execute("SELECT state FROM gaps WHERE field='price_day_pass'").fetchone()[0] != 'filled'
     raw=bot.db.execute("SELECT blob_path FROM raw_documents WHERE content_type='application/pdf'").fetchone()
     assert Path(raw[0]).read_text().startswith('[page 1]')
 
 
 @pytest.mark.skipif(not shutil.which('tesseract'),reason='tesseract unavailable')
 def test_ocr_pipeline(bot,server,documents):
-    server.add('/venue',page(extra='<img src="/price.png" alt="price timetable">'))
-    server.add('/price.png',documents['png'],headers={'Content-Type':'image/png'})
+    venues.upsert_venue(bot.db, "Aurora Sauna", website=server.base)
+    server.add('/venue',page(extra='<img src="/aurora-sauna/price.png" alt="price timetable">'))
+    server.add('/aurora-sauna/price.png',documents['png'],headers={'Content-Type':'image/png'})
     enqueue(bot.db,kind='trial',url=server.base+'/venue')
     run(bot,max_requests=12,max_minutes=1,providers=[],initialize=False)
     if not report(bot.db)['images_ocred']: pytest.skip('OCR language data unavailable')
@@ -282,6 +287,7 @@ def test_sigterm_finishes_current_task(bot,server,monkeypatch):
 
 
 def test_daily_body_cap_and_freshness(bot,server,tmp_path):
+    venues.upsert_venue(bot.db, "Aurora Sauna", website=server.base)
     from hanset_active.runner import bootstrap
     setup_profile(bot,tmp_path,server)
     bot.settings.body_cap=1
@@ -298,6 +304,7 @@ def test_daily_body_cap_and_freshness(bot,server,tmp_path):
 
 
 def test_redirect_identity_is_reused(bot, server):
+    venues.upsert_venue(bot.db, "Example Sauna", website=server.base)
     identity, effective = server.base + '/kr', server.base + '/kr/'
     content = page(name='Example Sauna')
     server.add('/kr', '', 301, {'Location': '/kr/'})
@@ -345,6 +352,7 @@ def test_redirect_checkpoint_returns_effective_url(bot, server):
 
 
 def test_canonical_elsewhere_is_not_own_fact(bot,server):
+    venues.upsert_venue(bot.db, "Aurora Sauna", website=server.base)
     server.add('/venue',page(extra='<link rel="canonical" href="https://original.test/info">'))
     enqueue(bot.db,kind='fetch',url=server.base+'/venue')
     run(bot,max_requests=8,max_minutes=1,providers=[],initialize=False)

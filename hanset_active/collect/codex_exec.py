@@ -321,6 +321,9 @@ def _dispatch(control, reader, db, executable, verify, timeout, work_root, auth_
     env = codex_profile.environment(launch, auth_home, auth, pin)
     _send(control, {'ready': True})
     request = _receive(reader)
+    from . import source_metrics
+    from ..source_revocations import directory
+    source_metrics.validate_keys(directory(db), request.get('sources'))
     prompt = (request['instruction'] + '\n\n' + request['content']).encode()
 
     def notify_reaper(attempt):
@@ -486,7 +489,9 @@ class CodexExec:
                 ready = _receive(reader)
                 if ready.get('ready') is not True:
                     raise CollectError(ready['reason'])
+                from . import source_metrics
                 _send(control, {'at': kst_now(state.clock).isoformat(), 'chars': chars,
+                                'sources': source_metrics.checked_inputs(state.active_dir),
                                 'estimated_output_tokens': estimated_output_tokens,
                                 'content': content, 'instruction': instruction,
                                 'channel': channel, 'split_child': split_child})
@@ -494,6 +499,7 @@ class CodexExec:
                 started = _receive(reader)
                 if 'attempt' not in started:
                     raise CollectError(started['reason'])
+                source_metrics.model_attempt(started['attempt'])
                 state.reserve_model(chars, estimated_output_tokens)
                 state.record_provider('codex')
                 result = _receive(reader)

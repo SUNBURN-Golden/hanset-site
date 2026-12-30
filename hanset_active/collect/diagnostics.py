@@ -7,14 +7,20 @@ from . import CollectError, model_report
 from .config import CollectSettings, DEFAULT_MODEL
 from .policy_audit import run_policy_command
 
-COMMANDS = ('health', 'retries', 'usage', 'deployments', 'monthly', 'daemon-audit')
+COMMANDS = ('source-impact', 'health', 'retries', 'usage', 'deployments', 'monthly', 'daemon-audit')
 
 
 def register(modes):
     for name in COMMANDS:
         command = modes.add_parser(name, help='Offline diagnostics only')
         command.add_argument('--json', action='store_true', help='Compact JSON')
-        if name == 'usage':
+        if name == 'source-impact':
+            command.add_argument('--root', type=Path, required=True, help='Isolated snapshot root')
+            for option in ('policies', 'targets'):
+                command.add_argument('--' + option, type=Path, action='append', default=[])
+            command.add_argument('--linux', type=Path)
+            command.add_argument('--seeds', type=Path)
+        elif name == 'usage':
             command.add_argument('--day', help='KST YYYY-MM-DD (default all dates)')
         elif name == 'retries':
             command.add_argument('--report', action='store_true', required=True)
@@ -33,11 +39,18 @@ def register(modes):
 def dispatch(args):
     try:
         root = getattr(args, 'root', None)
-        settings = CollectSettings(active_dir=args.data_dir or (root and root / 'active'),
+        active = root / 'active' if args.collect_command == 'source-impact' else args.data_dir or (root and root / 'active')
+        settings = CollectSettings(active_dir=active,
                                    data_dir=root and root / 'ig', twin_dir=root and root / 'twin',
                                    model=DEFAULT_MODEL)
         name = args.collect_command
-        if name == 'policy':
+        if name == 'source-impact':
+            from .schedules import DATA
+            if root.resolve() == Path(DATA).resolve() or root.is_symlink():
+                raise ValueError('snapshot_required')
+            from .source_impact import report
+            result = report(settings, policies=args.policies, targets=args.targets, linux=args.linux, seeds=args.seeds)
+        elif name == 'policy':
             result = run_policy_command(settings, args)
         elif name == 'usage':
             result = model_report.usage(settings, args.day)

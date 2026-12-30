@@ -80,7 +80,7 @@ def test_recent_history_moves_behind_unseen_and_expires(tmp_path, monkeypatch, d
     seed_history(settings, ROOT, clock, disposition=disposition)
     clock.sleep(age * DAY)
     calls = fake_pages(monkeypatch, {ROOT: html(text=TEXT), fresh: html(text=TEXT)})
-    result = service.run_web(settings, targets_path=path, clock=clock, qwen_session=Model(), testing=True)
+    result = service.run_web(settings, clock=clock, qwen_session=Model(), testing=True)
     assert result['success'] and result['counts']['pages'] == 2
     assert calls == ([fresh, ROOT] if age < 7 else [ROOT, fresh])
     if age < 7:
@@ -94,14 +94,14 @@ def test_empty_extraction_persists_and_deferred_fetch_uses_spare_capacity(tmp_pa
     settings, path = setup_run(tmp_path, monkeypatch, [ROOT])
     clock, model = FakeClock(), Model(empty=True)
     calls = fake_pages(monkeypatch, {ROOT: html(), fresh: html()})
-    first = service.run_web(settings, targets_path=path, clock=clock, qwen_session=model, testing=True)
+    first = service.run_web(settings, clock=clock, qwen_session=model, testing=True)
     assert {'url': ROOT, 'disposition': 'empty_extraction'} in first['pages']
     assert observations(settings)[0][2] == 'empty_extraction'
     clock.sleep(DAY)
     data = json.loads(path.read_text())
     data['targets'][0]['official_urls'] = [ROOT, fresh]
     path.write_text(json.dumps(data))
-    second = service.run_web(settings, targets_path=path, clock=clock, qwen_session=model, testing=True)
+    second = service.run_web(settings, clock=clock, qwen_session=model, testing=True)
     assert second['success'] and calls == [ROOT, fresh, ROOT]
     assert second['counts']['pages'] == 2 and len(model.calls) == 2
     assert second['rejections'] == {'recent_unchanged_deferred': 1}
@@ -109,7 +109,7 @@ def test_empty_extraction_persists_and_deferred_fetch_uses_spare_capacity(tmp_pa
     # The duplicate fast path also records a fresh scheduling timestamp.
     saved = {row[0]: row for row in observations(settings)}
     assert saved[digest(ROOT)][2:] == ('duplicate', kst_now(clock).isoformat())
-    assert service.run_web(settings, targets_path=path, clock=clock, qwen_session=model,
+    assert service.run_web(settings, clock=clock, qwen_session=model,
                            testing=True)['reason'] == 'already_complete'
 
 
@@ -118,7 +118,7 @@ def test_discovered_child_records_history_without_change_authorization(tmp_path,
     settings, path = setup_run(tmp_path, monkeypatch)
     clock = FakeClock()
     calls = fake_pages(monkeypatch, {ROOT: html('<a href="/price">Price</a>'), child: html()})
-    result = service.run_web(settings, targets_path=path, clock=clock, qwen_session=Model(empty=True), testing=True)
+    result = service.run_web(settings, clock=clock, qwen_session=Model(empty=True), testing=True)
     assert result['success'] and calls == [ROOT, child]
     assert {row[0]: row[2] for row in observations(settings)} == {
         digest(ROOT): 'empty_extraction', digest(child): 'empty_extraction',
@@ -126,7 +126,7 @@ def test_discovered_child_records_history_without_change_authorization(tmp_path,
     with sqlite3.connect(settings.data_dir / 'collector.sqlite3') as db:
         assert db.execute('SELECT requested_url FROM web_change_observations').fetchall() == [(ROOT,)]
     clock.sleep(DAY)
-    again = service.run_web(settings, targets_path=path, clock=clock, qwen_session=Model(empty=True), testing=True)
+    again = service.run_web(settings, clock=clock, qwen_session=Model(empty=True), testing=True)
     assert again['success'] and calls == [ROOT, child, ROOT, child]
     assert again['rejections'] == {'recent_unchanged_deferred': 2}
     assert {row[2] for row in observations(settings)} == {'duplicate'}
@@ -256,7 +256,7 @@ def test_deferred_only_runs_try_cache_and_honor_access_guards(tmp_path, monkeypa
         monkeypatch.setattr(service.web_proxy, 'configured', lambda: object())
         monkeypatch.setattr(service.web_proxy, 'preflight_with_retry',
                             lambda *args, **kwargs: ('proxy_unavailable', service.web_proxy.new_heal_status()))
-    result = service.run_web(settings, targets_path=path, clock=clock, qwen_session=Model(), testing=True)
+    result = service.run_web(settings, clock=clock, qwen_session=Model(), testing=True)
     assert result['reason'] == {
         'credentials': 'missing_credentials', 'daily_cap': 'ok',
         'model_budget': 'ok', 'proxy': 'ok', 'fetch': 'ok',
@@ -278,7 +278,7 @@ def test_count_coexists_with_blocks_and_survives_public_status(tmp_path, monkeyp
     db.close()
     clock.sleep(DAY)
     fake_pages(monkeypatch, {ROOT: html(text=TEXT), fresh: html(text=TEXT)})
-    result = service.run_web(settings, targets_path=path, clock=clock, qwen_session=Model(), testing=True)
+    result = service.run_web(settings, clock=clock, qwen_session=Model(), testing=True)
     expected = {'recent_block_skipped': 1, 'recent_unchanged_deferred': 1}
     assert result['rejections'] == expected
     assert service.public_result(result)['rejections'] == expected
@@ -298,7 +298,7 @@ def test_aliases_share_history_but_preserve_exact_requested_url(tmp_path, monkey
     seed_history(settings, alias + '?utm_source=nav', clock)
     clock.sleep(DAY)
     calls = fake_pages(monkeypatch, {alias: html(text=TEXT), fresh: html(text=TEXT)})
-    result = service.run_web(settings, targets_path=path, clock=clock, qwen_session=Model(), testing=True)
+    result = service.run_web(settings, clock=clock, qwen_session=Model(), testing=True)
     assert result['success'] and calls == [fresh, alias]
     assert result['rejections'] == {'recent_unchanged_deferred': 1}
     with sqlite3.connect(settings.data_dir / 'collector.sqlite3') as db:
@@ -320,7 +320,16 @@ def test_old_receipt_uses_only_recent_matching_legacy_observation(tmp_path, matc
            'seen_at': clock.now().isoformat(), 'content_hash': text_hash if matching else digest('changed'),
            'source_authorization': {'requested_url': canonical, 'source_identity': canonical,
                                     'target_fingerprint': digest('fixture')}}
-    insert_observation(db, row, [])
+    # Pre-policy scheduling history is still useful for cooldowns. It may
+    # not be created as a new authorized observation or bootstrap a baseline.
+    assert insert_observation(db, row, []) is None
+    with db:
+        db.execute('''INSERT INTO web_change_observations
+           (observation_id,observed_seq,day,venue_id,venue_key,source_identity,target_fingerprint,
+            requested_url,final_url,content_hash,observed_at,values_json,detector_version,normalizer_version)
+           VALUES ('legacy',1,?,'fixture','fixture',?,?,?,?,?,?,'[]','legacy','legacy')''',
+           (row['seen_at'][:10], canonical, digest('fixture'), canonical, canonical,
+            row['content_hash'], row['seen_at']))
     clock.sleep(2 * DAY)
     assert recent_unchanged_web_targets(db, clock=clock) == ({digest(canonical)} if matching else set())
     assert [tuple(row) for row in db.execute('SELECT * FROM receipts')] == evidence
@@ -347,7 +356,7 @@ def test_failed_extraction_supersedes_old_applied_before_next_day_retry(tmp_path
     seed_history(settings, ROOT, clock, disposition='applied')
     clock.sleep(DAY)
     calls = fake_pages(monkeypatch, {ROOT: html(text=TEXT + ' Changed page.'), fresh: html(text=TEXT)})
-    failed = service.run_web(settings, targets_path=path, clock=clock, qwen_session=Model(invalid=True), testing=True)
+    failed = service.run_web(settings, clock=clock, qwen_session=Model(invalid=True), testing=True)
     assert failed['reason'] == 'model_invalid'
     assert observations(settings)[0][2] == 'pending_extraction'
     assert not State(settings.data_dir, clock).data['completed']
@@ -355,7 +364,7 @@ def test_failed_extraction_supersedes_old_applied_before_next_day_retry(tmp_path
     data = json.loads(path.read_text())
     data['targets'][0]['official_urls'].append(fresh)
     path.write_text(json.dumps(data))
-    retried = service.run_web(settings, targets_path=path, clock=clock, qwen_session=Model(), testing=True)
+    retried = service.run_web(settings, clock=clock, qwen_session=Model(), testing=True)
     assert retried['success'] and calls == [ROOT, ROOT, fresh]
     assert 'recent_unchanged_deferred' not in retried.get('rejections', {})
     assert observations(settings)[0][2] == 'applied'
@@ -418,7 +427,7 @@ def test_cache_lookup_preserves_observed_fetch_time(tmp_path, monkeypatch):
     fake_pages(monkeypatch, {ROOT: html(text=TEXT)})
     seen_at = kst_now(clock).isoformat()
     model = Model()
-    result = service.run_web(settings, targets_path=path, clock=clock, qwen_session=model, testing=True)
+    result = service.run_web(settings, clock=clock, qwen_session=model, testing=True)
     assert result['counts']['unchanged'] == 1 and not model.calls
     assert observations(settings)[0][3] == seen_at
 
@@ -448,7 +457,7 @@ def test_failed_fetch_replaces_previous_qualifying_outcome(tmp_path, monkeypatch
         return FetchResult(url, 'error', reason='proxy_unavailable' if proxy_failed else 'ConnectionError')
 
     monkeypatch.setattr(service.Fetcher, 'fetch', fetch)
-    result = service.run_web(settings, targets_path=path, clock=clock, testing=True)
+    result = service.run_web(settings, clock=clock, testing=True)
     assert result['rejections'] == {'recent_unchanged_deferred': 1}
     assert result['counts']['pages'] == 1
     assert observations(settings)[0][2:] == ('error', kst_now(clock).isoformat())

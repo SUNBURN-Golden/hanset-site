@@ -53,7 +53,8 @@ def current_inventory(settings, *, now, testing=False, committed_snapshot=False,
 
 def assessment_inputs(inventory, *, testing):
     return {'authorization': inventory['authorization'], 'venues': inventory['recorded_venues'],
-            'testing': testing}
+            'review_directories': inventory.get('directory_domains', ()),
+            'review_complete': inventory.get('db_status') == 'ok', 'testing': testing}
 
 
 def snapshot_assessment_inputs(db, inventory, *, clock, testing, work=None, reviews=()):
@@ -104,6 +105,7 @@ def run_backfill(settings, *, clock=None, testing=False):
         observed, existing, inputs = [], [], {}
         if db is not None:
             with closing(db):
+                db.audit_dir = settings.active_dir
                 inventory = current_inventory(settings, now=now, testing=testing, committed_snapshot=True)
                 inputs = snapshot_assessment_inputs(db, inventory, clock=clock, testing=testing)
                 observed, existing = read_claims(db), stored_candidates(db)
@@ -172,7 +174,7 @@ def _proposal_rows(review, targets):
         key = identity(target)
         for url in target['official_urls']:
             decision = review.proposal(target, url)
-            if decision is None:
+            if decision is None or target.get('review_only') and decision.eligible:
                 continue
             candidate = (*key, decision.source)
             previous = rows.get(candidate)
@@ -210,7 +212,16 @@ def run_policy_propose(settings, *, out, clock=None):
         from .official_review import OfficialReview, proposal_evidence
         now = kst_now(clock or Clock())
         inventory = current_inventory(settings, now=now, bounded=True)
-        targets = inventory['authorization']
+        # Classify rejected directory registrations for the private draft only.
+        # Their URLs must never enter the live authorization or produce approvals.
+        from .config import official_site
+        targets = list(inventory['authorization'])
+        for old in inventory.get('previous_authorization', ()):
+            excluded = [u for u in old['official_urls'] if not official_site(
+                u, directories=inventory['directory_domains'])]
+            if excluded:
+                targets.append(dict(old, official_urls=excluded, review_only=True))
+        inventory = dict(inventory, authorization=targets)
         review = OfficialReview(inventory, claims=proposal_evidence(settings), now=now, proposal=True)
         approvals, reviews = _proposal_rows(review, targets)
         if reviews:

@@ -60,7 +60,8 @@ def _open(directory, name, schema):
 
 
 def open_audit(directory):
-    return _open(directory, AUDIT_FILE, _AUDIT_SCHEMA)
+    from .source_revocations import SCHEMA
+    return _open(directory, AUDIT_FILE, _AUDIT_SCHEMA + SCHEMA)
 
 
 def open_leases(directory):

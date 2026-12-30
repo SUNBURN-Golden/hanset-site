@@ -36,9 +36,17 @@ def observe(db, field='hours', value=None, day=1, target=None, claims_override=N
     at = f'2026-11-{day:02d}T04:15:00+09:00'
     text_hash = digest(json.dumps([field, value], sort_keys=True))
     quote = value if isinstance(value, str) else json.dumps(value)
+    source_claims = [{'field': field, 'value': value, 'quote': quote, 'rule_id': 'synthetic'}]
+    if claims_override and len(claims_override) > 1:
+        source_claims = [dict(field=c['field'], value=c['value'], quote=c['quote'], rule_id='synthetic')
+                         for c in claims_override]
+        text_hash = digest(json.dumps(source_claims, sort_keys=True))
+        claims_override = None
     record(db, kind='web', url=url, text_hash=text_hash, disposition='applied',
-           claims=[{'field': field, 'value': value, 'quote': quote, 'rule_id': 'synthetic'}],
-           venue_id=target['venue_id'], venue_key=target['venue_key'], seen_at=at)
+           claims=source_claims,
+           venue_id=target['venue_id'], venue_key=target['venue_key'], seen_at=at,
+           grant_scope='default', final_url=url, domains=target['domains'],
+           hash_version='full-nfkc-1', authorization=source_authorization(target, url))
     claims = [c for c in read_claims(db) if c['content_hash'] == text_hash and c['source_url'] == url]
     row = {**target, 'url': url, 'final_url': url, 'seen_at': at, 'content_hash': text_hash,
            'source_authorization': source_authorization(target, url)}
@@ -229,6 +237,8 @@ def test_bootstrap_predecessor_claim_is_preserved(store):
     value = FIXTURES['hours']['before']
     record(db, kind='web', url=URL, text_hash=digest('historical'), disposition='applied',
            claims=[{'field':'hours','value':value,'quote':'Weekday hours 09:00-18:00','rule_id':'synthetic'}],
+           grant_scope='default', final_url=URL, domains=TARGET['domains'],
+           hash_version='full-nfkc-1', authorization=source_authorization(TARGET, URL),
            venue_id=TARGET['venue_id'],venue_key=TARGET['venue_key'],seen_at='2026-10-01T04:15:00+09:00')
     db.execute("DELETE FROM web_change_metadata WHERE key='bootstrap_version'")
     db.commit()

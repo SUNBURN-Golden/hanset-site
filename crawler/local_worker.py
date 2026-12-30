@@ -209,12 +209,18 @@ class Worker:
             if not saved:
                 raise Rejected('stale_generation')
             collection_url(saved['url'])
-            if saved['channel'] == 'manual_clip':
-                validate_manual_destinations(raw)
+            validate_manual_destinations(raw)
             raw_hash = digest(raw)
             if saved['generation'] == reservation['generation'] and saved['ack']:
                 if raw_hash != saved['payload_hash']:
                     raise Rejected('payload_mismatch')
+                prior = db.execute('SELECT data FROM records WHERE id=?', (saved['record_id'],)).fetchone()
+                if prior:
+                    previous = json.loads(prior[0])
+                    for fact in previous.get('extracted_facts', []):
+                        if fact.get('source_type') == 'official' and previous.get('venue_id') not in policy_for(
+                                self.cfg, fact['source_url'], now=self.clock()).get('official_venues', ()):
+                            raise Rejected('official_approval_revoked')
                 return json.loads(saved['ack'])
             row = current(db, reservation, self.clock(), running=True)
             if raw.get('document_key') != row['document_id']:
@@ -284,6 +290,7 @@ class Worker:
         """A feed checkpoint is operational progress, never checked venue evidence."""
         with self.store.transaction() as db:
             row = current(db, reservation, self.clock(), running=True)
+            validate_redirects(redirects)
             policy = policy_for(self.cfg, source_url, now=self.clock())
             if row['channel'] != 'auto_discovery' or not policy.get('adapter'):
                 raise Rejected('not_discovery_index')

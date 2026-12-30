@@ -38,7 +38,7 @@ def _claim(db, url=URL, amount=20000):
     _, ids = store.record(db, kind='web', url=url, text_hash=store.digest(text), disposition='applied',
                           claims=kept, venue_id='sample', venue_key='sample', seen_at=DAY.isoformat(),
                           requested_url=url, final_url=url, authorization=auth, domains=TARGET['domains'],
-                          hash_version=store.FULL_HASH_VERSION, clock=FakeClock(DAY))
+                          hash_version=store.FULL_HASH_VERSION, grant_scope='default', clock=FakeClock(DAY))
     claim, = [r for r in store.read_claims(db) if r['claim_id'] in ids]
     row = {**TARGET, 'url': url, 'final_url': url, 'content_hash': store.digest(text),
            'seen_at': DAY.isoformat(), 'source_authorization': auth}
@@ -71,9 +71,13 @@ def _stage(stage, monkeypatch):
 
 def test_grounded_official_transition_through_outbox_to_release(tmp_path, monkeypatch, capsys):
     settings = CollectSettings(data_dir=tmp_path/'ig', active_dir=tmp_path/'active', twin_dir=tmp_path/'twin')
+    from hanset_active.db import connect as active_connect
+    active_connect(settings.active_dir / 'active.sqlite3').close()
     stage = tmp_path / 'stage'
     _stage(stage, monkeypatch)
     settings.data_dir.mkdir()
+    (settings.data_dir/'web_targets.json').write_text(json.dumps({'schema_version': 1, 'targets': [
+        {k: TARGET[k] for k in ('venue_id', 'venue_key', 'name', 'official_urls')}]}))
     (settings.data_dir/'site_slug_map.json').write_text(json.dumps(
         {'sample': {'venue_key': 'sample', 'site_slug': 'sample'}}))
     outbox = Outbox(tmp_path)
@@ -83,6 +87,11 @@ def test_grounded_official_transition_through_outbox_to_release(tmp_path, monkey
                                         {'ticket': 'day_pass', 'scope': 'unspecified', 'amount': 15000})
         assert change_feeds.export_changes(db, settings.data_dir)['reason'] == 'no_events'
         row, claim = _claim(db)
+        # The predecessor is historical evidence, not a simultaneous current price.
+        with db:
+            db.execute('''INSERT INTO claim_reconciliations(claim_id, disposition, at, source_receipt_id, extractor)
+                SELECT claim_id, 'superseded', ?, receipt_id, 'model' FROM claims WHERE claim_id!=?''',
+                       (DAY.isoformat(), claim['claim_id']))
     assert direct_evidence(claim, DAY)
     assert not direct_evidence(claim, DAY + timedelta(days=91))
     path = policy(settings, approval(URL))
@@ -156,9 +165,17 @@ def test_conflicting_prices_on_one_page_are_held(tmp_path):
     with closing(store.connect(settings.data_dir)) as db:
         publisher.synthetic_observation(db, TARGET, DAY - timedelta(days=1),
                                         {'ticket': 'day_pass', 'scope': 'unspecified', 'amount': 15000})
-        row, left = _claim(db)
-        _, right = _claim(db, amount=28000)
-        changes.insert_observation(db, row, [left, right])
+        text = '1일권 20,000원 / 1일권 28,000원'
+        claims = [ground(f'1일권 {n:,}원', [dict(field='price_day_pass', quote=f'1일권 {n:,}원',
+                          value=dict(amount=n, ticket='day_pass'))], web=True)[0][0] for n in (20000, 28000)]
+        auth = source_authorization(TARGET, URL)
+        _, ids = store.record(db, kind='web', url=URL, text_hash=store.digest(text), disposition='applied',
+                              claims=claims, venue_id='sample', venue_key='sample', seen_at=DAY.isoformat(),
+                              final_url=URL, authorization=auth, domains=TARGET['domains'],
+                              hash_version=store.FULL_HASH_VERSION, grant_scope='default')
+        row = dict(TARGET, url=URL, final_url=URL, content_hash=store.digest(text),
+                   seen_at=DAY.isoformat(), source_authorization=auth)
+        changes.insert_observation(db, row, [c for c in store.read_claims(db) if c['claim_id'] in ids])
         changes.process_pending(db, [TARGET])
         assert set(changes.review_holds(db).values()) == {'within_observation_conflict'}
         assert not db.execute("SELECT 1 FROM web_change_events WHERE review_reason IS NULL").fetchone()

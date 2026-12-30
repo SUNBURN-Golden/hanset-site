@@ -15,19 +15,34 @@
       .replace(/bearer\s+\S+|(?:password|passwd|cookie|token|secret|api[_-]?key|비밀번호)\s*[:=]\s*[^\s,;]+|eyJ[\w-]+\.[\w-]+\.[\w-]+/gi, '[redacted]');
     return s.split('\n').map(line => injection.test(line) ? '[untrusted instruction removed]' : line).join('\n').trim();
   }
-  // Mirror hanset_active.util.urls.COLLECT_DENIED in the offline extension.
-  const collectionDenied = ['instagram.com', 'instagr.am', 'cdninstagram.com'];
+  // Mirror hanset_active.util.source_policy.COLLECT_DENIED in the offline extension.
+  const collectionDenied = ['instagram.com', 'instagr.am', 'cdninstagram.com', 'hycoach.ai', 'naver.com', 'naver.co.kr', 'naver.net', 'naver.me', 'pstatic.net'];
   function isCollectionDenied(hostname) {
     const host = hostname.toLowerCase().replace(/\.+$/, '');
     return collectionDenied.some(domain => host === domain || host.endsWith('.' + domain));
+  }
+  const foreignCity = /(?:^|[^a-z])(?:tokyo|osaka|kyoto|london|new[-_ ]york|paris|berlin|sydney|singapore|taipei|hong[-_ ]kong|shanghai|bangkok|dubai|los[-_ ]angeles|melbourne|jakarta|toronto|chicago|madrid|amsterdam|vancouver|san[-_ ]francisco|munich|hamburg|barcelona|beijing|hanoi|manila|seattle|boston|bali|도쿄|오사카|런던|뉴욕|싱가포르|방콕)(?![a-z])/;
+  function deniedDocument(host, path) {
+    if (/\/(?:athletes?|athlete-profiles?|results-by-person|players?\/profiles?|individual-results|results\/(?:individual|person)|rankings?\/(?:members|players)|sign-in|captcha|paywall|challenge|cdn-cgi)(?:\/|$)|\/(?:profiles?|leaderboards?)\/[^/]+/.test(path)) return true;
+    if (/\/_next\/static(?:\/|$)|\.(?:m?js|css|map|woff\d*|ttf|otf|eot|ttc)\/?$/.test(path)) return true;
+    if (/\/(?:events?|races?|clubs?|gyms?|locations?|branch(?:es)?|hotels?|venues?|studios?|affiliates?|boxes|results)(?:\/|$)/.test(path)
+        && (foreignCity.test(path) || /\/(?:us|uk|gb|jp|cn|de|sg|au|fr|tw|th|ca|nz|vn|hk)(?:\/|$)/.test(path))) return true;
+    if (/(?:^|\.)hyrox\.com\.?$/.test(host) && path.replace(/\/$/, '').includes('/event/')) {
+      const match = path.match(/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?event\/([^/]+)\/?$/);
+      return !match || !/(?:^|[^\p{L}\p{N}])(?:incheon|seoul|busan|daegu|daejeon|gwangju|ulsan|suwon|goyang|korea)(?![\p{L}\p{N}])/u.test(match[1]);
+    }
+    return false;
   }
   function safeURL(value) {
     if (typeof value !== 'string' || value.length > 2048 || /[\s\\\x00-\x1f]/.test(value)) throw Error('unsafe_url');
     let decoded;
     try { decoded = decodeURIComponent(decodeURIComponent(value)).normalize('NFKC'); } catch { throw Error('unsafe_url'); }
     const u = new URL(decoded);
-    if (isCollectionDenied(u.hostname)) throw Error('unsafe_url');
-    if (u.protocol !== 'https:' || u.username || u.password || u.port || /[\w.+-]+@[\w-]+\.[\w.-]+/.test(decoded) || /(^|\.)naver\.(com|net)$/.test(u.hostname)
+    const path = decodeURIComponent(u.pathname).replace(/\/+/g, '/').toLowerCase();
+    if (!/^https:\/\/[^/]/i.test(value) || isCollectionDenied(u.hostname) || /[@%]/.test(value.split(/[/?#]/)[2] || '')
+        || u.hostname.includes('..') || /[\\\x00-\x1f\x7f]/.test(decoded)
+        || deniedDocument(u.hostname, path)) throw Error('unsafe_url');
+    if (u.protocol !== 'https:' || u.username || u.password || u.port || /[\w.+-]+@[\w-]+\.[\w.-]+/.test(decoded)
         || /\/(login|signin|inbox|messages|account|profile)(\/|$)/i.test(u.pathname)
         || /calendar|\/search|[?&](q|search|page|offset)=/i.test(u.pathname + u.search) || decoded.includes('%')) throw Error('unsafe_url');
     if (cleanText(decoded) !== decoded) throw Error('unsafe_url');

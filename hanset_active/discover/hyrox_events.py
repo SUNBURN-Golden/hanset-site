@@ -3,44 +3,22 @@ from collections import defaultdict
 import json
 import re
 import unicodedata
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
-from ..util.urls import registrable_domain
+from ..util.source_policy import HYROX_CITIES, event_slug, korean_slug, on_host
 
 LISTING_URL = 'https://hyrox.com/find-my-race/'
-_HOST = 'hyrox.com'
 _EVENT_TYPES = {'Event', 'SportsEvent'}
-_SLUG_CITIES = {'incheon', 'seoul', 'busan', 'daegu', 'daejeon', 'gwangju', 'ulsan', 'suwon', 'goyang', 'korea'}
 _COUNTRIES = {'kr', 'kor', 'korea', 'republic of korea', 'korea, republic of', 'south korea', '대한민국', '한국'}
-_LOCALITIES = (_SLUG_CITIES - {'korea'}) | {
+_LOCALITIES = (HYROX_CITIES - {'korea'}) | {
     '서울', '서울특별시', '인천', '부산', '대구', '대전', '광주', '울산', '수원', '수원시', '고양', '고양시',
     '인천광역시', '부산광역시', '대구광역시', '대전광역시', '광주광역시', '울산광역시',
 }
 _LOCATION_FIELDS = ('location', 'address', 'addressCountry')
 _PLACE_FIELDS = (*_LOCATION_FIELDS, 'name', 'addressLocality', 'addressRegion')
 _MICRODATA = ', '.join(f'[itemprop~="{field}"]' for field in _PLACE_FIELDS)
-
-
-def event_slug(url):
-    """Normalize a historical race URL for replay checks."""
-    if not url:
-        return ''
-    parts = urlsplit(url)
-    if not parts.hostname or registrable_domain(url) != _HOST:
-        return ''
-    match = re.fullmatch(r'/(?:[a-z]{2}(?:-[a-z]{2})?/)?event/([^/]+)/?', parts.path, re.I)
-    slug = unquote(match[1]).casefold() if match else ''
-    return slug if '/' not in slug else ''
-
-
-def on_host(url):
-    return urlsplit(url).hostname == _HOST
-
-
-def korean_slug(url):
-    return on_host(url) and bool(_SLUG_CITIES.intersection(re.findall(r'[^\W_]+', event_slug(url))))
 
 
 def _values(value):

@@ -6,11 +6,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from hanset_active.collect.codex_profile import ASTRA
-from hanset_active.config import REPO_ROOT, load_profile
-from hanset_active.crawl_policy import NAVER_DOMAINS, is_korean_news
-from hanset_active.util import followups
-from hanset_active.util.urls import is_collect_denied, is_denied, is_excluded, registrable_domain
-
+from hanset_active.config import REPO_ROOT
+from hanset_active.util.urls import is_collect_denied, registrable_domain, official_site, SHARED_WEB_DOMAINS
 from . import CollectError
 
 DEEPSEEK_MODELS = frozenset({'deepseek-flash', 'deepseek-v4-pro'})
@@ -32,15 +29,6 @@ RESERVED_HANDLES = frozenset({
     'p', 'reel', 'reels', 'accounts', 'explore', 'direct', 'stories',
     'challenge', 'checkpoint', 'about', 'login',
 })
-SHARED_WEB_DOMAINS = frozenset({
-    'airbnb.com', 'blogger.com', 'blogspot.com', 'daum.net', 'expedia.com', 'expedia.co.kr',
-    'foursquare.com', 'g.page', 'goo.gl',
-    'google.co.kr', 'google.com', 'hotels.com', 'kakao.com', 'kayak.com', 'openstreetmap.org',
-    'trip.com', 'trivago.com', 'veltra.com', 'yelp.com',
-}) | NAVER_DOMAINS
-
-_SHARED_HOST = re.compile(r'(?:^|\.)(?:blog|blogs|directory|directories|listings?|ota|maps?|reviews?|news)(?:\.|$)', re.I)
-
 def outside(path):
     resolved = Path(path).resolve()
     if resolved == REPO_ROOT or REPO_ROOT in resolved.parents:
@@ -98,19 +86,6 @@ def canonical_instagram(value, *, handle=None):
         return url, kind
     except (TypeError, ValueError):
         raise CollectError('invalid_source_url') from None
-
-
-def official_site(url, *, profile=None):
-    profile = load_profile() if profile is None else profile
-    host = urlsplit(url).hostname
-    if (not host or is_korean_news(url) or _SHARED_HOST.search(host) or is_denied(url, profile['denied_domains']) or is_denied(url)
-            or is_excluded(url, terms=profile['exclusion_terms'])):
-        return False
-    shared = followups.portal_domains(profile) | SHARED_WEB_DOMAINS | set(profile['reservation_platform_domains'])
-    shared |= set(profile['sns_domains'])
-    return (registrable_domain(url) not in shared
-            and not any(host.startswith(pattern.removesuffix('*'))
-                        for pattern in profile['aggregator_domains'] if pattern.endswith('*')))
 
 
 def official_domains(entry):

@@ -8,7 +8,7 @@ from time import monotonic, sleep
 from hanset_active.util.timeutil import Clock, kst_now
 
 from . import CollectError, reconfirm
-from .diagnostic_db import ledger
+from .diagnostic_db import LedgerConnection, ledger
 from .ground import offline_diagnostics
 from .official_review import OfficialReview, audit_approvals, direct_evidence, evidence_gaps, public_evidence
 from .plan import identity
@@ -46,8 +46,9 @@ def _retry_snapshot(settings, snapshot):
                 columns = {row[1] for row in db.execute('PRAGMA table_info(extraction_retries)')}
                 if not columns:
                     return
-                fields = names + [key for key in _RETRY_COLUMNS if key in columns]
-                rows = list(db.execute('SELECT ' + ','.join(fields) + ' FROM extraction_retries'))
+                fields = names + [key for key in ('parent_url', *_RETRY_COLUMNS) if key in columns]
+                where = " WHERE scope='default'" if 'scope' in columns else ''
+                rows = list(db.execute('SELECT ' + ','.join(fields) + ' FROM extraction_retries' + where))
             break
         except sqlite3.OperationalError as exc:
             if attempt == 2 or str(exc) not in ('database_changed', 'database_transition'):
@@ -59,7 +60,8 @@ def _retry_snapshot(settings, snapshot):
 
 def _assessment_inputs(settings, inventory, clock, testing, policy, now):
     """Reconcile grants only on a private copy, never on the URI connection."""
-    with closing(sqlite3.connect(':memory:')) as snapshot:
+    with closing(sqlite3.connect(':memory:', factory=LedgerConnection)) as snapshot:
+        snapshot.audit_dir = settings.active_dir
         snapshot.row_factory = sqlite3.Row
         snapshot.execute("PRAGMA temp_store=MEMORY")
         with ledger(settings.data_dir / 'collector.sqlite3') as db:
