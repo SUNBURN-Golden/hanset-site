@@ -255,11 +255,12 @@ zero recorded items. A nullable field is `null` when evidence is unavailable.
 For temporary Codex-only collection, set `HANSET_COLLECT_MODEL_ONLY=codex`
 in the private collector environment. Restore the previous value to roll back.
 Ranking, extraction, reconfirmation and Instagram summaries use only
-`/home/box/.local/bin/codex` version `0.180.0` exactly, with `gpt-6.3-astra` and `xhigh`.
+`/home/box/.local/bin/codex` version `0.180.0` exactly, with `gpt-6.3-astra` and `medium`.
 Each launch must pass the tool-free loopback check. A missing or disabled CLI,
 failed check or timeout stops model dispatch. Frozen plans retain their original
 model. Check `collect health --json` for `model_only=codex` and the Astra-only
-`latest_100`. Usage rows have `provider=codex` and `model=gpt-6.3-astra-xhigh`.
+`latest_100`. New usage rows have `provider=codex` and `model=gpt-6.3-astra-medium`.
+The window also counts historical `gpt-6.3-astra-xhigh` completions under their original ID.
 Daily Codex totals include historical `sol62-high` rows.
 
 Calls run serially with a 120-second inference timeout. New work stops after

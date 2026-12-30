@@ -19,7 +19,8 @@ from tests.active_bot.test_collect_retry4 import fake_requests, reply
 from tests.active_bot.test_collect_subpages import ROOT, html, setup_run
 from tests.active_bot.test_collect_web import _fake_workset, _hours_answer
 
-MODEL = 'gpt-6.3-astra-xhigh'
+MODEL = 'gpt-6.3-astra-medium'
+OLD_MODEL = 'gpt-6.3-astra-xhigh'
 
 
 @pytest.fixture(autouse=True)
@@ -114,16 +115,16 @@ def test_supervised_check_before_receiving_input(tmp_path, monkeypatch, override
         assert command[command.index('--model') + 1] == 'gpt-6.3-astra'
         assert command[command.index('--sandbox') + 1] == 'read-only'
         assert {'--ignore-user-config', '--ignore-rules', '--ephemeral', '--strict-config',
-                'model_reasoning_effort="xhigh"', 'web_search="disabled"', 'mcp_servers={}',
+                'model_reasoning_effort="medium"', 'web_search="disabled"', 'mcp_servers={}',
                 'features.hooks=false', 'features.shell_tool=false', 'skills.include_instructions=false',
                 'features.skip_host_skill_discovery=true'} <= set(command)
         model, = json.loads((cwd.parent / 'models.json').read_text())['models']
         assert model['slug'] == 'gpt-6.3-astra' and model['shell_type'] == 'disabled'
-        assert [level['effort'] for level in model['supported_reasoning_levels']] == ['xhigh']
+        assert [level['effort'] for level in model['supported_reasoning_levels']] == ['medium']
         if cwd.parent.name == 'check':
             assert not frames and not read.called and prompt == b'Reply with isolation-ok.'
             assert 'openai_base_url="http://127.0.0.1:12345/v1"' in command
-            body = json.dumps({'model': 'gpt-6.3-astra', 'reasoning': {'effort': 'xhigh'},
+            body = json.dumps({'model': 'gpt-6.3-astra', 'reasoning': {'effort': 'medium'},
                                'tools': [], 'input': [], **override}).encode()
             sock = Mock()
             sock.makefile.return_value = BytesIO(
@@ -220,6 +221,7 @@ def test_ranking_plan_cache_and_shared_budget(env, calls, monkeypatch):
         ranked = rank()
         assert ranked['ranking']['model'] == MODEL and MODEL in config.ALLOWED_MODELS
         assert plan.validate_plan(ranked, ranked['day'])
+        assert OLD_MODEL in config.ALLOWED_MODELS and OLD_MODEL in config.PLAN_MODELS
         (settings.data_dir / 'plans' / (ranked['day'] + '.json')).unlink()
         assert rank()['ranking']['reason'] == 'decision_cached'
         with pytest.raises(CollectError, match='model_budget_exhausted'):
@@ -352,12 +354,12 @@ def test_expired_budget_skips_search(tmp_path, strict):
 
 def test_health_and_historical_daily_metrics(job, strict):
     with closing(runtime.connect(job.settings.active_dir)) as db:
-        for model, outcome in [('sol62-high', 'ok'), (MODEL, 'model_rate_limited')]:
+        for model, outcome in [('sol62-high', 'ok'), (OLD_MODEL, 'ok'), (MODEL, 'model_rate_limited')]:
             attempt = runtime.dispatched(db, 'codex', model, 'completion', job.clock, 10)
             runtime.finished(db, attempt, outcome)
         runtime.remember_health(db, 'codex', job.clock, 'rate_limited')
     report = ops_health._database('runtime', job.metrics.model_path, job.clock)
-    assert report['codex'] == 'held' and report['latest_100'] == {'model_rate_limited': 1}
+    assert report['codex'] == 'held' and report['latest_100'] == {'ok': 1, 'model_rate_limited': 1}
     row = capture(job)
-    assert row['provider_calls']['codex'] == 2
+    assert row['provider_calls']['codex'] == 3
     assert row['model_usage'] == {'deepseek_calls': 0, 'quota_stops': 1}

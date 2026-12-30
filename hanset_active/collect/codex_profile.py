@@ -19,7 +19,7 @@ class Pin(NamedTuple):
 
 
 LEGACY = Pin(VERSION, 'gpt-6.2-sol', 'high', 'sol62-high')
-ASTRA = Pin(b'codex-cli 0.180.0', 'gpt-6.3-astra', 'xhigh', 'gpt-6.3-astra-xhigh')
+ASTRA = Pin(b'codex-cli 0.180.0', 'gpt-6.3-astra', 'medium', 'gpt-6.3-astra-medium')
 
 # Model metadata overrides feature-level defaults in this CLI release.
 _MODEL = {

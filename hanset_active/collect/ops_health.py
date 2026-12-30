@@ -16,7 +16,7 @@ from hanset_active.config import REPO_ROOT
 from hanset_active.preflight import environment
 from hanset_active.util.timeutil import kst_now
 from . import CollectError, runtime
-from .codex_profile import ASTRA
+from .config import ASTRA_MODELS
 from .cron_install import FIELDS, valid_field
 from .deepseek import model_only
 from .diagnostic_db import ledger
@@ -57,8 +57,8 @@ def _database(name, path, clock):
                 result['diagnostic_columns'] = all(field in {row[1] for row in db.execute(
                     f'PRAGMA table_info({table})')} for table, field in (
                         ('model_usage', 'invalid_reason'), ('extraction_retries', 'retry_state')))
-                model_filter = 'AND model=?' if selected == 'codex' else ''
-                params = (selected, ASTRA.model) if model_filter else (selected,)
+                model_filter = 'AND model IN (?,?)' if selected == 'codex' else ''
+                params = (selected, *ASTRA_MODELS) if model_filter else (selected,)
                 result['latest_100'] = dict(db.execute(f"""SELECT
                     CASE WHEN outcome IN ('ok','model_invalid','model_insufficient_balance',
                     'model_rate_limited','model_timeout','model_transport','model_auth','model_budget_exhausted','dispatched')
