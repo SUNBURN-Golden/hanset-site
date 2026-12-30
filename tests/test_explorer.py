@@ -177,7 +177,7 @@ class Explorer(unittest.TestCase):
         mandatory = {'Closed', 'Booking', 'Who can use', 'Conditions', 'Age', 'Capacity', 'Session length',
                      'Time allowed', 'Entry', 'Non-guests', 'Open-air bath rules', 'Types · length'}
         for v in self.venues:
-            rows = [row for _, values in B.fact_groups(v) for row in values]
+            rows = [row for _, values in B.fact_groups(v, self.today) for row in values]
             _, sunday_claims = B.route_sunday_facts(v['facts'], v['facts_ko'])
             for key, value in v['facts']:
                 if value.strip() and (key.startswith('Hours') or key in mandatory):
@@ -308,7 +308,7 @@ class Explorer(unittest.TestCase):
     def test_conflicting_access_is_unresolved_not_a_checklist_claim(self):
         v = self.by_slug['paradise-hotel-busan']
         self.assertTrue(B.access_conflict(v))
-        rows = [row for _, values in B.fact_groups(v) for row in values]
+        rows = [row for _, values in B.fact_groups(v, self.today) for row in values]
         self.assertTrue(any(key == 'Visitor access' and value.startswith(B.UNKNOWN) for key, value in rows))
         for key, value in v['facts']:
             if key in ('Who can use', 'Non-guests'):
@@ -322,7 +322,7 @@ class Explorer(unittest.TestCase):
         self.assertEqual(len(packages), 10)
         self.assertEqual(len(B.SAUNA_PKG_KEYS), 11)
         for v in packages:
-            groups = dict(B.fact_groups(v))
+            groups = dict(B.fact_groups(v, self.today))
             glance = self.site.pages[f'/finder/{v["slug"]}/'].split('id="glance-heading"', 1)[1].split('</section>', 1)[0]
             outputs = (glance,)  # list cards are headline-only since PR #62
             for key, label in B.SAUNA_PKG_KEYS:
@@ -339,6 +339,56 @@ class Explorer(unittest.TestCase):
                     rendered = B.UNKNOWN if key in pending.get(v['slug'], set()) else value
                     for output in outputs:
                         self.assertIn(f'<strong>{B.E(label)}:</strong> {B.E(rendered)}', output)
+
+    def test_access_decisions_split_dropin_from_sauna(self):
+        boxes = [v for v in self.venues if v['kind_key'] == 'box']
+        saunas = [v for v in self.venues if v['kind_key'] == 'sauna']
+        decs = {v['slug']: B.access_decisions(v, self.today) for v in self.venues}
+
+        # Legacy startswith("yes") drop-in set documents the pre-existing mix being split.
+        legacy = [v for v in self.venues if (B.FOREIGNER.get(v['slug'], {}).get('dropin') or '').strip().lower().startswith('yes')]
+        self.assertEqual(len(legacy), 16)
+        self.assertEqual(sum(v['kind_key'] == 'sauna' for v in legacy), 11)
+        # Six of those positive drop-ins rest on a source claim, not an official fact.
+        source_claim = [v for v in legacy if B.evidence_status(v, (B.FOREIGNER.get(v['slug'], {}).get('dropin') or '')) == 'source_claim']
+        self.assertEqual(len(source_claim), 6)
+
+        # Gym drop-in is boxes only and positive only with official support.
+        gym_yes = [v['slug'] for v in boxes if decs[v['slug']]['gym_drop_in'].status == 'yes']
+        self.assertEqual(set(gym_yes), {'crossfit-hannam', 'crossfit-zest', 'crossfit-super-sapiens', 'crossfit-kilogram-tribe'})
+        self.assertTrue(all(decs[v['slug']]['gym_drop_in'].status != 'yes' for v in saunas))
+
+        # Sauna non-guest entry: yes / conditional / no; source-claim positives stay unknown.
+        yes = [v['slug'] for v in saunas if decs[v['slug']]['sauna_non_guest'].status == 'yes']
+        cond = [v['slug'] for v in saunas if decs[v['slug']]['sauna_non_guest'].status == 'conditional']
+        no = [v['slug'] for v in saunas if decs[v['slug']]['sauna_non_guest'].status == 'no']
+        self.assertEqual(set(yes), {'commodore-hotel-busan', 'orakai-cheonggyesan', 'heosimcheong-busan', 'termeden-icheon', 'spa-haesurang-busan'})
+        self.assertEqual(set(cond), {'sisu-house', 'solo-sauna-repo-noryangjin'})
+        self.assertEqual(len(no), 9)
+        for v in saunas:
+            if decs[v['slug']]['sauna_non_guest'].status == 'yes':
+                raw = B.FOREIGNER.get(v['slug'], {}).get('public_access') or B.FOREIGNER.get(v['slug'], {}).get('dropin') or ''
+                self.assertEqual(B.evidence_status(v, raw), 'fact', v['slug'])
+
+        # data-* attributes: drop-in cards are boxes, visitor cards are saunas.
+        for tag, a in Elements(self.site.pages['/finder/']).elements:
+            if tag == 'article' and 'data-slug' in a:
+                if a['data-dropin'] == '1':
+                    self.assertEqual(a['data-type'], 'box')
+                if a['data-visitor'] == '1':
+                    self.assertEqual(a['data-type'], 'sauna')
+
+        # English alone no longer grants access.
+        for slug in ('holis-training-club', 'heyday-cultures-crossfit'):
+            self.assertEqual(decs[slug]['sauna_non_guest'].status, 'unknown')
+            self.assertNotIn('data-visitor="1"', B.venue_card(self.by_slug[slug], self.today))
+
+    def test_box_guide_dropin_equals_gym_dropin_yes_set(self):
+        boxes = [v for v in self.venues if v['kind_key'] == 'box']
+        yes = [v['slug'] for v in boxes if B.access_decisions(v, self.today)['gym_drop_in'].status == 'yes']
+        guide = self.site.pages['/guides/crossfit-hyrox-drop-in-korea/']
+        table = guide.split('<table class="facts">', 1)[1].split('</table>', 1)[0]
+        self.assertEqual(re.findall(r'href="/finder/([^"]+)/"', table), yes)
 
     @patch.dict(B.CLOSED_ALL, {'park-hyatt-seoul': PARK_NOVEMBER})
     def test_closed_days_expire(self):
@@ -570,6 +620,15 @@ const minimal = boot('?city=busan', ['filters', 'f-count', 'f-empty', 'f-more-co
   'f-sub', 'f-sort', 'f-q', 'f-sunday', 'f-price', 'f-hyrox', 'f-cf']);
 assert.equal(minimal.visible().length, minimal.cards.filter(c => c.dataset.city === 'busan').length);
 minimal.reset(); assert.equal(minimal.visible().length, minimal.cards.length);
+s.change('dropin', true);
+assert.ok(s.visible().length > 0);
+assert.ok(s.visible().every(c => c.dataset.type === 'box'));
+s.reset();
+s.change('visitor', true);
+assert.ok(s.visible().length > 0);
+assert.ok(s.visible().every(c => c.dataset.type === 'sauna'));
+s.reset();
+assert.ok(s.ids['f-cold'].hasAttribute('disabled'));
 console.log('interaction checks OK');
 '''
 
@@ -618,6 +677,31 @@ class NoMapHelpers(unittest.TestCase):
                      'pin_glyph', 'city_tabs'):
             self.assertFalse(hasattr(B, name), name)
         self.assertFalse(any(name.startswith('MAP_') for name in vars(B)))
+
+
+def _finder_decision_attrs(finder_html):
+    attrs = {}
+    for tag, a in Elements(finder_html).elements:
+        if tag == 'article' and 'data-slug' in a:
+            attrs[a['data-slug']] = (a['data-dropin'], a['data-visitor'], a['data-cold'])
+    return attrs
+
+
+def test_decision_parity_between_languages():
+    today = dt.date(2026, 10, 23)
+    venues, events, *_ = B.load(today)
+    site = B.Site(today, True)
+    B.LC.set_lang('en')
+    B.build(site, venues, events, today)
+    B.LC.set_lang('ko')
+    B.build(site, B.localize_venues(venues), events, today)
+    B.LC.set_lang('en')
+    assert _finder_decision_attrs(site.pages['/finder/']) == _finder_decision_attrs(site.pages['/ko/finder/'])
+    for v in venues:
+        B.LC.set_lang('ko')
+        ko_dec = B.access_decisions(B.localize_venues([v])[0], today)
+        B.LC.set_lang('en')
+        assert ko_dec == B.access_decisions(v, today), v['slug']
 
 
 @pytest.mark.parametrize('lang', ['en', 'ko'])

@@ -131,7 +131,7 @@ def test_box_badges_distinguish_english_coach_from_english_page(venues):
 
 def test_missing_temperature_and_plunge_are_not_inferred_from_cold_shower(venues):
     v = venues['sisu-house']
-    rows = dict(dict(B.fact_groups(v))['Facilities & temperatures'])
+    rows = dict(dict(B.fact_groups(v, dt.date(2026, 11, 3)))['Facilities & temperatures'])
     assert rows['Cold bath temperature'] == B.UNKNOWN
     assert rows['Cold plunge'] == B.UNKNOWN
     assert 'Great cold plunge' not in B.amenity_labels(v)
@@ -140,7 +140,7 @@ def test_missing_temperature_and_plunge_are_not_inferred_from_cold_shower(venues
 
 def test_rich_groups_include_original_facilities_and_programs(venues):
     for v in venues.values():
-        groups = dict(B.fact_groups(v))
+        groups = dict(B.fact_groups(v, dt.date(2026, 11, 3)))
         assert 'Facilities & temperatures' in groups and 'Programs' in groups
         for label, value in v['facts']:
             if label in ('Facilities', 'Equipment (official)'):
@@ -150,6 +150,72 @@ def test_rich_groups_include_original_facilities_and_programs(venues):
     assert 'Day pass ₩30,000' in B.price_html(holis, dt.date(2026, 11, 3))
     assert '₩40,000' in B.price_short(holis)
     assert 'Day pass' not in B.price_short(holis)
+
+
+TODAY_NOV = dt.date(2026, 11, 3)
+
+
+@pytest.mark.parametrize('slug', ['holis-training-club', 'heyday-cultures-crossfit'])
+def test_english_only_never_grants_access(venues, slug):
+    v = venues[slug]
+    dec = B.access_decisions(v, TODAY_NOV)
+    assert dec['gym_drop_in'].status != 'yes'
+    assert dec['sauna_non_guest'].status == 'unknown'
+    assert 'data-visitor="1"' not in B.venue_card(v, TODAY_NOV)
+
+
+@pytest.mark.parametrize('slug', ['paradise-hotel-busan', 'shilla-jeju', 'signiel-busan', 'lotte-hotel-jeju'])
+def test_hotel_guests_only_is_a_negative_determination(venues, slug):
+    assert B.access_decisions(venues[slug], TODAY_NOV)['sauna_non_guest'].status == 'no'
+
+
+@pytest.mark.parametrize('slug', ['sisu-house', 'solo-sauna-repo-noryangjin'])
+def test_reservation_required_is_conditional(venues, slug):
+    dec = B.access_decisions(venues[slug], TODAY_NOV)['sauna_non_guest']
+    assert dec.status == 'conditional'
+    assert dec.note
+
+
+@pytest.mark.parametrize('slug', ['grand-josun-busan', 'novotel-ambassador-seoul-gangnam', 'park-hyatt-seoul', 'grand-hyatt-seoul'])
+def test_not_confirmed_never_becomes_no(venues, slug):
+    assert B.access_decisions(venues[slug], TODAY_NOV)['sauna_non_guest'].status == 'unknown'
+
+
+def test_positive_access_requires_official_evidence(venues, monkeypatch):
+    v = deepcopy(venues['crossfit-hannam'])
+    assert B.access_decisions(v, TODAY_NOV)['gym_drop_in'].status == 'yes'
+    for suffix in (' (venue reply, 2026-12-03)', ' (operator profile)'):
+        monkeypatch.setitem(B.FOREIGNER, v['slug'], dict(
+            B.FOREIGNER.get(v['slug'], {}), dropin='Yes. Drop-in rate listed.' + suffix))
+        dec = B.access_decisions(v, TODAY_NOV)
+        assert dec['gym_drop_in'].status == 'unknown', suffix
+        assert 'data-dropin="0"' in B.venue_card(v, TODAY_NOV)
+
+
+def test_cold_shower_and_warm_cold_bath_are_not_rapid_plunge(venues):
+    v = venues['sisu-house']
+    assert B.access_decisions(v, TODAY_NOV)['rapid_cold_plunge'].status == 'unknown'
+    warm = deepcopy(venues['orakai-cheonggyesan'])
+    warm['facts'] = [('Facilities', 'Cold bath 19–22°C')]
+    assert B.access_decisions(warm, TODAY_NOV)['rapid_cold_plunge'].status == 'unknown'
+    plunge = deepcopy(venues['orakai-cheonggyesan'])
+    plunge['facts'] = [('Cold plunge', 'Cold plunge 12°C')]
+    assert B.access_decisions(plunge, TODAY_NOV)['rapid_cold_plunge'].status == 'yes'
+
+
+@pytest.mark.parametrize('slug', ['grand-josun-busan', 'grand-josun-jeju', 'novotel-ambassador-seoul-gangnam', 'shilla-jeju'])
+def test_explicit_negative_cold_rows_are_published_as_no(venues, slug):
+    assert B.access_decisions(venues[slug], TODAY_NOV)['rapid_cold_plunge'].status == 'no'
+
+
+def test_no_positive_access_without_official_evidence(venues):
+    for v in venues.values():
+        for name in ('gym_drop_in', 'sauna_non_guest'):
+            fs = B.access_decisions(v, TODAY_NOV)[name]
+            if fs.status == 'yes':
+                assert B.evidence_status(v, fs.value) == 'fact', (v['slug'], name)
+                assert not B.NON_OFFICIAL.search(fs.value)
+                assert not B.REPLY_CITATION.search(fs.value)
 
 
 def test_third_party_price_and_hour_clues_are_redacted_everywhere(venues):
