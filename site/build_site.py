@@ -238,12 +238,12 @@ def guides(site, venues, today):
     safety = f'<p class="safety">{safety_text()}</p>'
     if LC.is_ko():
         bodies = {"tattoo-friendly-saunas-korea": "<h1>문신이 있다면 먼저 읽어 주세요.</h1><p class=\"lead\">일부 한국 사우나는 문신이 있으면 입장을 제한해요. 공식 페이지에 적힌 내용만 그대로 모았어요.</p>" + note + tbl(sau, "tattoo", "문신 규정") + safety,
-                  "hotel-saunas-korea-non-guests": "<h1>객실이 없어도 열리는 문이 있어요.</h1><p class=\"lead\">한국 호텔 사우나의 비투숙객 이용 조건을 공식 페이지에서 확인해 정리했어요.</p>" + note + tbl(hotels, "dropin", "방문객 이용") + safety,
-                  "crossfit-hyrox-drop-in-korea": "<h1>여행 중에도 운동을 이어 가요.</h1><p class=\"lead\">한국의 크로스핏·HYROX 박스예요. 드롭인과 영어 안내는 공식 페이지만 기준으로 해요.</p>" + note + tbl(box, "dropin", "드롭인") + "<h2>영어 안내</h2>" + tbl(box, "english", "영어")}
+                  "hotel-saunas-korea-non-guests": "<h1>객실이 없어도 열리는 문이 있어요.</h1><p class=\"lead\">한국 호텔 사우나의 비투숙객 입장 조건을 공식 페이지에서 확인해 정리했어요. 드롭인은 박스만, 사우나는 비투숙객 입장 조건으로 따로 안내해요.</p>" + note + tbl(hotels, "dropin", "방문객 이용") + safety,
+                  "crossfit-hyrox-drop-in-korea": "<h1>여행 중에도 운동을 이어 가요.</h1><p class=\"lead\">한국의 크로스핏·HYROX 박스예요. 드롭인은 박스만, 사우나는 비투숙객 입장 조건으로 따로 안내해요. 드롭인과 영어 안내는 공식 페이지만 기준으로 해요.</p>" + note + tbl(box, "dropin", "드롭인") + "<h2>영어 안내</h2>" + tbl(box, "english", "영어")}
     else:
         bodies = {"tattoo-friendly-saunas-korea": "<h1>Tattoos? Read this first.</h1><p class=\"lead\">Some Korean saunas limit entry with tattoos. Here’s exactly what each official page says. Nothing more.</p>" + note + tbl(sau, "tattoo", "Tattoo rule") + safety,
-                  "hotel-saunas-korea-non-guests": "<h1>No room? Some doors still open.</h1><p class=\"lead\">Hotel saunas in Korea. Here’s what their official pages say about access without a room booking.</p>" + note + tbl(hotels, "dropin", "Open to visitors?") + safety,
-                  "crossfit-hyrox-drop-in-korea": "<h1>Traveling? Keep training.</h1><p class=\"lead\">CrossFit and HYROX boxes in Korea. Drop-in and English support, from official pages only.</p>" + note + tbl(box, "dropin", "Drop-in") + "<h2>English support</h2>" + tbl(box, "english", "English")}
+                  "hotel-saunas-korea-non-guests": "<h1>No room? Some doors still open.</h1><p class=\"lead\">Hotel saunas in Korea. Here’s what their official pages say about access without a room booking. Sauna access is listed as a non-guest entry condition; drop-in covers boxes separately.</p>" + note + tbl(hotels, "dropin", "Open to visitors?") + safety,
+                  "crossfit-hyrox-drop-in-korea": "<h1>Traveling? Keep training.</h1><p class=\"lead\">CrossFit and HYROX boxes in Korea. Drop-in covers CrossFit/HYROX boxes; sauna access is listed separately as a non-guest entry condition. Drop-in and English support, from official pages only.</p>" + note + tbl(box, "dropin", "Drop-in") + "<h2>English support</h2>" + tbl(box, "english", "English")}
     by_slug = {v["slug"]: v for v in venues}
     crow = "".join(f'<tr><th><a href="{U("/finder/" + k + "/")}">{E(by_slug[k]["title"])}</a><br><span class="muted">{E(by_slug[k]["city_ko"])}</span></th><td>{E(KO.closed(c["closed"]) if LC.is_ko() else c["closed"])}</td>'
                    f'<td>{closure_provenance(c, today)}</td></tr>'
@@ -618,6 +618,17 @@ def display_value(v, key, value):
     return value or UNKNOWN
 
 
+def _cold_plunge(key, value):
+    """Bind the temperature to the bath, not a sauna or a cold shower.
+
+    Shared by the amenity badge and the rapid-cold-plunge decision so both
+    agree on the single ≤15°C definition."""
+    text = (key + ": " + value).lower()
+    if "급냉탕" in text: return True
+    matches = re.findall(r"cold (?:bath|plunge|pool)(?: temperature)?[\s:=(]*(\d+(?:\.\d+)?)(?:\s*[~–-]\s*(\d+(?:\.\d+)?))?\s*(?:°\s*c|℃)", text)
+    return bool(matches) and all(float(t) <= 15 for pair in matches for t in pair if t)
+
+
 def amenity_labels(v):
     """Small, conservative badges from positive own-source statements only."""
     rows = [(k.lower(), val.lower()) for k, val in v["facts"] if evidence_status(v, val) == "fact"]
@@ -626,13 +637,7 @@ def amenity_labels(v):
     labels = []
     def has(pattern): return any(re.search(pattern, k + " " + val) for k, val in rows)
     if v["kind_key"] == "sauna":
-        def cold_plunge(key, value):
-            # Bind the temperature to the bath, not a sauna or a cold shower.
-            text = key + ": " + value
-            if "급냉탕" in text: return True
-            matches = re.findall(r"cold (?:bath|plunge|pool)(?: temperature)?[\s:=(]*(\d+(?:\.\d+)?)(?:\s*[~–-]\s*(\d+(?:\.\d+)?))?\s*(?:°\s*c|℃)", text)
-            return bool(matches) and all(float(t) <= 15 for pair in matches for t in pair if t)
-        cold = any(cold_plunge(k, val) for k, val in rows)
+        cold = any(_cold_plunge(k, val) for k, val in rows)
         if cold: labels.append(shown("Great cold plunge"))
         if has(r"dry (?:and wet )?sauna|wet and dry sauna|건식"): labels.append(shown("Dry sauna"))
         if has(r"wet (?:and dry )?sauna|dry and wet (?:\(steam\) )?sauna|steam sauna|습식"): labels.append(shown("Wet/Steam"))
@@ -652,22 +657,138 @@ def amenity_badges(v, limit=None):
             "".join(badge(label) for label in labels[:limit]) + '</div>') if labels else ""
 
 
-def confirmed_dropin(v):
-    value = (FOREIGNER.get(v["slug"]) or {}).get("dropin") or ""
-    return value.strip().lower().startswith("yes")
+class FieldStatus(NamedTuple):
+    status: str   # "yes" | "no" | "conditional" | "unknown"
+    value: str    # raw English evidence text ("" if none) — feeds fact_provenance
+    note:  str    # short restriction text for compact surfaces ("" if none)
 
 
-def confirmed_visitor(v):
-    data = FOREIGNER.get(v["slug"]) or {}
-    dropin = (data.get("dropin") or "").strip().lower()
-    english = (data.get("english") or "").strip().lower()
-    english_ok = bool(english) and not english.startswith(("not ", "no")) and "not confirmed" not in english
-    return dropin.startswith("yes") or english_ok
+_ACCESS_CONDITION = re.compile(
+    r"\b(?:advance\s+)?(?:reservation|booking)|request\s+form"
+    r"|\b(?:email|dm|form|appointment|apply|reserve)\b", re.I)
+_GENDER_NOTE = re.compile(r"\b(?:adult\s+)?(?:men|women)(?:\s+only)?\b", re.I)
+_COLD_KEY = re.compile(r"cold (?:bath|plunge|pool)|급냉탕", re.I)
+_COLD_NEGATIVE = re.compile(r"\bno\b|\bnot\b|없음|없어요|not have", re.I)
 
 
-def confirmed_cold(v):
-    labels = amenity_labels(v)
-    return "Great cold plunge" in labels or "냉탕이 좋아요" in labels
+def _access_polarity(text):
+    """Classify a positive/negative access statement. Pending wins over "no"."""
+    t = (text or "").strip()
+    if (not t or not _is_confirmed(t) or PENDING_CLAIM.search(t)
+            or t.lower().rstrip(".") in ("unknown", "n/a", "not applicable", "tbd")):
+        return "unknown"
+    low = t.lower()
+    if low.startswith("no"):
+        return "no"
+    if low.startswith("yes"):
+        return "conditional" if _ACCESS_CONDITION.search(t) else "yes"
+    return "unknown"
+
+
+def _access_note(status, text):
+    if status == "yes":
+        m = _GENDER_NOTE.search(text)
+        return m.group(0).strip() if m else ""
+    if status == "conditional":
+        m = _ACCESS_CONDITION.search(text)
+        return m.group(0).strip() if m else ""
+    return ""
+
+
+def _officially_supported(v, raw, today):
+    # A positive "yes" needs fact + no reply + a dated official check, and must
+    # carry no non-official marker ("operator profile", "Source claim", …).
+    return (guide_policy_supported(v, raw, today)
+            and not NON_OFFICIAL.search(raw)
+            and not REPLY_CITATION.search(raw))
+
+
+def _access_decision(v, raw, today):
+    status = _access_polarity(raw)
+    note = _access_note(status, raw)
+    if status == "yes":
+        return FieldStatus("yes", raw, note) if _officially_supported(v, raw, today) else FieldStatus("unknown", raw, "")
+    if status == "conditional":
+        # Positive with a reservation/booking condition; a claim needs a usable source.
+        if evidence_status(v, raw) == "unverified":
+            return FieldStatus("unknown", raw, "")
+        return FieldStatus("conditional", raw, note)
+    if status == "no":
+        return FieldStatus("no", raw, "")
+    return FieldStatus("unknown", raw, "")
+
+
+def _english_support(v, raw, today):
+    if not raw or not _is_confirmed(raw) or PENDING_CLAIM.search(raw):
+        return FieldStatus("unknown", raw, "")
+    if raw.strip().lower().startswith("no"):
+        return FieldStatus("no", raw, "")
+    if _officially_supported(v, raw, today):
+        return FieldStatus("yes", raw, "")
+    return FieldStatus("conditional", raw, "")
+
+
+def _rapid_cold_plunge(v):
+    """Split 급랭탕 (cold plunge ≤ 15°C) from regular cold baths and cold showers."""
+    positive = negative = None
+    for k, val in v["facts"]:
+        if not _COLD_KEY.search(k):
+            continue
+        if _COLD_NEGATIVE.search(val):
+            negative = negative or val
+        elif evidence_status(v, val) == "fact" and _cold_plunge(k, val):
+            positive = positive or val
+    if positive is not None:
+        return FieldStatus("yes", positive, "")
+    if negative is not None:
+        return FieldStatus("no", negative, "")
+    return FieldStatus("unknown", "", "")
+
+
+def access_decisions(v, today):
+    """One language-neutral pass, splitting drop-in, sauna entry, English and cold."""
+    data = FOREIGNER.get(v["slug"], {})
+    if v["kind_key"] == "box":
+        gym = _access_decision(v, data.get("dropin") or "", today)
+    else:
+        gym = FieldStatus("unknown", "", "")
+    if v["kind_key"] == "sauna":
+        raw = data.get("public_access") if "public_access" in data else data.get("dropin") or ""
+        sauna = _access_decision(v, raw, today)
+    else:
+        sauna = FieldStatus("unknown", "", "")
+    english = _english_support(v, data.get("english") or "", today)
+    cold = _rapid_cold_plunge(v) if v["kind_key"] == "sauna" else FieldStatus("unknown", "", "")
+    return {"gym_drop_in": gym, "sauna_non_guest": sauna,
+            "english_support": english, "rapid_cold_plunge": cold}
+
+
+def access_status_label(fs, kind_key):
+    if fs.status == "yes":
+        return shown("Open to drop-in") if kind_key == "box" else shown("Open to visitors")
+    if fs.status == "conditional":
+        return shown("Conditional")
+    if fs.status == "no":
+        return shown("Guests only")
+    return shown("Pending")
+
+
+def visitors_cell(v, today):
+    dec = access_decisions(v, today)
+    fs = dec["gym_drop_in"] if v["kind_key"] == "box" else dec["sauna_non_guest"]
+    label = access_status_label(fs, v["kind_key"])
+    if fs.status == "yes" and fs.note:
+        return label + " · " + shown(fs.note)
+    return label
+
+
+def cold_cell(v, today):
+    fs = access_decisions(v, today)["rapid_cold_plunge"]
+    if fs.status == "yes":
+        return shown("Yes")
+    if fs.status == "no":
+        return shown("No")
+    return shown("Pending")
 
 
 def save_button(v):
@@ -678,20 +799,14 @@ def save_button(v):
 def fact_strip(v, today):
     price, evidence = compact_price(v, today)
     price = price or E(shown("Pending"))
-    dropin = ((FOREIGNER.get(v["slug"]) or {}).get("dropin") or "").strip()
-    if confirmed_dropin(v):
-        visitor = shown("Open to visitors")
-    elif dropin and _is_confirmed(dropin):
-        visitor = shown("See venue rules")
-    else:
-        visitor = shown("Pending")
-    cold = shown("Yes") if confirmed_cold(v) else shown("Pending")
+    visitor = visitors_cell(v, today)
+    cold = cold_cell(v, today)
     checked = dot(v["last_verified"]) if v["last_verified"] else shown("date not confirmed")
     source = source_host_label(v["source"]) if v.get("source") else shown("Pending")
     if LC.is_ko() and source == "Official page":
         source = "공식 페이지"
     cells = ((shown("Checked"), E(checked)), (shown("Price"), price), (shown("Visitors"), E(visitor)),
-             (shown("Cold plunge"), E(cold)), (shown("Source"), E(source)))
+             (shown("Rapid cold plunge"), E(cold)), (shown("Source"), E(source)))
     items = "".join(f'<li><span>{label}</span><b>{value}</b></li>' for label, value in cells)
     aria = "확인된 사실" if LC.is_ko() else "Checked facts"
     return f'<ul class="fact-strip spec-grid" aria-label="{aria}">{items}</ul>{evidence}'
@@ -1044,11 +1159,12 @@ def is_hours_key(key, value):
             or (key == "open gym" and "₩" not in value))
 
 
-def fact_groups(v):
+def fact_groups(v, today):
     """Map original conditions verbatim, with Sunday claims scoped to their evidence."""
     routed, _ = route_sunday_facts(v["facts"], v["facts_ko"])
     facts = [row for row in routed if row[1].strip()]
     visitor = FOREIGNER.get(v["slug"], {})
+    dec = access_decisions(v, today)
     hours, access, rules = [], [], []
     for row in facts:
         k, val = row
@@ -1076,16 +1192,19 @@ def fact_groups(v):
         tattoo_row = (key if price_or_schedule(key, value) else "Tattoos", value)
     rules.insert(0, tattoo_row)
     access_facts = [(k, val) for k, val in access if k in ("Who can use", "Non-guests", "Entry")]
+    has_public_access = v["kind_key"] == "sauna" and "public_access" in visitor
     if access_conflict(v):
         access.insert(0, ("Visitor access", UNKNOWN + " · Official page and venue reply differ; confirm with the venue."))
-    elif not access_facts:
-        visitor_access = visitor.get("dropin") or UNKNOWN
-        if re.search(r"pending|not stated|not confirmed", visitor_access, re.I):
-            visitor_access = UNKNOWN
-        access.insert(0, VisitorFact("Visitor access", visitor_access))
-    elif (all(re.search(r"pending|not stated|not confirmed", val, re.I) for _, val in access_facts)
-          or re.search(r"pending|not stated|not confirmed", visitor.get("dropin", ""), re.I)):
-        access.insert(0, ("Visitor access", UNKNOWN))
+    elif has_public_access:
+        pass  # the package loop below adds the "General public access" row (same source)
+    else:
+        fs = dec["gym_drop_in"] if v["kind_key"] == "box" else dec["sauna_non_guest"]
+        value = fs.value if fs.status in ("yes", "conditional", "no") else UNKNOWN
+        if not access_facts:
+            access.insert(0, VisitorFact("Visitor access", value))
+        elif (all(re.search(r"pending|not stated|not confirmed", val, re.I) for _, val in access_facts)
+              or fs.status == "unknown"):
+            access.insert(0, ("Visitor access", value))
     if v["kind_key"] == "sauna":
         for key, label in SAUNA_PKG_KEYS:
             if key not in visitor:
@@ -1110,10 +1229,13 @@ def fact_groups(v):
         confirmed_facilities = [(k, val) for k, val in facilities if evidence_status(v, val) == "fact"]
         for label, pattern in (("Sauna temperature", r"sauna(?: temperature)?[\s:=(]*\d+\s*[°℃]"),
                                ("Cold bath temperature", r"cold (?:bath|plunge|pool)(?: temperature)?[\s:=(]*\d+\s*[°℃]"),
-                               ("Cold plunge", r"cold (?:bath|plunge|pool)"),
                                ("Hot / warm baths", r"(?:hot|warm) (?:bath|pool)")):
             if not any(re.search(pattern, k + " " + val, re.I) for k, val in confirmed_facilities):
                 facilities.append((label, UNKNOWN))
+        # 급랭탕 (rapid cold plunge ≤ 15°C) is a separate decision from the regular
+        # cold-bath temperature row; "unknown" means unconfirmed, not "no facility".
+        cold = dec["rapid_cold_plunge"]
+        facilities.append(("Cold plunge", cold.value if cold.status in ("yes", "no") else UNKNOWN))
     return [("Hours & Closed", hours), ("Access / Booking", access), ("Visitor / Tattoo rules", rules),
             ("Facilities & temperatures", facilities), ("Programs", programs or [("Programs", UNKNOWN)])]
 
@@ -1696,7 +1818,7 @@ def compact_price(v, today, claim=_PRICE_UNSET):
 
 def venue_facts(v, today):
     groups = []
-    for label, rows in fact_groups(v):
+    for label, rows in fact_groups(v, today):
         essential, extra = [], []
         for row in rows:
             key, value = row
@@ -1720,7 +1842,7 @@ def venue_facts(v, today):
 
 def detail_facts(v, today):
     """Order the existing publication decisions without changing evidence or wording."""
-    groups = dict(fact_groups(v))
+    groups = dict(fact_groups(v, today))
     access = groups["Access / Booking"]
     rules = groups["Visitor / Tattoo rules"]
     booking_keys = {"Booking", "Booking method", "Request", "Korean phone number", "Foreign card payment"}
@@ -1837,8 +1959,8 @@ def venue_contents(v, today, *, show_sunday=False, price_claim=_PRICE_UNSET):
         sun = KO.SUN_TXT[v["sunday"]] if LC.is_ko() else SUN_TXT[v["sunday"]]
         sunday = f'<div class="chips card-sunday">{badge(sun)}{freshness(checked, today)}</div>'
     place = v["location"] if LC.is_ko() else (v["area"] or v["location"])
-    visitors = shown("Open") if confirmed_dropin(v) else (shown("See rules") if _is_confirmed(((FOREIGNER.get(v["slug"]) or {}).get("dropin") or "")) else shown("Pending"))
-    cold = shown("Yes") if confirmed_cold(v) else shown("Pending")
+    visitors = visitors_cell(v, today)
+    cold = cold_cell(v, today)
     checked_txt = dot(v["last_verified"]) if v["last_verified"] else shown("date not confirmed")
     href = U(f'/finder/{v["slug"]}/')
     return (f'<a class="card-media" href="{href}" tabindex="-1" aria-hidden="true">{venue_media(v)}</a>'
@@ -1847,7 +1969,7 @@ def venue_contents(v, today, *, show_sunday=False, price_claim=_PRICE_UNSET):
             f'{(" · " + price) if price else ""}</p>{evidence}'
             f'<p class="card-status"><span><b>{shown("Checked")}</b> {checked_txt}</span>'
             f'<span><b>{shown("Visitors")}</b> {visitors}</span>'
-            f'<span><b>{shown("Cold plunge")}</b> {cold}</span></p>'
+            f'<span><b>{shown("Rapid cold plunge")}</b> {cold}</span></p>'
             f'{sunday}{amenity_badges(v, limit=3)}'
             f'<div class="card-tools">{save_button(v)}</div>'
             f'<p class="card-evidence">{fact_provenance(v, "Venue information", today, link_claims=True)}</p></div>')
@@ -1857,9 +1979,10 @@ def venue_place(v):
 
 def venue_card(v, today, *, preview=False):
     price_claim = headline_publication(v, today)
+    dec = access_decisions(v, today)
     checked = v["last_verified"].isoformat() if v["last_verified"] else ""
     attrs = (f'data-slug="{v["slug"]}" data-city="{v["city_key"]}" data-type="{v["kind_key"]}" data-sunday="{v["sunday"]}" data-price="{int(price_claim is not None)}" data-cf="{1 if v["off"]["cf"] else 0}" data-hyrox="{1 if v["off"]["hyrox"] else 0}" data-sub="{v["sub"]}" data-order="{v["order"]}" data-date="{checked}" data-title="{E(v["title"])}" '
-             f'data-dropin="{1 if confirmed_dropin(v) else 0}" data-cold="{1 if confirmed_cold(v) else 0}" data-visitor="{1 if confirmed_visitor(v) else 0}" '
+             f'data-dropin="{1 if dec["gym_drop_in"].status == "yes" else 0}" data-cold="{1 if dec["rapid_cold_plunge"].status == "yes" else 0}" data-visitor="{1 if dec["sauna_non_guest"].status == "yes" else 0}" '
              f'data-place="{E(venue_place(v))}" data-name="{E(search_text(v))}"')
     extra = (f'<button type="button" class="preview-btn" data-preview="{E(v["slug"])}">{shown("Preview")}</button>' if preview else "")
     body = venue_contents(v, today, show_sunday=True, price_claim=price_claim)
@@ -2060,8 +2183,8 @@ def place_sheet(venues, today):
     for v in venues:
         price, evidence = compact_price(v, today)
         price = price or E(shown("Pending"))
-        visitor = shown("Open to visitors") if confirmed_dropin(v) else shown("Pending")
-        cold = shown("Yes") if confirmed_cold(v) else shown("Pending")
+        visitor = visitors_cell(v, today)
+        cold = cold_cell(v, today)
         checked = dot(v["last_verified"]) if v["last_verified"] else shown("date not confirmed")
         source = source_host_label(v["source"]) if v.get("source") else shown("Pending")
         if LC.is_ko() and source == "Official page":
@@ -2073,7 +2196,7 @@ def place_sheet(venues, today):
             f'<p class="sheet-place">{E(place)}</p>'
             f'<ul class="sheet-facts"><li><span>{shown("Checked")}</span><b>{E(checked)}</b></li>'
             f'<li><span>{shown("Price")}</span><b>{price}</b></li><li><span>{shown("Visitors")}</span><b>{E(visitor)}</b></li>'
-            f'<li><span>{shown("Cold plunge")}</span><b>{E(cold)}</b></li><li><span>{shown("Source")}</span><b>{E(source)}</b></li></ul>{evidence}'
+            f'<li><span>{shown("Rapid cold plunge")}</span><b>{E(cold)}</b></li><li><span>{shown("Source")}</span><b>{E(source)}</b></li></ul>{evidence}'
             f'<div class="sheet-actions"><a class="btn btn-d" href="{U("/finder/" + v["slug"] + "/")}">{shown("See details")}</a>'
             f'<a class="btn btn-o" href="{E(map_url(v))}" rel="noopener noreferrer">{shown("Directions")}</a>'
             f'{save_button(v)}</div></article>')
@@ -2090,18 +2213,23 @@ def place_pins(venues):
 def explorer_html(venues, ordered, today):
     cnt = len(venues)
     city_count = lambda key: sum(v["city_key"] == key for v in venues)
+    cold_yes = sum(1 for v in venues if access_decisions(v, today)["rapid_cold_plunge"].status == "yes")
     if LC.is_ko():
         cities = [("", "전체"), ("seoul", "서울"), ("busan", "부산"), ("jeju", "제주"), ("gyeonggi", "경기")]
         types = [("", "전체"), ("box", "크로스핏 · HYROX 박스"), ("sauna", "사우나")]
+        cold_chip = ('<label class="chip-check"><input id="f-cold" type="checkbox"> 급랭탕</label>' if cold_yes else
+                     '<label class="chip-check"><input id="f-cold" type="checkbox" disabled> 급랭탕</label>'
+                     ' <span class="muted">급랭탕이 공식 확인된 곳이 아직 없어요. 일반 냉탕·냉수 샤워와는 달라요.</span>')
         return f'''
 <form class="filters" aria-label="필터">
  <div class="fgroup"><span>도시</span><div class="seg" data-seg="city" role="group" aria-label="도시">{"".join(f'<button type="button" data-v="{k}" aria-pressed="false">{E(t)}</button>' for k, t in cities)}</div></div>
  <div class="fgroup"><span>유형</span><div class="seg" data-seg="type" role="group" aria-label="유형">{"".join(f'<button type="button" data-v="{k}" aria-pressed="false">{E(t)}</button>' for k, t in types)}</div></div>
  <div class="fgroup"><label for="f-q">이름이나 지역 검색</label><input id="f-q" type="search" placeholder="예: 한남, 부산, 호텔" autocomplete="off"></div>
  <div class="fgroup"><span>이용</span><div class="seg" role="group" aria-label="이용">
- <label class="chip-check"><input id="f-dropin" type="checkbox"> 드롭인</label>
- <label class="chip-check"><input id="f-cold" type="checkbox"> 냉탕</label>
- <label class="chip-check"><input id="f-visitor" type="checkbox"> 방문객 이용</label>
+ <label class="chip-check"><input id="f-dropin" type="checkbox"> 운동 드롭인</label>
+ {cold_chip}
+ <label class="chip-check"><input id="f-visitor" type="checkbox"> 사우나 입장 (비투숙객)</label>
+ <p class="muted">드롭인은 박스, 사우나 입장은 비투숙객 기준이에요. 급랭탕(15℃ 이하 냉수풀)만 냉탕 필터에 포함돼요.</p>
  </div></div>
  <details class="more-filters"><summary>필터 더보기 <span id="f-more-count"></span></summary><div class="more-filter-fields">
  <div class="fgroup"><label for="f-sub">사우나 유형</label><select id="f-sub"><option value="">전체</option><option value="hotel">호텔 사우나</option><option value="boutique">부티크 사우나</option><option value="spa">대형 스파 · 온천</option></select></div>
@@ -2139,15 +2267,19 @@ def explorer_html(venues, ordered, today):
 <noscript><p class="muted">필터는 자바스크립트가 필요해요. 전체 목록은 없이도 볼 수 있어요.</p></noscript>'''
     seg = lambda g, items: '<div class="seg" data-seg="%s" role="group" aria-label="%s">' % (g, g.title()) + "".join(f'<button type="button" data-v="{k}" aria-pressed="false">{E(t)}</button>' for k, t in items) + "</div>"
     place_word = lambda n: "place" if n == 1 else "places"
+    cold_chip = ('<label class="chip-check"><input id="f-cold" type="checkbox"> Rapid cold plunge</label>' if cold_yes else
+                 '<label class="chip-check"><input id="f-cold" type="checkbox" disabled> Rapid cold plunge</label>'
+                 ' <span class="muted">No venue&#x27;s rapid cold plunge is officially confirmed yet. Different from a regular cold bath or cold shower.</span>')
     return f'''
 <form class="filters" aria-label="Filters">
  <div class="fgroup"><span>City</span>{seg("city", [("", "All"), ("seoul", "Seoul"), ("busan", "Busan"), ("jeju", "Jeju"), ("gyeonggi", "Gyeonggi")])}</div>
  <div class="fgroup"><span>Type</span>{seg("type", [("", "All"), ("box", "CrossFit · HYROX boxes"), ("sauna", "Saunas")])}</div>
  <div class="fgroup"><label for="f-q">Search name or area</label><input id="f-q" type="search" placeholder="e.g. Hannam, Busan, hotel" autocomplete="off"></div>
  <div class="fgroup"><span>Visit</span><div class="seg" role="group" aria-label="Visit">
- <label class="chip-check"><input id="f-dropin" type="checkbox"> Drop-in</label>
- <label class="chip-check"><input id="f-cold" type="checkbox"> Cold plunge</label>
- <label class="chip-check"><input id="f-visitor" type="checkbox"> Visitor-friendly</label>
+ <label class="chip-check"><input id="f-dropin" type="checkbox"> Gym drop-in</label>
+ {cold_chip}
+ <label class="chip-check"><input id="f-visitor" type="checkbox"> Sauna entry (non-guests)</label>
+ <p class="muted">Drop-in covers boxes; sauna entry means non-guests. Only rapid cold plunge (cold pool ≤ 15°C) is in the cold filter.</p>
  </div></div>
  <details class="more-filters"><summary>More filters <span id="f-more-count"></span></summary><div class="more-filter-fields">
  <div class="fgroup"><label for="f-sub">Sauna type</label><select id="f-sub"><option value="">All</option><option value="hotel">Hotel Saunas</option><option value="boutique">Boutique Saunas</option><option value="spa">Large Spa · Hot Spring</option></select></div>
