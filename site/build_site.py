@@ -1525,6 +1525,35 @@ def closure_record_coverage(record, value):
     return covered == dates if covered else None
 
 
+class ClosureSchedule(NamedTuple):
+    sunday: str
+    closed: str
+    occurrences: list
+    sunday_closure: bool
+    until: str
+    has_schedule: bool
+
+
+def closure_schedule(v, today):
+    """Published schedule facts for the visit-date glance: Sunday status plus any
+    active closure, its concrete occurrence dates and its expiry."""
+    c = active_closed(today).get(v["slug"])
+    applies = bool(c and venue_closure_applies(v, c))
+    closed = c["closed"] if applies else ""
+    occurrences = []
+    if applies:
+        occurrences = sorted(f"{year:04d}-{month:02d}-{day:02d}"
+                             for year, month, day in closure_occurrence_dates(closed) if year is not None)
+    return ClosureSchedule(
+        sunday=v["sunday"],
+        closed=closed,
+        occurrences=occurrences,
+        sunday_closure=bool(applies and closed == SUNDAY_CLOSURE),
+        until=(c.get("until") or "") if applies else "",
+        has_schedule=bool(v["sunday"] in ("yes", "no") or applies),
+    )
+
+
 def restates_nonofficial(v, key, value):
     scope = claim_scope(key, value)
     tokens = claim_tokens(value, scope)
@@ -2070,6 +2099,7 @@ def detail_facts(v, today):
         past_rows.extend(expired)
         block, missing = [], []
         hours_shown = False
+        english_visible = False
         if heading == "Price":
             block.append(price_html(v, today))
         for row in rows:
@@ -2087,8 +2117,16 @@ def detail_facts(v, today):
                 block.append(line)
                 if row[0].lower().startswith(("hours", "class times", "timetable")):
                     hours_shown = True
+                if row[0] in ("English support", "English support / guide"):
+                    english_visible = True
         if heading == "Hours & Closed" and not hours_shown:
             block.insert(0, '<span class="unk">' + ("운영시간은 공식 확인 중이에요." if LC.is_ko() else "Hours pending official confirmation.") + '</span>')
+        if heading == "Hours & Closed":
+            closure_line = closure_glance_line(v, today)
+            if closure_line:
+                block.append(closure_line)
+        if heading == "Entry & visitor rules" and not english_visible:
+            block.append(english_glance_line(v, today))
         if block:
             visible.append(f'<div><h3>{E(shown(heading))}</h3>{"".join(block)}</div>')
         if missing:
@@ -2122,6 +2160,111 @@ def detail_facts(v, today):
                  + "".join(pending) + notes + '</details>')
     past = past_facts_block(past_rows, v)
     return '<div class="glance-grid">' + "".join(visible) + '</div>' + extra, "".join(source), checklist, past
+
+
+def closure_glance_line(v, today):
+    """Active closure for the first-screen glance, same source and check date as the notes table.
+
+    A plain Sunday closure is already stated by the Sunday status row, so only
+    specific-date / other closures are added here to avoid duplicating it."""
+    c = active_closed(today).get(v["slug"])
+    if not c or not venue_closure_applies(v, c) or c["closed"] == SUNDAY_CLOSURE:
+        return ""
+    closed = KO.closed(c["closed"]) if LC.is_ko() else c["closed"]
+    return (f'<span class="fact-line"><strong>{E(shown("Closed on"))}:</strong> {E(closed)}'
+            f'<small class="fact-source">{closure_provenance(c, today)}</small></span>')
+
+
+def english_glance_line(v, today):
+    """Explicit English-support line for the glance; never omitted, unconfirmed stays pending."""
+    dec = access_decisions(v, today)["english_support"]
+    value = dec.value if dec.status in ("yes", "conditional", "no") and dec.value else UNKNOWN
+    row = VisitorFact("English support", value)
+    return (f'<span class="fact-line"><strong>{E(shown("English support"))}:</strong> '
+            f'{fact_value_html(row, v, today, compact=True)}</span>')
+
+
+def visit_date_html(v, today):
+    sched = closure_schedule(v, today)
+    closed_text = KO.closed(sched.closed) if LC.is_ko() else sched.closed
+    if LC.is_ko():
+        if sched.has_schedule:
+            parts = []
+            if sched.sunday in ("yes", "no"):
+                parts.append(KO.SUN_TXT[sched.sunday])
+            if sched.closed:
+                parts.append("휴무일 " + closed_text)
+            base = " · ".join(parts) or "운영 일정 확인됨"
+        else:
+            base = "운영 일정 확인 중 — 영업 여부는 표시하지 않아요."
+    else:
+        if sched.has_schedule:
+            parts = []
+            if sched.sunday in ("yes", "no"):
+                parts.append(SUN_TXT[sched.sunday])
+            if sched.closed:
+                parts.append("Closed: " + closed_text)
+            base = " · ".join(parts) or "Schedule confirmed"
+        else:
+            base = "Operating schedule unconfirmed — we do not show open/closed status."
+    return (f'<div class="visit-date" id="visit-date"'
+            f' data-sunday="{sched.sunday}" data-closed="{E(closed_text)}"'
+            f' data-occurrences="{",".join(sched.occurrences)}"'
+            f' data-sunday-closure="{1 if sched.sunday_closure else 0}"'
+            f' data-until="{E(sched.until)}">'
+            f'<label for="visit-date-input">{E(shown("Planned visit date (optional)"))}</label>'
+            f'<input type="date" id="visit-date-input" min="{today.isoformat()}">'
+            f'<p class="visit-date-status" id="visit-date-status">{E(base)}</p></div>')
+
+
+KO_ADDRESS_KEYS = ("주소(공식)", "지점·주소(공식)", "주소", "도로명 주소")
+KO_OFFICIAL_ADDR = re.compile(r"공식|HANSET 에디터 확인")
+KO_NONOFFICIAL_ADDR = re.compile(r"제3자|비공식|미확인")
+
+
+def _verified_ko_addr(facts_ko):
+    """First officially-verified Korean address, with its citation stripped.
+
+    Only explicitly official keys ("주소(공식)" / "지점·주소(공식)") or values whose
+    citation carries an official/check marker and no third-party or unverified
+    marker qualify, so a copied address is never a stripped third-party clue."""
+    for k, val in facts_ko:
+        if "공식" in k and k in KO_ADDRESS_KEYS:
+            addr = CLAIM_CITATION_START.split(val, maxsplit=1)[0].strip()
+            if addr:
+                return addr
+    for k, val in facts_ko:
+        if k in KO_ADDRESS_KEYS and KO_OFFICIAL_ADDR.search(val) and not KO_NONOFFICIAL_ADDR.search(val):
+            addr = CLAIM_CITATION_START.split(val, maxsplit=1)[0].strip()
+            if addr:
+                return addr
+    return ""
+
+
+def copy_name_addr(v):
+    """Public, verified Korean name and address for the on-device copy control, or None.
+
+    Only officially-verified address facts are copied; citations are stripped so
+    the copied text is only the name and address — never a phone number, email,
+    social handle or a third-party/unverified caveat."""
+    name = (v.get("title_ko") or "").strip()
+    addr = _verified_ko_addr(v["facts_ko"])
+    addr = addr or (v.get("address") or "").strip()
+    if not name or not addr:
+        return None
+    return name, addr
+
+
+def copy_block_html(v):
+    info = copy_name_addr(v)
+    if not info:
+        return ""
+    name, addr = info
+    copy_attr = E(name + "\n" + addr).replace("\n", "&#10;")
+    return (f'<div class="copy-control"><button type="button" class="copy-btn" id="copy-name-addr" data-copy="{copy_attr}">'
+            f'{E(shown("Copy name · address"))}</button>'
+            f'<span class="copy-ok" id="copy-name-addr-ok" hidden aria-live="polite">{E(shown("Copied"))}</span>'
+            f'<textarea id="copy-name-addr-fallback" class="copy-fallback" readonly hidden></textarea></div>')
 
 
 HANGUL = re.compile(r"[\u3131-\u318e\uac00-\ud7a3]")
@@ -2456,18 +2599,21 @@ def explorer_html(venues, ordered, today):
 <p class="map-legend"><span class="legend-sauna">사우나</span><span class="legend-box">박스</span></p>
 </div>
 <div class="area-cities">
-<button type="button" id="jump-all" data-city="" aria-pressed="true"><b>전체 도시</b><span>{cnt}곳</span></button>
-<button type="button" id="jump-seoul" data-city="seoul" aria-pressed="false"><b>서울</b><span>{city_count("seoul")}곳</span></button>
-<button type="button" id="jump-gyeonggi" data-city="gyeonggi" aria-pressed="false"><b>경기</b><span>{city_count("gyeonggi")}곳</span></button>
-<button type="button" id="jump-busan" data-city="busan" aria-pressed="false"><b>부산</b><span>{city_count("busan")}곳</span></button>
-<button type="button" id="jump-jeju" data-city="jeju" aria-pressed="false"><b>제주</b><span>{city_count("jeju")}곳</span></button>
+<button type="button" id="jump-all" data-city="" aria-pressed="true"><b>전체 도시</b><span data-count data-count-for="">{cnt}곳</span></button>
+<button type="button" id="jump-seoul" data-city="seoul" aria-pressed="false"><b>서울</b><span data-count data-count-for="seoul">{city_count("seoul")}곳</span></button>
+<button type="button" id="jump-gyeonggi" data-city="gyeonggi" aria-pressed="false"><b>경기</b><span data-count data-count-for="gyeonggi">{city_count("gyeonggi")}곳</span></button>
+<button type="button" id="jump-busan" data-city="busan" aria-pressed="false"><b>부산</b><span data-count data-count-for="busan">{city_count("busan")}곳</span></button>
+<button type="button" id="jump-jeju" data-city="jeju" aria-pressed="false"><b>제주</b><span data-count data-count-for="jeju">{city_count("jeju")}곳</span></button>
 </div></section>
 <div class="grid" id="finder-list">{"".join(venue_card(v, today, preview=True) for v in ordered)}</div>
 </div>
 {place_sheet(ordered, today)}
 <div class="empty" id="f-empty" hidden><p id="f-no-match">맞는 장소가 없어요. 필터를 줄여 보세요.</p>
 <p id="f-no-sunday" hidden>이 장소들의 일요일 운영은 아직 확인 중이에요. 가기 전에 공식 페이지를 확인해 주세요.</p>
-<button type="button" class="btn btn-d" data-reset>처음부터</button></div>
+<p id="f-empty-hint" class="muted"></p>
+<div class="empty-actions"><button type="button" id="f-release-one" data-release-key hidden>이 조건만 해제</button>
+<button type="button" id="f-show-unconfirmed" data-unconfirmed-key="sunday" hidden>확인 중인 후보 보기</button>
+<button type="button" class="btn btn-d" data-reset>처음부터</button></div></div>
 <div class="note">“확인됨”은 업장 공식 페이지에서 직접 읽었다는 뜻이에요. “일부 확인”은 주소처럼 일부만 확인했다는 뜻이에요. 일요일 운영은 상세 페이지의 공식 출처와 확인일을 따라요. 공식 목록 표시는 확인일에 직접 본 곳에만 붙어요.</div>
 <noscript><p class="muted">필터는 자바스크립트가 필요해요. 전체 목록은 없이도 볼 수 있어요.</p></noscript>'''
     seg = lambda g, items: '<div class="seg" data-seg="%s" role="group" aria-label="%s">' % (g, g.title()) + "".join(f'<button type="button" data-v="{k}" aria-pressed="false">{E(t)}</button>' for k, t in items) + "</div>"
@@ -2506,18 +2652,21 @@ def explorer_html(venues, ordered, today):
 <p class="map-legend"><span class="legend-sauna">Sauna</span><span class="legend-box">Box</span></p>
 </div>
 <div class="area-cities">
-<button type="button" id="jump-all" data-city="" aria-pressed="true"><b>All cities</b><span>{cnt} {place_word(cnt)}</span></button>
-<button type="button" id="jump-seoul" data-city="seoul" aria-pressed="false"><b>Seoul</b><span>{city_count("seoul")} {place_word(city_count("seoul"))}</span></button>
-<button type="button" id="jump-gyeonggi" data-city="gyeonggi" aria-pressed="false"><b>Gyeonggi</b><span>{city_count("gyeonggi")} {place_word(city_count("gyeonggi"))}</span></button>
-<button type="button" id="jump-busan" data-city="busan" aria-pressed="false"><b>Busan</b><span>{city_count("busan")} {place_word(city_count("busan"))}</span></button>
-<button type="button" id="jump-jeju" data-city="jeju" aria-pressed="false"><b>Jeju</b><span>{city_count("jeju")} {place_word(city_count("jeju"))}</span></button>
+<button type="button" id="jump-all" data-city="" aria-pressed="true"><b>All cities</b><span data-count data-count-for="">{cnt} {place_word(cnt)}</span></button>
+<button type="button" id="jump-seoul" data-city="seoul" aria-pressed="false"><b>Seoul</b><span data-count data-count-for="seoul">{city_count("seoul")} {place_word(city_count("seoul"))}</span></button>
+<button type="button" id="jump-gyeonggi" data-city="gyeonggi" aria-pressed="false"><b>Gyeonggi</b><span data-count data-count-for="gyeonggi">{city_count("gyeonggi")} {place_word(city_count("gyeonggi"))}</span></button>
+<button type="button" id="jump-busan" data-city="busan" aria-pressed="false"><b>Busan</b><span data-count data-count-for="busan">{city_count("busan")} {place_word(city_count("busan"))}</span></button>
+<button type="button" id="jump-jeju" data-city="jeju" aria-pressed="false"><b>Jeju</b><span data-count data-count-for="jeju">{city_count("jeju")} {place_word(city_count("jeju"))}</span></button>
 </div></section>
 <div class="grid" id="finder-list">{"".join(venue_card(v, today, preview=True) for v in ordered)}</div>
 </div>
 {place_sheet(ordered, today)}
 <div class="empty" id="f-empty" hidden><p id="f-no-match">No matching places. Try fewer filters.</p>
 <p id="f-no-sunday" hidden>Sunday opening is unverified for these places. Check the venue’s official page before you go.</p>
-<button type="button" class="btn btn-d" data-reset>Start over</button></div>
+<p id="f-empty-hint" class="muted"></p>
+<div class="empty-actions"><button type="button" id="f-release-one" data-release-key hidden>Release this filter</button>
+<button type="button" id="f-show-unconfirmed" data-unconfirmed-key="sunday" hidden>View unconfirmed candidates</button>
+<button type="button" class="btn btn-d" data-reset>Start over</button></div></div>
 <div class="note">"Verified" means we read the info directly on the venue’s official page. "Partly verified" means only some items, like the address. Sunday status uses its own official source and check date on the venue page. "CrossFit affiliate verified" and "HYROX official gym list verified" appear only where we saw the place ourselves in that official page or list on the check date. No mark means still checking.</div>
 <noscript><p class="muted">Filters need JavaScript. The full list still works without it.</p></noscript>'''
 
@@ -2620,7 +2769,7 @@ def build(site, venues, events, today, vevents=(), creators=()):
         if v["website"] and "map.naver.com" not in v["website"]:
             links.append(f'<a class="btn btn-d" href="{E(v["website"])}" rel="noopener noreferrer">{shown("Official site")}</a>')
         if v["booking"] and v["booking"] != v["website"]:
-            links.append(f'<a class="btn btn-d" href="{E(v["booking"])}" rel="noopener noreferrer">{shown("Book")}</a>')
+            links.append(f'<a class="btn btn-d" href="{E(v["booking"])}" rel="noopener noreferrer">{shown("Official booking")}</a>')
         links.append(f'<a class="btn btn-d" href="{E(map_url(v))}" rel="noopener noreferrer">{shown("Open in map")}</a>')
         srcs = [f'<a href="{E(v["source"])}" rel="noopener noreferrer">{E(source_host_label(v["source"]))}</a>'] + [f'<a href="{E(u)}" rel="noopener noreferrer">{E(l)}</a>' for l, u in v["extra_sources"]]
         tips = venue_notes_html(v, "Tip", shown("Tips · Heads-up"), v["tips"], today)
@@ -2677,6 +2826,7 @@ def build(site, venues, events, today, vevents=(), creators=()):
 {v_badges(v, today)}{amenity_badges(v)}<p class="home-script">{script}</p><h1>{E(v["title"])}</h1><p class="muted">{E(v["location"])}</p>
 <div class="detail-hero">{fact_strip(v, today)}<div class="detail-media">{venue_media(v)}</div></div>{stale}
 <div class="btnrow detail-actions">{"".join(links)}{save_button(v)}</div>
+{visit_date_html(v, today)}{copy_block_html(v)}
 <section class="detail-glance" aria-labelledby="glance-heading"><h2 id="glance-heading">{glance_h}</h2>
 {glance}
 <p class="meta">{checked_word} {dot(v["last_verified"])} {freshness(v["last_verified"], today)} · {ref_word} <a href="{E(v["source"])}" rel="noopener noreferrer">{E(source_host_label(v["source"]))}</a></p></section>
@@ -2689,7 +2839,7 @@ def build(site, venues, events, today, vevents=(), creators=()):
         desc = (clip(f"{v['title']} — {v['kind']}, {v['city_ko']}. 출처, 확인 상태, 방문 정보를 모았어요.") if LC.is_ko()
                 else clip(f"{v['title']} — {v['kind']} in {v['city']}. Sources, verification status and visitor information."))
         site.add(f"/finder/{v['slug']}/", f"{v['title']}", desc, body,
-                 next((key for key in ("sauna", "crossfit", "gym", "hyrox") if key in venue_categories(v)), ""), venue=v)
+                 next((key for key in ("sauna", "crossfit", "gym", "hyrox") if key in venue_categories(v)), ""), ("detail.js",), venue=v)
 
     # ---- events
     cards = "".join(event_card(e, today, detail_link=feat is not None and e["slug"] == feat["slug"]) for e in upcoming)

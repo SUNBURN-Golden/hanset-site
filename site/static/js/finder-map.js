@@ -89,6 +89,13 @@
     sheet.hidden = true;
     Array.prototype.forEach.call(sheet.querySelectorAll('[data-sheet]'), function (panel) { panel.hidden = true; });
   }
+  function closeIfHidden() {
+    if (!sheet || sheet.hidden) return;
+    var open = sheet.querySelector('[data-sheet]:not([hidden])');
+    if (!open) return;
+    var card = cardBySlug(open.getAttribute('data-sheet'));
+    if (!card || card.hidden) closeSheet();
+  }
   function openSheet(slug) {
     if (!sheet) return;
     var found = false;
@@ -136,7 +143,7 @@
   map.addEventListener('pointercancel', function () { drag = null; });
 
   if (window.MutationObserver) {
-    var observer = new MutationObserver(layoutPins);
+    var observer = new MutationObserver(function () { layoutPins(); closeIfHidden(); });
     cards.forEach(function (card) { observer.observe(card, {attributes: true, attributeFilter: ['hidden']}); });
   }
   layoutPins();

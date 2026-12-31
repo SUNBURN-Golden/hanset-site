@@ -498,6 +498,103 @@ class Explorer(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn('interaction checks OK', run.stdout)
 
+    @unittest.skipUnless(shutil.which('node'), 'Node is needed for browser-free interaction checks')
+    def test_lang_switch_keeps_valid_filters_without_query(self):
+        payload = {'script': (ROOT / 'site/static/js/finder.js').read_text(),
+                   'elements': Elements(self.site.pages['/finder/']).elements}
+        run = subprocess.run(['node', '-e', JS_LANG_CHECKS], input=json.dumps(payload), text=True, capture_output=True, timeout=20)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('lang & jump checks OK', run.stdout)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is needed for browser-free interaction checks')
+    def test_empty_guidance_releases_one_filter_and_shows_unconfirmed(self):
+        cards = {
+            'a': {'city': 'seoul', 'sunday': 'yes'},
+            'b': {'city': 'seoul', 'sunday': 'unk'},
+            'c': {'city': 'busan', 'sunday': 'unk'},
+        }
+        scenarios = [
+            {'name': 'sunday-no', 'cards': _finder_elements(cards), 'search': '?city=seoul&sunday=no',
+             'visible': 0, 'releaseKey': 'sunday', 'unconfirmed': True, 'clickUnconfirmed': True,
+             'afterUnconfirmed': ['b']},
+            {'name': 'price-one', 'cards': _finder_elements({'a': {'city': 'seoul', 'price': 0}, 'b': {'city': 'busan', 'price': 0}}),
+             'search': '?price=1', 'visible': 0, 'releaseKey': 'price', 'unconfirmed': False,
+             'clickRelease': True, 'afterRelease': 2},
+        ]
+        payload = {'script': (ROOT / 'site/static/js/finder.js').read_text(), 'scenarios': scenarios}
+        run = subprocess.run(['node', '-e', JS_EMPTY_CHECKS], input=json.dumps(payload), text=True, capture_output=True, timeout=20)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('empty guidance checks OK', run.stdout)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is needed for browser-free interaction checks')
+    def test_map_closes_open_preview_when_card_hides(self):
+        payload = {'script': (ROOT / 'site/static/js/finder-map.js').read_text()}
+        run = subprocess.run(['node', '-e', JS_MAP_CHECKS], input=json.dumps(payload), text=True, capture_output=True, timeout=20)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('map close checks OK', run.stdout)
+
+    def test_closure_schedule_dates_until_and_unconfirmed_honesty(self):
+        by_slug = self.by_slug
+        ora = B.closure_schedule(by_slug['orakai-cheonggyesan'], self.today)
+        self.assertEqual(ora.occurrences, ['2026-10-12', '2026-11-09', '2026-12-14'])
+        self.assertEqual(ora.until, '2026-12-14')
+        self.assertTrue(ora.has_schedule)
+        sapiens = B.closure_schedule(by_slug['crossfit-super-sapiens'], self.today)
+        self.assertTrue(sapiens.sunday_closure)
+        self.assertTrue(sapiens.has_schedule)
+        # park-hyatt's closure is dated after the Explorer today; use a later today.
+        self.assertEqual(B.closure_schedule(by_slug['park-hyatt-seoul'], dt.date(2026, 12, 25)).until, '2027-12-09')
+        # A venue with no confirmed schedule must not claim open/closed.
+        for v in self.venues:
+            if not B.closure_schedule(v, self.today).has_schedule:
+                page = self.site.pages[f'/finder/{v["slug"]}/']
+                self.assertNotIn('영업 중', page)
+                self.assertNotIn('Open now', page)
+
+    def test_copy_name_addr_and_detail_action_labels(self):
+        copied, missing = 0, 0
+        for v in self.venues:
+            page = self.site.pages[f'/finder/{v["slug"]}/']
+            info = B.copy_name_addr(v)
+            if info:
+                copied += 1
+                self.assertIn('id="copy-name-addr"', page)
+                self.assertNotIn('navigator.geolocation', page)
+                self.assertNotIn('fetch(', page)
+                name, addr = info
+                self.assertNotIn('@', addr)
+                self.assertNotRegex(name + '\n' + addr, r'0\d{1,2}[-.\s]?\d{3,4}[-.\s]?\d{4}')
+            else:
+                missing += 1
+                self.assertNotIn('id="copy-name-addr"', page)
+            actions = page.split('<div class="btnrow detail-actions">', 1)[1].split('</div>', 1)[0]
+            for tag, a in Elements(actions).elements:
+                if tag == 'a':
+                    self.assertEqual(set(a.get('rel', '').split()), {'noopener', 'noreferrer'})
+                    self.assertNotIn('accounts.google.com', a.get('href', ''))
+            self.assertIn('detail.js', page)
+        self.assertGreater(copied, 0)
+        self.assertGreater(missing, 0)
+
+    def test_detail_visit_date_keeps_confirmed_sunday_status(self):
+        payload = {'script': (ROOT / 'site/static/js/detail.js').read_text()}
+        run = subprocess.run(['node', '-e', JS_DETAIL_CHECKS], input=json.dumps(payload), text=True,
+                             capture_output=True, timeout=20)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('detail visit-date checks OK', run.stdout)
+
+    def test_unconfirmed_english_support_stays_in_glance(self):
+        # An unconfirmed English-support row must still surface on the first screen
+        # as "pending", not be omitted just because a pending row exists.
+        for slug in ('orakai-cheonggyesan', 'solo-sauna-repo-noryangjin'):
+            page = self.site.pages[f'/finder/{slug}/']
+            self.assertIn('<strong>English support:</strong> Not confirmed yet', page)
+        # A confirmed English row stays visible once and does not duplicate the glance.
+        v = self.by_slug['holis-training-club']
+        self.assertIn(B.access_decisions(v, self.today)['english_support'].status, ('yes', 'conditional', 'no'))
+        page = self.site.pages['/finder/holis-training-club/']
+        self.assertEqual(page.count('<strong>English support:</strong>'), 1)
+
 
 FINDER_HARNESS = r'''
 const assert = require('node:assert/strict');
@@ -506,12 +603,13 @@ const input = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 class Element {
   constructor(attrs = {}) {
     this.attrs = {...attrs}; this.dataset = {}; this.children = []; this.events = {};
-    this.textContent = ''; this.type = attrs.type || ''; this.value = ''; this.checked = false;
+    this.textContent = ''; this.type = attrs.type || ''; this.value = ''; this.checked = false; this.search = '';
     Object.entries(attrs).forEach(([key, val]) => { if (key.startsWith('data-')) this.dataset[key.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = val; });
   }
   get hidden() { return this.hasAttribute('hidden'); }
   set hidden(value) { if (value) this.attrs.hidden = ''; else delete this.attrs.hidden; }
   hasAttribute(key) { return key in this.attrs; }
+  getAttribute(key) { return this.attrs[key]; }
   setAttribute(key, val) { this.attrs[key] = val; }
   addEventListener(name, fn) { (this.events[name] ||= []).push(fn); }
   fire(name, props = {}) { (this.events[name] || []).forEach(fn => fn({preventDefault() {}, ...props})); }
@@ -521,7 +619,7 @@ class Element {
   scrollIntoView() { throw new Error('Explorer must never force scrolling'); }
 }
 function boot(search = '', missing = []) {
-  const ids = {}, cards = [], buttons = [], resets = [];
+  const ids = {}, cards = [], buttons = [], resets = [], countLabels = [], langLinks = [];
   let form, group;
   input.elements.forEach(([tag, attrs]) => {
     if (missing.includes(attrs.id) || missing.includes(attrs.class)) return;
@@ -532,6 +630,8 @@ function boot(search = '', missing = []) {
     if ('data-seg' in attrs) group = el;
     if (tag === 'button' && 'data-v' in attrs) { el.group = group; buttons.push(el); }
     if (attrs.class === 'filters') form = el;
+    if ('data-count' in attrs) countLabels.push(el);
+    if ('hreflang' in attrs) langLinks.push(el);
   });
   if (ids['finder-list']) ids['finder-list'].children = cards.slice();
   const window = new Element();
@@ -542,6 +642,8 @@ function boot(search = '', missing = []) {
     querySelectorAll: selector => {
       if (selector === '[data-reset]') return resets;
       if (selector === '[data-seg] button') return buttons;
+      if (selector === '[data-count]') return countLabels;
+      if (selector === '.lang-switch a') return langLinks;
       const match = selector.match(/data-seg="(city|type)"/);
       if (match) return buttons.filter(b => b.group.dataset.seg === match[1]);
       throw new Error('Unhandled selector: ' + selector);
@@ -551,7 +653,7 @@ function boot(search = '', missing = []) {
   const click = (name, value) => buttons.find(b => b.group.dataset.seg === name && b.dataset.v === value).fire('click');
   const change = (key, value) => { const field = ids['f-' + key]; if (field.type === 'checkbox') field.checked = value; else field.value = value; field.fire(key === 'q' ? 'input' : 'change'); };
   const reset = () => resets[0].fire('click');
-  return {ids, cards, buttons, visible, click, change, reset, location, window, form};
+  return {ids, cards, buttons, visible, click, change, reset, location, window, form, countLabels, langLinks};
 }
 '''
 
@@ -631,6 +733,193 @@ s.reset();
 assert.ok(s.ids['f-cold'].hasAttribute('disabled'));
 console.log('interaction checks OK');
 '''
+
+
+JS_LANG_CHECKS = FINDER_HARNESS + r'''
+const jump = (state, city) => state.countLabels.find(l => (l.attrs['data-count-for'] || '') === city);
+let s = boot('?city=seoul&type=box&dropin=1&view=map');
+assert.equal(s.langLinks.find(a => a.attrs.hreflang === 'ko').search, '?city=seoul&type=box&dropin=1&view=map');
+assert.equal(s.langLinks.find(a => a.attrs.hreflang === 'en').search, '?city=seoul&type=box&dropin=1&view=map');
+assert.ok(!s.langLinks.find(a => a.attrs.hreflang === 'ko').search.includes('q='));
+s.reset();
+assert.equal(s.langLinks.find(a => a.attrs.hreflang === 'ko').search, '');
+s.location.search = '?type=sauna&sunday=yes'; s.window.fire('popstate');
+assert.equal(s.langLinks.find(a => a.attrs.hreflang === 'ko').search, '?type=sauna&sunday=yes');
+s.location.search = '?city=invalid&x=1&q=tracked'; s.window.fire('popstate');
+assert.equal(s.langLinks.find(a => a.attrs.hreflang === 'ko').search, '');
+const fresh = boot('');
+assert.equal(fresh.ids['f-count'].textContent, jump(fresh, '').textContent);
+fresh.click('type', 'sauna');
+assert.equal(fresh.ids['f-count'].textContent, jump(fresh, '').textContent);
+const seoul = boot('?city=seoul');
+assert.equal(seoul.ids['f-count'].textContent, jump(seoul, 'seoul').textContent);
+assert.equal(seoul.ids['f-count'].textContent, jump(seoul, '').textContent);
+console.log('lang & jump checks OK');
+'''
+
+
+JS_EMPTY_CHECKS = FINDER_HARNESS + r'''
+for (const sc of input.scenarios) {
+  input.elements = sc.cards;
+  const state = boot(sc.search);
+  assert.equal(state.visible().length, sc.visible, sc.name);
+  assert.equal(state.ids['f-empty'].hidden, sc.visible !== 0, sc.name);
+  assert.equal(state.ids['f-release-one'].hidden, !sc.releaseKey, sc.name);
+  if (sc.releaseKey) assert.equal(state.ids['f-release-one'].dataset.releaseKey, sc.releaseKey, sc.name);
+  assert.equal(state.ids['f-show-unconfirmed'].hidden, !sc.unconfirmed, sc.name);
+  if (sc.clickRelease) {
+    state.ids['f-release-one'].fire('click');
+    assert.equal(state.visible().length, sc.afterRelease, sc.name);
+  }
+  if (sc.clickUnconfirmed) {
+    state.ids['f-show-unconfirmed'].fire('click');
+    assert.deepEqual(state.visible().map(c => c.dataset.slug).sort(), sc.afterUnconfirmed, sc.name);
+  }
+}
+console.log('empty guidance checks OK');
+'''
+
+
+JS_MAP_CHECKS = r'''
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const input = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+class MapEl {
+  constructor(attrs = {}) {
+    this.attrs = {...attrs}; this.dataset = {}; this.children = []; this.events = {}; this.style = {}; this.clientWidth = 400;
+    Object.entries(attrs).forEach(([k, v]) => { if (k.startsWith('data-')) this.dataset[k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = v; });
+  }
+  get hidden() { return this.hasAttribute('hidden'); }
+  set hidden(v) { if (v) this.attrs.hidden = ''; else delete this.attrs.hidden; }
+  hasAttribute(k) { return k in this.attrs; }
+  getAttribute(k) { return this.attrs[k]; }
+  setAttribute(k, v) { this.attrs[k] = v; }
+  addEventListener(n, fn) { (this.events[n] ||= []).push(fn); }
+  querySelectorAll(sel) {
+    if (sel === '.venue-card') return this.children.filter(c => c.cls === 'venue-card');
+    if (sel === '[data-sheet]') return this.children.filter(c => 'data-sheet' in c.attrs);
+    if (sel === '.place-pin') return this.children.filter(c => c.cls === 'place-pin');
+    return [];
+  }
+  querySelector(sel) {
+    if (sel === '[data-sheet]:not([hidden])') return this.children.find(c => 'data-sheet' in c.attrs && !c.hidden) || null;
+    if (sel === '.map-frame') return this.mapFrame || null;
+    return null;
+  }
+  closest() { return null; }
+  setPointerCapture() {}
+}
+const map = new MapEl({id: 'place-map'});
+const world = new MapEl({id: 'map-world'});
+const sheet = new MapEl({id: 'place-sheet'});
+const list = new MapEl({id: 'finder-list'});
+const frame = new MapEl();
+map.mapFrame = world.mapFrame = sheet.mapFrame = list.mapFrame = frame;
+const cardA = new MapEl({'data-slug': 'a', 'data-city': 'seoul'}); cardA.cls = 'venue-card';
+const cardB = new MapEl({'data-slug': 'b', 'data-city': 'busan'}); cardB.cls = 'venue-card';
+list.children = [cardA, cardB];
+const panelA = new MapEl({'data-sheet': 'a', 'hidden': ''});
+const panelB = new MapEl({'data-sheet': 'b', 'hidden': ''});
+sheet.children = [panelA, panelB]; sheet.hidden = true;
+const pinA = new MapEl({'data-pin-slug': 'a', 'data-place': 'gangnam-gu, seoul'}); pinA.cls = 'place-pin';
+const pinB = new MapEl({'data-pin-slug': 'b', 'data-place': 'haeundae-gu, busan'}); pinB.cls = 'place-pin';
+let observerCallback = null;
+class MutationObserver { constructor(cb) { observerCallback = cb; } observe() {} }
+const document = {
+  getElementById: id => ({'place-map': map, 'map-world': world, 'place-sheet': sheet, 'finder-list': list,
+    'sheet-close': new MapEl({'id': 'sheet-close'}), 'map-zoom-in': null, 'map-zoom-out': null}[id] || null),
+  querySelectorAll: sel => sel === '.place-pin' ? [pinA, pinB] : [],
+  querySelector: sel => sel === '.map-frame' ? frame : null,
+  addEventListener() {},
+};
+vm.runInNewContext(input.script, {document, window: {MutationObserver}, MutationObserver});
+assert.equal(typeof observerCallback, 'function');
+panelA.hidden = false; sheet.hidden = false;
+cardA.hidden = true;
+observerCallback();
+assert.equal(sheet.hidden, true);
+assert.equal(panelA.hidden, true);
+assert.equal(panelB.hidden, true);
+console.log('map close checks OK');
+'''
+
+
+JS_DETAIL_CHECKS = r'''
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const payload = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+class DEl {
+  constructor(attrs = {}) { this.attrs = {...attrs}; this.events = {}; this.textContent = ''; this.value = ''; this.hidden = false; }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+  addEventListener(n, fn) { (this.events[n] ||= []).push(fn); }
+  fire(n) { (this.events[n] || []).forEach(fn => fn()); }
+}
+function statusFor(attrs, iso, lang) {
+  const box = new DEl(attrs);
+  const input = new DEl(); const status = new DEl();
+  const document = {
+    documentElement: { lang },
+    getElementById: id => ({'visit-date': box, 'visit-date-input': input, 'visit-date-status': status}[id] || null),
+  };
+  vm.runInNewContext(payload.script, { document, navigator: {} });
+  input.value = iso; input.fire('change');
+  return status.textContent;
+}
+// Confirmed Sunday 'no' from structured evidence (no closed_days record) must
+// stay "closed", matching the server-rendered default line.
+assert.equal(statusFor({'data-sunday': 'no', 'data-sunday-closure': '0'}, '2026-10-25', 'en'),
+  'Closed on Sundays — confirmed.');
+assert.equal(statusFor({'data-sunday': 'no', 'data-sunday-closure': '0'}, '2026-10-25', 'ko'),
+  '일요일 휴무가 확인됐어요.');
+// Sunday closure record keeps working, and Sunday 'yes' is not downgraded.
+assert.equal(statusFor({'data-sunday': 'no', 'data-sunday-closure': '1'}, '2026-10-25', 'en'),
+  'Closed on Sundays — confirmed.');
+assert.equal(statusFor({'data-sunday': 'yes'}, '2026-10-25', 'en'),
+  'Open on Sundays — confirmed.');
+assert.equal(statusFor({'data-sunday': 'yes', 'data-occurrences': '2026-10-25'}, '2026-10-25', 'en'),
+  'This date is a confirmed closed day.');
+assert.equal(statusFor({'data-sunday': 'unk', 'data-until': '2026-10-01'}, '2026-11-02', 'en'),
+  'Closure info covers an earlier range — check before you go.');
+assert.equal(statusFor({'data-sunday': 'unk'}, '2026-11-02', 'en'),
+  'Check before you go.');
+console.log('detail visit-date checks OK');
+'''
+
+
+def _finder_elements(cards):
+    """Minimal finder-page DOM double for empty-guidance interaction checks."""
+    els = [('form', {'class': 'filters'})]
+    for group, values in (('city', ['', 'seoul', 'busan']), ('type', ['', 'box', 'sauna'])):
+        els.append(('div', {'data-seg': group}))
+        for value in values:
+            els.append(('button', {'type': 'button', 'data-v': value}))
+    for fid, typ in (('f-q', 'search'), ('f-sub', 'select'), ('f-sort', 'select'), ('f-sunday', 'select')):
+        els.append(('input' if typ == 'search' else 'select', {'id': fid, 'type': typ}))
+    for fid in ('f-price', 'f-hyrox', 'f-cf', 'f-dropin', 'f-cold', 'f-visitor'):
+        els.append(('input', {'id': fid, 'type': 'checkbox'}))
+    els.append(('p', {'id': 'f-count'}))
+    els.append(('span', {'id': 'f-more-count'}))
+    els.append(('div', {'id': 'f-empty', 'hidden': ''}))
+    els.append(('p', {'id': 'f-no-match'}))
+    els.append(('p', {'id': 'f-no-sunday'}))
+    els.append(('p', {'id': 'f-empty-hint'}))
+    els.append(('button', {'id': 'f-release-one', 'data-release-key': '', 'hidden': ''}))
+    els.append(('button', {'id': 'f-show-unconfirmed', 'data-unconfirmed-key': 'sunday', 'hidden': ''}))
+    els.append(('button', {'data-reset': ''}))
+    els.append(('div', {'id': 'finder-list'}))
+    for slug, d in cards.items():
+        els.append(('article', {
+            'data-slug': slug, 'data-city': d.get('city', 'seoul'), 'data-type': d.get('type', 'box'),
+            'data-sub': d.get('sub', ''), 'data-sunday': d.get('sunday', 'unk'),
+            'data-price': str(d.get('price', 0)), 'data-hyrox': '0', 'data-cf': '0',
+            'data-dropin': str(d.get('dropin', 0)), 'data-cold': '0', 'data-visitor': str(d.get('visitor', 0)),
+            'data-name': d.get('name', slug), 'data-title': slug, 'data-date': '2026-01-01', 'data-order': '0'}))
+    for city in ('', 'seoul', 'busan'):
+        els.append(('button', {'id': 'jump-' + (city or 'all'), 'data-city': city}))
+        els.append(('span', {'data-count': '', 'data-count-for': city}))
+    els.append(('a', {'href': '/ko/finder/', 'hreflang': 'ko'}))
+    els.append(('a', {'href': '/finder/', 'hreflang': 'en'}))
+    return els
 
 
 SUNDAY_CHECKS = FINDER_HARNESS + r'''
@@ -726,3 +1015,24 @@ def test_compact_plan_and_stale_price_in_finder_and_preview(monkeypatch, lang):
         assert f'<b>{B.shown("Price")}</b>' in evidence
         assert ('오래됨' if lang == 'ko' else 'Outdated') in evidence
         assert 'href="https://example.org/rates"' in evidence
+
+
+def test_structured_sunday_evidence_renders_closed_and_keeps_closure_flag_off():
+    # crossfit-zest has sunday_evidence {status: "no"} and no closed_days record,
+    # so the Sunday status is confirmed but sunday_closure must stay off. Its check
+    # date (2026-12-24) is only valid on/after that date, so build on a later today.
+    today = dt.date(2027, 1, 1)
+    venues, events, *_ = B.load(today)
+    by_slug = {v['slug']: v for v in venues}
+    zest = by_slug['crossfit-zest']
+    assert zest['sunday'] == 'no'
+    sched = B.closure_schedule(zest, today)
+    assert sched.sunday == 'no'
+    assert sched.sunday_closure is False
+    assert sched.has_schedule
+    site = B.Site(today, True)
+    B.build(site, venues, events, today)
+    page = site.pages['/finder/crossfit-zest/']
+    assert 'data-sunday="no"' in page
+    assert 'data-sunday-closure="0"' in page
+    assert 'Closed Sunday (verified)' in page

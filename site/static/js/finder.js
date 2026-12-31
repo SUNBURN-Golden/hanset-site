@@ -55,6 +55,16 @@
       apply(true);
     });
   });
+  var releaseBtn = $('f-release-one');
+  if (releaseBtn) releaseBtn.addEventListener('click', function () {
+    var key = releaseBtn.dataset.releaseKey;
+    if (key) { st[key] = ''; syncFields(); apply(true); }
+  });
+  var unconfirmedBtn = $('f-show-unconfirmed');
+  if (unconfirmedBtn) unconfirmedBtn.addEventListener('click', function () {
+    var key = unconfirmedBtn.dataset.unconfirmedKey || 'sunday';
+    st[key] = 'unk'; syncFields(); apply(true);
+  });
   function wideFinder() {
     return !!(window.matchMedia && window.matchMedia('(min-width:980px)').matches);
   }
@@ -88,6 +98,88 @@
     var search = params.toString();
     history.replaceState(null, '', location.pathname + (search ? '?' + search : '') + location.hash);
   }
+  // Language links keep the same valid filter state, minus the free-text query.
+  function transferQuery() {
+    var params = new URLSearchParams();
+    Object.keys(st).forEach(function (key) {
+      if (key === 'q') return;
+      if (st[key]) params.set(key, st[key]);
+    });
+    if (view === 'map') params.set('view', 'map');
+    return params.toString();
+  }
+  function syncLangSwitch() {
+    var qs = transferQuery();
+    document.querySelectorAll('.lang-switch a').forEach(function (a) {
+      a.search = qs ? '?' + qs : '';
+    });
+  }
+  function countLabel(n) {
+    var ko = !!(document.documentElement && document.documentElement.lang === 'ko');
+    return ko ? n + '곳' : n + (n === 1 ? ' place' : ' places');
+  }
+  function matchesCard(card, cityValue, words, skipKey) {
+    var d = card.dataset;
+    return (skipKey === 'city' || !cityValue || d.city === cityValue) &&
+      ['type', 'sub'].every(function (key) { return key === skipKey || !st[key] || d[key] === st[key]; }) &&
+      flags.every(function (key) { return key === skipKey || st[key] !== '1' || d[key] === '1'; }) &&
+      (skipKey === 'sunday' || !st.sunday || d.sunday === st.sunday) &&
+      (skipKey === 'q' || matchesWords(d.name, words));
+  }
+  function countForCity(cityValue) {
+    var words = normalize(st.q).split(' ');
+    // jump-all (cityValue === '') reflects the active city filter so its count
+    // matches f-count; each city button counts that city under the other filters.
+    var city = cityValue || st.city;
+    var n = 0;
+    cards.forEach(function (card) { if (matchesCard(card, city, words, '')) n++; });
+    return n;
+  }
+  function syncJumpCounts() {
+    document.querySelectorAll('[data-count]').forEach(function (label) {
+      label.textContent = countLabel(countForCity(label.dataset.countFor || ''));
+    });
+  }
+  function releaseCandidate() {
+    var words = normalize(st.q).split(' ');
+    var keys = ['city', 'type', 'sub', 'sunday', 'price', 'hyrox', 'cf', 'dropin', 'cold', 'visitor', 'q'];
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i];
+      if (!st[key]) continue;
+      if (cards.some(function (card) { return matchesCard(card, st.city, words, key); })) return key;
+    }
+    return '';
+  }
+  function unconfirmedCandidate() {
+    if (st.sunday !== 'yes' && st.sunday !== 'no') return false;
+    var words = normalize(st.q).split(' ');
+    return cards.some(function (card) {
+      return card.dataset.sunday === 'unk' && matchesCard(card, st.city, words, 'sunday');
+    });
+  }
+  function emptyGuidance(count) {
+    var release = $('f-release-one');
+    var unconfirmed = $('f-show-unconfirmed');
+    var hint = $('f-empty-hint');
+    if (count !== 0) {
+      if (release) release.hidden = true;
+      if (unconfirmed) unconfirmed.hidden = true;
+      if (hint) hint.textContent = '';
+      return;
+    }
+    var ko = !!(document.documentElement && document.documentElement.lang === 'ko');
+    var evidenceMissing = st.sunday === 'yes' || flags.some(function (key) { return st[key] === '1'; });
+    if (hint) hint.textContent = evidenceMissing
+      ? (ko ? '확인된 곳이 아직 없어요. 확인 중인 후보까지 넓혀 볼 수 있어요.' : 'No confirmed place matches these checks yet. You can widen to unconfirmed candidates.')
+      : (ko ? '조건에 맞는 곳이 없어요. 다른 도시나 유형을 골라 보세요.' : 'No place matches these conditions. Try a different city or type.');
+    var key = releaseCandidate();
+    if (release) {
+      release.hidden = !key;
+      release.dataset.releaseKey = key;
+      if (key) release.textContent = ko ? '이 조건만 해제' : 'Release this filter';
+    }
+    if (unconfirmed) unconfirmed.hidden = !unconfirmedCandidate();
+  }
   function apply(writeURL) {
     var ordered = cards.slice();
     if (st.sort === 'date') ordered.sort(function (a, b) { return b.dataset.date.localeCompare(a.dataset.date); });
@@ -114,7 +206,7 @@
       var value = button.dataset.city || '';
       button.setAttribute('aria-pressed', String(value === st.city));
     });
-    if ($('f-count')) $('f-count').textContent = document.documentElement && document.documentElement.lang === 'ko' ? count + '곳' : count + (count === 1 ? ' place' : ' places');
+    if ($('f-count')) $('f-count').textContent = countLabel(count);
     if ($('f-empty')) $('f-empty').hidden = count !== 0;
     var sundayHint = st.sunday === 'yes' && unknownSunday;
     if ($('f-no-match')) $('f-no-match').hidden = sundayHint;
@@ -123,6 +215,9 @@
     if ($('f-more-count')) $('f-more-count').textContent = moreCount ? (document.documentElement && document.documentElement.lang === 'ko' ? '(' + moreCount + '개 적용)' : '(' + moreCount + ' applied)') : '';
     setView(view, false);
     if (writeURL) writeSearch();
+    emptyGuidance(count);
+    syncJumpCounts();
+    syncLangSwitch();
   }
   window.addEventListener('popstate', function () { readState(); apply(false); });
   if (window.CSS && CSS.supports('appearance', 'base-select')) {
