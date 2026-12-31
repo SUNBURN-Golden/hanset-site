@@ -555,3 +555,17 @@ html[lang=ko] .section-tabs a{font-size:10px;line-height:1.25}
  html[lang=ko] .detail h1{font-size:clamp(1.45rem,6.4vw,1.9rem)}
 }
 
+/* Finder empty-state actions and detail visit-date / copy controls */
+.empty-actions{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-top:10px}
+.empty-actions .btn,.empty-actions button{display:inline-flex;align-items:center;justify-content:center;min-height:var(--tap);padding:9px 16px;border-radius:999px;border:1px solid var(--line);background:var(--field);color:var(--ink);font:inherit;font-size:.88rem;font-weight:650;cursor:pointer}
+.empty-actions button:hover{border-color:var(--ink)}
+.visit-date{max-width:680px;margin:4px auto 0;padding:14px 16px;border:1px solid var(--line);border-radius:16px;background:var(--surface)}
+.visit-date label{display:block;font-size:.78rem;font-weight:650;color:var(--muted);letter-spacing:.06em;text-transform:uppercase;margin-bottom:6px}
+.visit-date input[type=date]{font:inherit;font-size:1rem;padding:9px 12px;border:1px solid var(--line);border-radius:12px;background:var(--field);color:var(--ink);min-height:var(--tap);max-width:100%}
+.visit-date-status{font-size:.88rem;color:var(--muted);margin:8px 0 0}
+.copy-control{max-width:680px;margin:6px auto 0;display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.copy-btn{display:inline-flex;align-items:center;justify-content:center;min-height:var(--tap);padding:9px 16px;border-radius:999px;border:1px solid var(--line);background:var(--field);color:var(--ink);font:inherit;font-size:.88rem;font-weight:650;cursor:pointer}
+.copy-btn:hover{border-color:var(--ink)}
+.copy-ok{font-size:.88rem;color:var(--ok);font-weight:650}
+.copy-fallback{width:100%;min-height:76px;margin-top:6px;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--field);color:var(--ink);font:inherit;font-size:.88rem;resize:vertical}
+
