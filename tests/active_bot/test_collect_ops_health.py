@@ -165,6 +165,53 @@ def test_pending_upload_confirmation_binds_release_and_manifest(tmp_path):
     assert pending.read_bytes() == before
 
 
+def test_deployments_recent_runs_and_summary(tmp_path):
+    from scripts import auto_publish as publisher
+    rm = publisher.rm
+
+    def run_record(disposition):
+        run = publisher.Run(previous_id='a' * 64, kst_date='2027-01-01')
+        record = run.record
+        record['disposition'] = disposition
+        if disposition == 'deployed':
+            record['environment_version']['python'] = '3.11.9'
+            record['stages']['build'] = {'status': 'ok', 'elapsed_ms': 5, 'leak_check': None}
+            record['stages']['pytest'] = {'status': 'ok', 'elapsed_ms': 6, 'scope': 'tests',
+                                          'collected': None, 'passed': 120, 'failed': 0, 'skipped': 0}
+            record['stages']['upload'] = {'status': 'confirmed', 'elapsed_ms': 8,
+                                          'deploy_exit': 0, 'marker': 'confirmed', 'retries': 0}
+            record['external'] = {
+                'schema_version': 1, 'release_id': 'e' * 64, 'manifest_sha256': 'f' * 64,
+                'environment': {'publisher': None, 'python': '3.11.9'},
+                'pytest': {'calls': 1, 'scope': 'tests', 'collected': None, 'passed': 120,
+                           'failed': 0, 'skipped': 0, 'elapsed_ms': 4500},
+                'build': {'elapsed_ms': 2100}, 'leak_check': {'status': 'ok', 'elapsed_ms': 80},
+                'upload': {'status': 'ok', 'elapsed_ms': 90000}, 'lock_wait_ms': 1500,
+            }
+        if disposition == 'already_running':
+            record['snapshot_id'] = None
+            record['applied_data_sha256'] = None
+            record['lock_contention'] = {'at': '2027-01-01T06:00:00+09:00', 'waited_ms': 0,
+                                         'lock': 'deploy.lock', 'note': 'nonblocking_flock'}
+        return record
+
+    runs = [run_record('deployed'), run_record('no_change'), run_record('already_running')]
+    (tmp_path / 'publish').mkdir(parents=True)
+    (tmp_path / 'publish/runs.jsonl').write_bytes(b''.join(rm.canonical(r) for r in runs))
+    report = ops_health.deployments(tmp_path)
+    assert len(report['recent_runs']) == 3
+    summary = report['runs_summary']
+    assert summary['count'] == 3
+    assert summary['dispositions'] == {'deployed': 1, 'no_change': 1, 'already_running': 1}
+    assert summary['lock_contention_count'] == 1
+    assert summary['lock_contention_at'] == ['2027-01-01T06:00:00+09:00']
+    assert summary['pytest_repo_calls'] == 1
+    assert summary['pytest_external_calls'] == 1
+    assert summary['pytest_scope_match'] == [True, False, False]
+    assert summary['stage_elapsed_ms']['pytest'] == [6, 0, 0]
+    assert summary['lock_hold_ms'] == [0, 0, 0]
+
+
 def test_checkpoints_are_validated_without_exposing_or_replaying(tmp_path, monkeypatch):
     now = kst_now(FakeClock())
     job = 'wide_collect'

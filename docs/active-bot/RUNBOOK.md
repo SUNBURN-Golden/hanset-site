@@ -204,6 +204,61 @@ and marker are maintained by operations outside this repository.
   It applies changes only when the files match the recorded before or
   after hashes. Review and resolve conflicting human edits before retrying.
 
+#### Publish instrumentation
+
+Every publish decision appends one line to `$HANSET_DATA_DIR/publish/runs.jsonl`
+(`schema_version: 1`). The line records the disposition (`deployed`,
+`no_change` with `reason` `input_unchanged` or `no_candidates`,
+`already_running`, `gate_failed`, `upload_failed`, `publication_revoked`,
+`confirmed_recovery_required`, `upload_uncertain`), the release/attempt/snapshot
+identities, the applied data hash, the KST date, the interpreter version, the
+per-stage status and elapsed times (`build`, `pytest` with scope/counts, `seal`,
+`upload` with `marker`/`retries`, and a `wait` decomposition of hold timers),
+and an advisory `date_effects` object. No raw build/pytest output, command
+lines, credentials, or volatile `stage-*` paths are stored. Inspect it with:
+
+```sh
+tail -n 5 /workspace/hanset-data/publish/runs.jsonl
+python3 -m hanset_active collect health --json   # deployments.recent_runs / runs_summary
+```
+
+`runs_summary` aggregates counts by disposition, `lock_contention_count` (the
+number of `already_running` records plus their timestamps), `pytest_repo_calls`
+(the publisher's single full-suite gate) and `pytest_external_calls` (what the
+external deploy script reported), and per-stage elapsed lists so operations can
+compute medians over five or more runs. `pytest_scope_match` is `true` only when
+a record's `pytest.scope` equals the external report's `pytest.scope` exactly
+and both interpreters report an equal Python version; anything missing or
+different is `false`, so different verification sets are never classified as
+duplicates.
+
+The external deploy script may report its own work through the optional
+`report` contract action. It stages a bounded private JSON file and runs
+`python scripts/release_contract.py report <tmpfile>`; the action validates the
+report against the release binding and writes it to `HANSET_PUBLISH_REPORT`.
+The report's `pytest.scope` is `"tests"` only when it re-ran the full repository
+`tests/` suite; a subset string is never equal to `"tests"`. Keep credentials,
+raw output, and command lines out of the report.
+
+`applied_data_sha256` hashes content only, not the date. Closed-days
+deactivation, the closed-month rollover, season expiry, and the 90-day
+"오래됨" badge can change public output without an input-hash change. Read
+`date_effects` on `no_change` records to see these date-only flips. `season_*`
+is `null`/`false` on build-less paths; when a season-only rebuild is suspected,
+run a dry build (no deploy) and read its `EFFECTIVE-SCHEDULE` lines:
+
+```sh
+out=$(mktemp -d)
+python3 site/build_site.py --release --out "$out"
+```
+
+The publisher never rebuilds for date-only changes on its own.
+
+The publisher never blocks on the nonblocking publish lock. Lock wait is
+measured as contention events plus hold durations: effective wait ≈ (number of
+`already_running` records in a window) × (median `wait.lock_hold_ms` of
+successful runs). Both halves are available in `runs_summary`.
+
 ### Daily collector metrics
 
 ```sh

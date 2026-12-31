@@ -183,16 +183,209 @@ def checked_command(command, root, env, *, pass_fds=(), capture=False):
                           stderr=subprocess.STDOUT if capture else subprocess.DEVNULL)
 
 
-def gates(python, stage, dist, env, day, data_sha, previous, closed):
+def publish_runs_path(logdir):
+    return logdir / 'runs.jsonl'
+
+
+def record_run(logdir, record):
+    """Append one validated run line. Instrumentation never fails a publish."""
+    try:
+        rm.validate_run(record)
+    except rm.GateError:
+        return
+    try:
+        fd = os.open(publish_runs_path(logdir), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'ab') as stream:
+            stream.write(rm.canonical(record))
+    except OSError:
+        return
+
+
+class Run:
+    """Accumulate stage timings and counters for one publish decision."""
+
+    def __init__(self, *, previous_id=None, request_ids=(), change_ids=(), snapshot_id=None,
+                 commit=None, kst_date=None, lock_t0=None):
+        self.record = {
+            'schema_version': 1,
+            'disposition': None,
+            'reason': None,
+            'attempt_id': None,
+            'release_id': None,
+            'previous_id': previous_id,
+            'snapshot_id': snapshot_id,
+            'commit': commit,
+            'applied_data_sha256': None,
+            'kst_date': kst_date or now().date().isoformat(),
+            'environment_version': {'publisher': VERSION, 'python': None},
+            'request_ids': list(request_ids),
+            'change_ids': list(change_ids),
+            'result': None,
+            'stages': {
+                'build': {'status': 'skipped', 'elapsed_ms': 0, 'leak_check': None},
+                'pytest': {'status': 'skipped', 'elapsed_ms': 0, 'scope': 'tests',
+                           'collected': None, 'passed': None, 'failed': None, 'skipped': None},
+                'seal': {'status': 'skipped', 'elapsed_ms': 0, 'reason': None},
+                'upload': {'status': 'skipped', 'elapsed_ms': 0, 'deploy_exit': None,
+                           'marker': None, 'retries': 0},
+                'wait': {'lock_hold_ms': 0, 'daemon_hold_ms': 0, 'backup_ms': 0, 'db_ms': 0,
+                         'checkout_verify_ms': 0, 'hold_ms': 0, 'total_ms': 0},
+            },
+            'date_effects': None,
+            'lock_contention': None,
+            'external': None,
+        }
+        self.t0 = time.monotonic()
+        self.lock_t0 = lock_t0
+
+    def finalize(self, logdir, disposition):
+        record = self.record
+        record['disposition'] = disposition
+        if self.lock_t0 is not None:
+            record['stages']['wait']['lock_hold_ms'] = max(0, int((time.monotonic() - self.lock_t0) * 1000))
+        record['stages']['wait']['total_ms'] = max(0, int((time.monotonic() - self.t0) * 1000))
+        record_run(logdir, record)
+
+
+def parse_pytest_summary(stdout):
+    """Strict parse of the final `pytest -q` summary line; counts null on mismatch."""
+    counts = {'collected': None, 'passed': None, 'failed': None, 'skipped': None}
+    if not isinstance(stdout, (bytes, bytearray)):
+        return counts
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    if not lines:
+        return counts
+    match = re.fullmatch(r'((?:[0-9]+ (?:passed|failed|skipped|xfailed|xpassed|error|deselected)(?:, )?)+) in [0-9.]+s',
+                         lines[-1].decode('utf-8', 'replace'))
+    if not match:
+        return counts
+    for part in match.group(1).split(', '):
+        number, kind = part.split(' ', 1)
+        if kind in ('passed', 'failed', 'skipped'):
+            counts[kind] = int(number)
+    return counts
+
+
+def python_version(python, env):
+    try:
+        proc = subprocess.run([str(python), '-c', 'import sys;print(sys.version.split()[0])'], env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, timeout=30)
+        value = proc.stdout.decode('utf-8', 'replace').strip()
+        if re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', value):
+            return value
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def snapshot_identity(root, env):
+    try:
+        listing = subprocess.run(['git', '-C', str(root), 'ls-files', '--stage', '-z'], env=env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
+        snapshot_id = rm.digest(listing)
+        rev = subprocess.run(['git', '-C', str(root), 'rev-parse', 'HEAD'], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+        commit = rev.stdout.decode('utf-8', 'replace').strip()
+        if not re.fullmatch('[0-9a-f]{40}', commit):
+            commit = None
+        return snapshot_id, commit
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+
+
+def parse_effective_schedule(stdout):
+    """Parse controlled `EFFECTIVE-SCHEDULE …` lines; never raw paths or secrets."""
+    entries = []
+    if not isinstance(stdout, (bytes, bytearray)):
+        return entries
+    pattern = re.compile(rb'^EFFECTIVE-SCHEDULE ([0-9]{4}-[0-9]{2}-[0-9]{2}) ([^ ]+) (starts|expires) "([^"]*)"$')
+    for line in stdout.splitlines():
+        match = pattern.fullmatch(line.strip())
+        if match:
+            entries.append({'change_date': match.group(1).decode(),
+                            'slug': match.group(2).decode(),
+                            'reason': match.group(3).decode(),
+                            'key': match.group(4).decode('utf-8', 'replace')})
+    return entries
+
+
+def record_contention(logdir):
+    record = {
+        'schema_version': 1,
+        'disposition': 'already_running',
+        'reason': None,
+        'attempt_id': None, 'release_id': None, 'previous_id': None,
+        'snapshot_id': None, 'commit': None, 'applied_data_sha256': None,
+        'kst_date': now().date().isoformat(),
+        'environment_version': {'publisher': VERSION, 'python': None},
+        'request_ids': [], 'change_ids': [], 'result': None,
+        'stages': {
+            'build': {'status': 'skipped', 'elapsed_ms': 0, 'leak_check': None},
+            'pytest': {'status': 'skipped', 'elapsed_ms': 0, 'scope': 'tests',
+                       'collected': None, 'passed': None, 'failed': None, 'skipped': None},
+            'seal': {'status': 'skipped', 'elapsed_ms': 0, 'reason': None},
+            'upload': {'status': 'skipped', 'elapsed_ms': 0, 'deploy_exit': None,
+                       'marker': None, 'retries': 0},
+            'wait': {'lock_hold_ms': 0, 'daemon_hold_ms': 0, 'backup_ms': 0, 'db_ms': 0,
+                     'checkout_verify_ms': 0, 'hold_ms': 0, 'total_ms': 0},
+        },
+        'date_effects': None,
+        'lock_contention': {'at': now().isoformat(timespec='seconds'), 'waited_ms': 0,
+                            'lock': 'deploy.lock', 'note': 'nonblocking_flock'},
+        'external': None,
+    }
+    record_run(logdir, record)
+
+
+def gates(python, stage, dist, env, day, data_sha, previous, closed, run=None):
+    if run is not None:
+        run.record['environment_version']['python'] = python_version(python, env)
+        run.record['date_effects']['season_known'] = True
+    t0 = time.monotonic()
     build = checked_command([python, stage / 'site/build_site.py', '--release', '--out', dist,
                              '--today', day], stage, {**env, 'HANSET_RELEASE_DATE': day}, capture=True)
+    elapsed = int((time.monotonic() - t0) * 1000)
     if build.returncode:
+        if run is not None:
+            run.record['stages']['build'] = {
+                'status': 'failed', 'elapsed_ms': elapsed,
+                'leak_check': 'failed' if b'LEAK-CHECK FAIL:' in build.stdout else None}
         if b'LEAK-CHECK FAIL:' in build.stdout:
             raise rm.GateError('leak', 'emitted_output_rejected')
         raise rm.GateError('build', 'builder_failed')
-    if checked_command([python, '-m', 'pytest', 'tests', '-q', '-p', 'no:cacheprovider'], stage, env).returncode:
+    if run is not None:
+        run.record['stages']['build'] = {
+            'status': 'ok', 'elapsed_ms': elapsed,
+            'leak_check': 'ok' if b'leak check OK' in build.stdout else None}
+        run.record['date_effects']['season_boundaries'] = parse_effective_schedule(build.stdout)
+    t0 = time.monotonic()
+    pytest = checked_command([python, '-m', 'pytest', 'tests', '-q', '--tb=no', '-p', 'no:cacheprovider'],
+                             stage, env, capture=True)
+    elapsed = int((time.monotonic() - t0) * 1000)
+    if pytest.returncode:
+        if run is not None:
+            run.record['stages']['pytest'] = {
+                **parse_pytest_summary(pytest.stdout), 'scope': 'tests', 'status': 'failed', 'elapsed_ms': elapsed}
         raise rm.GateError('pytest', 'suite_failed')
-    manifest = seal(dist, data_sha)
+    if run is not None:
+        run.record['stages']['pytest'] = {
+            **parse_pytest_summary(pytest.stdout), 'scope': 'tests', 'status': 'ok', 'elapsed_ms': elapsed}
+    t0 = time.monotonic()
+    try:
+        manifest = seal(dist, data_sha)
+    except rm.GateError as error:
+        if run is not None:
+            run.record['stages']['seal'] = {
+                'status': 'failed', 'elapsed_ms': int((time.monotonic() - t0) * 1000),
+                'reason': error.gate if error.gate in ('leak', 'release_shape', 'sanity') else 'sanity'}
+        raise
+    if run is not None:
+        run.record['stages']['seal'] = {
+            'status': 'ok', 'elapsed_ms': int((time.monotonic() - t0) * 1000), 'reason': None}
+        run.record['result'] = {'manifest_sha256': rm.digest(rm.canonical(manifest)),
+                                'page_count': manifest['page_count'],
+                                'venue_count': manifest['venue_count'],
+                                'total_bytes': manifest['total_bytes']}
     rm.sanity(previous, manifest, closed)
     return manifest
 
@@ -567,15 +760,21 @@ class Publication:
             raise rm.GateError(*invalid)
         return requests, candidates, proposals
 
-    def publish(self, fd, only=None):
+    def publish(self, fd, only=None, lock_t0=None):
         self.recover()
         if not self.outbox.ready():
             raise rm.GateError('readiness', 'readiness_required')
         previous_id, previous = self.baseline()
+        previous_date = kst_timestamp(previous['created_at']).date()
         ledger = self.ledger(previous)
         requests, candidates, proposals = self.requests(only)
         if not requests:
             log(self.logdir, 'publish', 'no_change')
+            today = now().date()
+            run = Run(previous_id=previous_id, kst_date=today.isoformat(), lock_t0=lock_t0)
+            run.record['date_effects'] = rm.date_effects(self.root, today, previous_date)
+            run.record['reason'] = 'no_candidates'
+            run.finalize(self.logdir, 'no_change')
             return
         from hanset_active.collect.source_metrics import consumed
         consumed(self.active, requests)
@@ -590,23 +789,29 @@ class Publication:
             temp = Path(temporary)
             stage, stage_base, dist = temp / 'checkout', temp / 'checkout_base', temp / 'candidate'
             env = clean_env(temp)
+            snapshot_id, commit = snapshot_identity(self.root, env)
             snapshot(self.root, stage, env)
             snapshot(self.root, stage_base, env)
             paths = (self.active / DB_NAMES[0], self.twin / DB_NAMES[1], self.ig / DB_NAMES[2])
+            backup_ms = db_ms = 0
             try:
                 with ExitStack() as stack:
                     for lockpath in (self.data / 'cron.lock', self.ig / 'cron.lock', self.ig / 'daemon.lock',
                                      self.active / 'run.lock', self.twin / 'daemon.lock'):
                         stack.enter_context(lock(lockpath))
                     try:
+                        t_backup = time.monotonic()
                         backup(self.data / 'backups', paths)
+                        backup_ms = int((time.monotonic() - t_backup) * 1000)
                     except (OSError, sqlite3.Error, ValueError):
                         raise rm.GateError('backup', 'backup_failed') from None
                     db = stack.enter_context(closing(readonly(paths[-1])))
                     db.execute('BEGIN')
                     inputs = PublicationInputs(stage)
+                    t_db = time.monotonic()
                     slots, closed, applied, superseded, notes = inputs.project(
                         db, candidates, proposals, mapping, previous['managed_slots'], registry, today, stamp)
+                    db_ms = int((time.monotonic() - t_db) * 1000)
                     journal = inputs.materialize()
                     applied_publish = set(applied)
                     previous_slots = previous['managed_slots']
@@ -625,15 +830,38 @@ class Publication:
                     write_receipt(self.outbox, request, 'no_change', at)
                 log(self.logdir, 'publish', 'no_change')
                 self.log_projection(notes)
+                run = Run(previous_id=previous_id,
+                          request_ids=[request['request_id'] for request in requests],
+                          change_ids=sorted(applied), snapshot_id=snapshot_id, commit=commit,
+                          kst_date=today.isoformat(), lock_t0=lock_t0)
+                run.record['applied_data_sha256'] = data_sha
+                run.record['date_effects'] = rm.date_effects(stage, today, previous_date)
+                run.record['reason'] = 'input_unchanged'
+                run.finalize(self.logdir, 'no_change')
                 return
 
-            manifest = gates(python, stage, dist, env, today.isoformat(), data_sha, previous['manifest'], closed)
+            run = Run(previous_id=previous_id, request_ids=[request['request_id'] for request in requests],
+                      change_ids=sorted(applied_publish), snapshot_id=snapshot_id, commit=commit,
+                      kst_date=today.isoformat(), lock_t0=lock_t0)
+            run.record['date_effects'] = rm.date_effects(stage, today, previous_date)
+            run.record['stages']['wait']['backup_ms'] = backup_ms
+            run.record['stages']['wait']['db_ms'] = db_ms
+            try:
+                manifest = gates(python, stage, dist, env, today.isoformat(), data_sha,
+                                 previous['manifest'], closed, run=run)
+            except rm.GateError:
+                run.finalize(self.logdir, 'gate_failed')
+                raise
+            run.record['applied_data_sha256'] = data_sha
             record = {'schema_version': 1, 'manifest': manifest, 'managed_slots': slots,
                       'inputs': journal, 'created_at': stamp.isoformat(),
                       'ledger': make_ledger(ledger, requests, applied, superseded, 'deployed', stamp.isoformat())}
+            t_checkout = time.monotonic()
             self.checkout(record)
+            run.record['stages']['wait']['checkout_verify_ms'] = int((time.monotonic() - t_checkout) * 1000)
             self.upload(fd, deploy, python, stage, env, requests, record, previous_id, today.isoformat(),
-                        stage_base, applied_publish, candidates, proposals, mapping, previous_slots, stamp)
+                        stage_base, applied_publish, candidates, proposals, mapping, previous_slots, stamp,
+                        run=run)
             self.log_projection(notes)
 
     def log_projection(self, notes):
@@ -641,9 +869,13 @@ class Publication:
             log(self.logdir, 'projection', reason, f' change_id={cid}')
 
     def upload(self, fd, deploy, python, stage, env, requests, record, previous_id, day,
-               stage_base, applied_publish, candidates, proposals, mapping, previous_slots, stamp):
+               stage_base, applied_publish, candidates, proposals, mapping, previous_slots, stamp,
+               run=None):
         release_id = self.save_release(record)
         attempt = uuid4().hex
+        if run is not None:
+            run.record['release_id'] = release_id
+            run.record['attempt_id'] = attempt
         folder = directory(self.path / 'attempts' / attempt)
         expected = folder / 'expected.json'
         rm.atomic_json(expected, record['manifest'])
@@ -655,12 +887,30 @@ class Publication:
             write_receipt(self.outbox, request, 'pending', at, release_id=release_id)
         # The operations command owns the upload and any authentication. It
         # inherits a sanitized environment and receives the open flock only.
+        report_path = folder / 'external-report.json'
         deploy_env = {**env, 'HANSET_SITE_ROOT': str(stage), 'HANSET_RELEASE_PYTHON': str(python),
                       'HANSET_RELEASE_DATE': day, 'HANSET_PUBLISH_EXPECTED': str(expected),
                       'HANSET_PUBLISH_RELEASE_ID': release_id,
                       'HANSET_PUBLISH_RECEIPT': str(folder / 'confirmed.json'),
                       'HANSET_PUBLISH_UPLOAD_STARTED': str(folder / 'upload-started.json'),
+                      'HANSET_PUBLISH_REPORT': str(report_path),
                       'HANSET_PUBLISH_LOCK_FILE': str(self.lockfile), 'HANSET_PUBLISH_LOCK_FD': str(fd)}
+        success = False
+        deploy_exit = None
+        upload_elapsed = daemon_hold_ms = hold_ms = 0
+        external = None
+
+        def finalize_upload(disposition, marker, status):
+            if run is None:
+                return
+            run.record['stages']['upload'] = {'status': status, 'elapsed_ms': upload_elapsed,
+                                              'deploy_exit': deploy_exit, 'marker': marker, 'retries': 0}
+            run.record['stages']['wait']['daemon_hold_ms'] = daemon_hold_ms
+            run.record['stages']['wait']['hold_ms'] = hold_ms
+            run.record['external'] = external
+            run.finalize(self.logdir, disposition)
+
+        t_daemon = time.monotonic()
         try:
             with lock(self.ig / 'daemon.lock'):
                 if not self.current(requests):
@@ -672,6 +922,7 @@ class Publication:
                 # holds the upload and keeps the previous release.
                 hold = False
                 notes2 = ()
+                t_hold = time.monotonic()
                 try:
                     registry2 = require_consent(self.root, self.outbox, stamp.date())
                     mapping2 = validate_mapping(self.ig)
@@ -686,26 +937,50 @@ class Publication:
                 if not hold and (rm.data_hash(stage_base) != record['manifest']['applied_data_sha256']
                                  or applied_now != applied_publish):
                     hold = True
+                hold_ms = int((time.monotonic() - t_hold) * 1000)
                 if hold:
                     for reason, cid in sorted(notes2):
                         log(self.logdir, 'projection', reason, f' change_id={cid}')
                     self.fail_pending(pending, 'publication_revoked')
                     raise rm.GateError('request', 'publication_revoked')
+                t_upload = time.monotonic()
                 result = checked_command([deploy], stage, deploy_env, pass_fds=(fd,))
-            success = result.returncode == 0
+                upload_elapsed = int((time.monotonic() - t_upload) * 1000)
+                deploy_exit = result.returncode
+                success = result.returncode == 0
+                external = self._read_external_report(report_path, pending, record)
         except OSError:
             success = False
+        except rm.GateError:
+            daemon_hold_ms = int((time.monotonic() - t_daemon) * 1000)
+            finalize_upload('publication_revoked', None, 'skipped')
+            raise
+        daemon_hold_ms = int((time.monotonic() - t_daemon) * 1000)
         outcome = self.confirmation(pending, record)
         if success and outcome == 'confirmed':
             self.finish(pending, record)
             log(self.logdir, 'publish', 'deployed')
+            finalize_upload('deployed', 'confirmed', 'confirmed')
         elif outcome == 'pre_upload':
             self.fail_pending(pending, 'deploy_failed_before_upload')
+            finalize_upload('upload_failed', 'pre_upload', 'failed')
             raise rm.GateError('deploy', 'deploy_failed_before_upload')
         elif outcome == 'confirmed':
+            finalize_upload('confirmed_recovery_required', 'confirmed', 'uncertain')
             raise rm.GateError('deploy', 'confirmed_release_recovery_required')
         else:
+            finalize_upload('upload_uncertain', outcome, 'uncertain')
             raise rm.GateError('deploy', 'upload_outcome_uncertain')
+
+    def _read_external_report(self, report_path, pending, record):
+        if not report_path.is_file():
+            return None
+        try:
+            value = rm.read_json(report_path)
+            binding = receipt_binding(pending['release_id'], record['manifest'])
+            return rm.validate_external_report(value, binding)
+        except (OSError, ValueError, TypeError, rm.GateError):
+            return None
 
     def readiness(self, artifact, rebaseline):
         ready_path = directory(self.path) / 'readiness.json'
@@ -878,6 +1153,7 @@ def main(argv=None):
         root = path_setting('HANSET_SITE_ROOT', '/workspace/hanset-site')
         publication = Publication(data, root)
         with lock(publication.lockfile) as fd:
+            lock_t0 = time.monotonic()
             if args.check_readiness:
                 publication.readiness(args.deployed_artifact.absolute(), args.rebaseline_baseline)
                 print('publication readiness passed')
@@ -888,12 +1164,17 @@ def main(argv=None):
                 print('pending=' + ('yes' if publication.read_pending() else 'no'))
                 print('baseline=' + ('present' if publication.baseline(optional=True)[0] else 'missing'))
             else:
-                publication.publish(fd, args.request)
+                publication.publish(fd, args.request, lock_t0=lock_t0)
         return 0
     except rm.GateError as error:
         gate, reason = error.gate, error.reason
     except Busy:
         gate, reason = 'lock', 'already_running'
+        if publication is not None:
+            try:
+                record_contention(publication.logdir)
+            except OSError:
+                pass
     except (*ERRORS, sqlite3.Error, subprocess.SubprocessError, RecursionError, KeyboardInterrupt):
         gate, reason = 'publication', 'operation_failed'
     if publication is not None:
