@@ -45,7 +45,12 @@ RETRYABLE = frozenset({
     'model_timeout', 'model_transport', 'model_rate_limited', 'model_invalid',
     'model_unavailable', 'model_auth', 'model_input_limit', 'missing_credentials',
     'model_insufficient_balance', 'model_interrupted', 'model_budget_exhausted',
+    'model_provider_mismatch',
 })
+# Scheduled runs hold new long completions before the 25-minute supervisor
+# deadline. Manual runs (facts_only=False) never set a deadline.
+COLLECT_TIMEOUT_SECONDS = 25 * 60
+DEADLINE_MARGIN = 90
 PAGE_SAMPLE = 200
 PROMOTION_DIAGNOSTICS = (
     POLICY_ABSENT, 'promotion_policy_invalid', 'promotion_adhoc_targets',
@@ -107,6 +112,18 @@ def public_result(result):
                     out['reconfirm'][key] = summary[key]
             if summary.get('mapping_unavailable') is True:
                 out['reconfirm']['mapping_unavailable'] = True
+            if summary.get('reconfirm_starved') is True:
+                out['reconfirm']['reconfirm_starved'] = True
+                if summary.get('reconfirm_starved_reason') == reconfirm.STARVED_REASON:
+                    out['reconfirm']['reconfirm_starved_reason'] = reconfirm.STARVED_REASON
+            attribution = summary.get('cohort_attribution')
+            if (isinstance(attribution, dict) and set(attribution) <= reconfirm.ATTRIBUTION_BUCKETS
+                    and all(type(value) is int and value >= 0 for value in attribution.values())):
+                out['reconfirm']['cohort_attribution'] = dict(attribution)
+            cohort_failed = summary.get('cohort_failed_by_reason')
+            if (isinstance(cohort_failed, dict) and set(cohort_failed) <= store.RECONFIRM_FAILURES
+                    and all(type(value) is int and value >= 0 for value in cohort_failed.values())):
+                out['reconfirm']['cohort_failed_by_reason'] = dict(cohort_failed)
     providers = result.get('provider')
     if isinstance(providers, dict) and all(
             key in runtime.PROVIDERS and type(value) is int and 0 <= value
@@ -116,6 +133,8 @@ def public_result(result):
         out['deepseek_skipped'] = 'insufficient_balance'
     if result.get('qwen_skipped') == 'insufficient_balance':
         out['qwen_skipped'] = 'insufficient_balance'
+    if result.get('provider_mismatch') is True:
+        out['provider_mismatch'] = True
     promotion = result.get('promotion')
     if isinstance(promotion, dict):
         reason, changed = promotion.get('reason'), promotion.get('changed_candidates')
@@ -140,6 +159,11 @@ def public_result(result):
             and egress['reason'] in web_proxy.FALLBACK_REASONS
             and egress['phase'] in web_proxy.FALLBACK_PHASES):
         out['web_egress'] = dict(egress)
+    timings = result.get('timings')
+    if (isinstance(timings, dict)
+            and all(isinstance(key, str) and key.replace('_', '').isalnum()
+                    and type(value) is int and 0 <= value for key, value in timings.items())):
+        out['timings'] = dict(timings)
     blob = json.dumps(out, ensure_ascii=False)
     for secret in secrets():
         blob = blob.replace(secret, '[redacted]')
@@ -155,6 +179,8 @@ def _finish(state, body, clock):
         body['deepseek_skipped'] = 'insufficient_balance'
     if state.qwen_skipped == 'insufficient_balance':
         body['qwen_skipped'] = 'insufficient_balance'
+    if state.provider_mismatch:
+        body['provider_mismatch'] = True
     if state.proxy_heal is not None:
         body['proxy_heal'] = dict(state.proxy_heal)
     clean = public_result(body)
@@ -281,8 +307,10 @@ def run_web(settings, *, targets_path=None, clock=None, session=None, qwen_sessi
             result['changes'] = changes
             if targets_path is None and recovery.get('reason') not in ('ok', 'no_events'):
                 result['changes']['recovery_reason'] = recovery['reason']
+            promote_start = clock.monotonic()
             result['promotion'] = {'reason': 'promotion_adhoc_targets'} if targets_path is not None else _promote_after_web(settings, clock, targets_path=None, testing=testing,
                                                       resolution=resolution, now=now if resolution else None)
+            result.setdefault('timings', {})['promotion'] = max(0, int(clock.monotonic() - promote_start))
             # Persist only fixed side diagnostics, never exception strings.
             status = settings.data_dir / 'status.json'
             if status.exists():
@@ -321,9 +349,14 @@ def _rotate_seed_jobs(pending, last_fetched):
 def _run_web(settings, *, targets_path, clock, session, search, testing, planner=None,
              planner_session=None, qwen_session=None, active, audit, assembled, facts_only=False):
     state = State(settings.data_dir, clock, active_dir=settings.active_dir)
+    deadline = None
+    if facts_only:
+        # Only scheduled payloads hold new long completions near the 25-minute
+        # supervisor deadline; manual runs keep the current unlimited behavior.
+        deadline = assembled['started'] + COLLECT_TIMEOUT_SECONDS - DEADLINE_MARGIN
     with (closing(runtime.connect(settings.active_dir)) as ledger,
           DeepSeek(state, model=settings.model, session=session, started=assembled['started'],
-                   qwen_session=qwen_session) as router):
+                   qwen_session=qwen_session, deadline=deadline) as router):
         return _drain_web(settings, state, ledger, router, targets_path=targets_path, clock=clock,
                           search=search, testing=testing, planner=planner, planner_session=planner_session, active=active,
                           audit=audit, assembled=assembled, facts_only=facts_only)
@@ -333,6 +366,7 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
     router.scheduled = facts_only
     gaps = {} if targets_path else assembled['published_gaps']
     state.proxy_heal = web_proxy.new_heal_status()
+    timings = {}
     path = Path(targets_path) if targets_path else settings.data_dir / 'web_targets.json'
     if targets_path:
         from .config import outside
@@ -351,9 +385,11 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
         targets, targets_status = assembled['targets'], assembled['targets_status']
         disabled = assembled['disabled']
         complete = active is not None and targets_status != 'invalid'
+        plan_start = clock.monotonic()
         plan = ensure_daily_plan(settings, state, targets, targets_status, clock=clock,
                                  planner=planner, planner_session=planner_session, testing=testing,
                                  assembled=assembled, router=router)
+        timings['plan'] = max(0, int(clock.monotonic() - plan_start))
         targets, planning_notes = order_targets(
             local_target_order(settings, assembled['authorization'], now=kst_now(clock), materialized=assembled['snapshot']), plan)
     if targets_status == 'invalid':
@@ -404,19 +440,34 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
         # Fetch/extraction results take precedence over cooldown notes in the
         # bounded public page list; the aggregate retains the full skip count.
         if summary is not None:
-            remaining, incoming, confirmed = 0, 0, 0
-            for claim in store.read_claims(history, include_superseded=True):
-                if claim['extraction_method'] != 'rules':
-                    continue
-                if claim['claim_id'] in cohort:
-                    confirmed += int(claim['model_confirmed'])
-                    remaining += int(not claim['model_confirmed'] and not claim['superseded'])
-                elif not claim['model_confirmed'] and not claim['superseded']:
-                    incoming += 1
-            summary.update(progress, cohort_size=len(cohort), cohort_remaining=remaining,
-                           cohort_confirmed=confirmed, incoming_unconfirmed=incoming,
+            selected_ids = summary.pop('_selected_ids', ())
+            accounting = store.reconfirm_cohort(history, cohort, summary.get('run_id'), end_now=kst_now(clock),
+                                                selected_ids=selected_ids)
+            summary.update(progress, cohort_size=len(cohort),
                            bindings_restored=len(grants.restored | assembled.get('restored', set())), bindings_rejected=len(grants.rejected),
                            approved_refreshed=extraction.counts.get('approved_refreshed', 0))
+            summary.update(accounting)
+            summary['incoming_unconfirmed'] = accounting['cohort_incoming']
+            # A violated invariant drops only the cohort accounting, never the
+            # rest of the reconfirm summary, and never the run itself. The
+            # pre-existing cohort_size/cohort_remaining/cohort_confirmed/
+            # incoming_unconfirmed fields are restored from the legacy scan so
+            # no partial, internally inconsistent cohort view is published.
+            if not reconfirm.cohort_valid(summary):
+                for key in accounting:
+                    summary.pop(key, None)
+                remaining, incoming, confirmed = 0, 0, 0
+                for claim in store.read_claims(history, include_superseded=True):
+                    if claim['extraction_method'] != 'rules':
+                        continue
+                    if claim['claim_id'] in cohort:
+                        confirmed += int(claim['model_confirmed'])
+                        remaining += int(not claim['model_confirmed'] and not claim['superseded'])
+                    elif not claim['model_confirmed'] and not claim['superseded']:
+                        incoming += 1
+                summary.update(cohort_remaining=remaining, cohort_confirmed=confirmed,
+                               incoming_unconfirmed=incoming)
+            summary.pop('run_id', None)
             if router.quota:
                 summary['stop'] = 'quota'
             body['reconfirm'] = summary
@@ -435,6 +486,8 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
             body['rejections'] = rejections
         if egress is not None and (fallback := egress.public()):
             body['web_egress'] = fallback
+        if timings:
+            body['timings'] = timings
         return _finish(state, body, clock)
 
     def cooling(url, identity_mode=None):
@@ -690,13 +743,27 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
         deferred = _rotate_seed_jobs(queues[2, True], last_fetched)
         if facts_only:
             roots = [(url, job) for url, job in scheduled.items() if (url, *identity(job)) in approved]
+            fetch_start = clock.monotonic()
             for url, job in roots:
                 page = cached_fetch(url, job)
                 if page and page.get('stop'):
                     break
+            timings['approved_fetch'] = max(0, int(clock.monotonic() - fetch_start))
+            reconfirm_start = clock.monotonic()
             summary = reconfirm.run(history, ledger, grants, targets, eligible, waiting, settings.data_dir,
                                     clock, router, fetch_evidence, answers, gaps,
                                     approved=approved, before_bulk=extract_approved)
+            timings['reconfirm'] = max(0, int(clock.monotonic() - reconfirm_start))
+            # Starvation warns when selected work existed but zero attempts were
+            # made for a non-model/config stop. quota / model_unavailable /
+            # model_budget_exhausted (model held) and disabled /
+            # single_provider_required (selected is 0) legitimately explain zero
+            # attempts; empty / active_body_cap / proxy_unavailable mean
+            # selected work was never dispatched. The detailed zero-attempt
+            # cause is always carried by cohort_attribution.
+            if reconfirm.starved(summary):
+                summary['reconfirm_starved'] = True
+                summary['reconfirm_starved_reason'] = reconfirm.STARVED_REASON
             fetched_approved = {url for url, (j, page) in fetched_pages.items()
                                 if (url, *identity(j)) in approved and 'fetched' in page}
             progress['approved_scheduled'] = len(fetched_approved.union(url for url, _ in roots))
@@ -728,6 +795,7 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
             return finish_web(_base('stopped', blocked, success=False, collected=False, mode='web', pages=notes))
         proposal_evidence = []
         stop_reason = None
+        bulk_start = clock.monotonic()
         try:
             with ExitStack() as stack:
                 if not facts_only:
@@ -826,6 +894,7 @@ def _drain_web(settings, state, ledger, router, *, targets_path, clock, search, 
         except ActiveBusy:
             return finish_web(_base('deferred', 'active_busy', success=False, collected=False,
                                     mode='web', pages=pages))
+        timings['bulk_extract'] = max(0, int(clock.monotonic() - bulk_start))
         if proposal_evidence:
             try:
                 write_proposals(settings, proposal_evidence, day=kst_now(clock).date().isoformat())

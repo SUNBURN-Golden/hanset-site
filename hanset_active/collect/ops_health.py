@@ -19,9 +19,9 @@ from hanset_active.config import REPO_ROOT
 from hanset_active.preflight import environment
 from hanset_active.util.timeutil import kst_now
 from . import CollectError, runtime
-from .config import ASTRA_MODELS
+from .config import ASTRA_MODELS, GLM_MODELS, configured_model
 from .cron_install import FIELDS, valid_field
-from .deepseek import model_only
+from .deepseek import model_only, strict_provider
 from .diagnostic_db import ledger
 from .handoff import Outbox, digest, kst_timestamp
 from .plan import identity
@@ -56,6 +56,25 @@ def _database(name, path, clock):
                 selected = model_only()
                 if selected not in ('glm', 'codex'):
                     selected = 'deepseek'
+                result['provider_expected'] = selected
+                strict = strict_provider()
+                result['provider_mismatch'] = bool(strict and model_only() != strict)
+                try:
+                    # Only consult the dynamic DeepSeek model when DeepSeek is
+                    # actually selected; a bad HANSET_DEEPSEEK_MODEL must not
+                    # null the ledger check for GLM/codex runs.
+                    if selected == 'deepseek':
+                        expected_models = {configured_model()}
+                    elif selected == 'codex':
+                        expected_models = set(ASTRA_MODELS)
+                    else:
+                        expected_models = GLM_MODELS
+                except CollectError:
+                    expected_models = None
+                models = {m for (m,) in db.execute(
+                    "SELECT DISTINCT model FROM (SELECT model FROM model_usage WHERE provider=? "
+                    "AND kind='completion' ORDER BY attempt_id DESC LIMIT 100)", (selected,))}
+                result['ledger_model_ok'] = None if expected_models is None or not models else models <= expected_models
                 for provider in dict.fromkeys(('deepseek', selected)):
                     observed, fresh = runtime.health_observation(db, provider, clock)
                     result[provider] = ('unknown' if not observed else 'recheck_due' if not fresh

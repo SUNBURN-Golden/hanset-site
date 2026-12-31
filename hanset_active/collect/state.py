@@ -92,6 +92,7 @@ class State:
         self.model_providers = {}
         self.deepseek_skipped = None
         self.qwen_skipped = None
+        self.provider_mismatch = None
         self.proxy_heal = None
         self.corrupt = False
         if not self.path.exists():
@@ -171,4 +172,6 @@ class State:
             body['deepseek_skipped'] = 'insufficient_balance'
         if result.get('qwen_skipped') == 'insufficient_balance':
             body['qwen_skipped'] = 'insufficient_balance'
+        if result.get('provider_mismatch') is True:
+            body['provider_mismatch'] = True
         atomic_json(self.directory / 'status.json', body)

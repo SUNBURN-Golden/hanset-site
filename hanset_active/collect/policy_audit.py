@@ -133,6 +133,27 @@ _ATTEMPTS = {'quota', 'mismatch', 'never_attempted', 'reserved', 'interrupted', 
              'source_unavailable', 'value_mismatch', 'not_found', 'parse_error', 'grounding_rejected',
              'model_unavailable', 'model_budget_exhausted', 'proxy_unavailable'}
 
+_BACKLOG_BUCKETS = {
+    'reserved': 'model', 'awaiting_model': 'model', 'retry_pending': 'model',
+    'source_changed': 'source', 'value_mismatch': 'model', 'grounding_quarantined': 'model',
+    'binding_restore_pending': 'authorization', 'binding_revoked': 'authorization',
+    'review_required': 'source',
+}
+
+
+def _backlog_attribution(backlog):
+    """Classify the rules backlog into 승인/모델/원문/발행 buckets.
+
+    Kept separate from the run-scoped store.cohort_attribution and never summed
+    with rules_backlog or rules_backlog_legacy.
+    """
+    if not isinstance(backlog, dict):
+        return None
+    buckets = dict.fromkeys(('authorization', 'model', 'source', 'publication', 'unknown'), 0)
+    for state, count in backlog.items():
+        buckets[_BACKLOG_BUCKETS.get(state, 'unknown')] += count
+    return buckets
+
 
 def _single(counts, allowed):
     if sum(counts.values()) == 1:
@@ -361,6 +382,7 @@ def diagnose(settings, *, policy_path=None, audit_only=False, clock=None, testin
         report = assess(claims, stored, policy, now=now, authorization=inventory['authorization'],
                         venues=inventory['recorded_venues'], testing=testing, include_diagnostics=True)
         return {**result, **queues, **_summary(report, review, approved, now),
+                'cohort_attribution': _backlog_attribution(queues['rules_backlog']),
                 'confirmations': _same_value(settings)}
     except PolicyInvalid as error:
         return {**base, 'state': 'error', 'reason': error.reason, 'detail': error.detail}
