@@ -168,9 +168,25 @@ evidence for them.
 | `source_kind` | `official_page` |
 | `source_url` | Public HTTP(S) URL supporting this value for the branch and service |
 | `checked_on` | Real `YYYY-MM-DD` date on or before the build's Seoul date |
+| `valid_from` | *(proposed, optional)* Real `YYYY-MM-DD` date on which this value starts applying (inclusive) |
+| `valid_through` | *(proposed, optional)* Real `YYYY-MM-DD` date on which this value stops applying (inclusive) |
 
 An unusable explicit citation or field entry leaves the claim pending.
 The evidence date controls the 90-day badge.
+
+`valid_from` / `valid_through` are a proposed, optional operator-only
+extension for season-limited prices and hours. They are separate from
+`checked_on`: the window says *when the value applies*, `checked_on` says
+*when it was confirmed*. Either side may be given alone for an open-ended
+window. Once the window ends (Seoul date, both endpoints inclusive), the
+value leaves the current price, current hours, filter, and search-meta
+surfaces even if it was recently re-checked; with no current value the site
+shows 확인 중. The builder also recognizes an explicit date range written in
+a fact label (for example, `Price (2026.09.01–10.31)`), inheriting the start
+year when the end omits it. Ambiguous ranges (yearless, partial, multiple, or
+a backward cross-year range) are kept as current and flagged for review, never
+auto-rolled forward or reused as a first price. These fields are not part of
+the maintained CSV/JSON facts and are left for operations to fill in.
 
 ### Closure records
 

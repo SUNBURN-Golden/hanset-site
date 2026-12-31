@@ -1403,6 +1403,8 @@ class PublicationClaim(NamedTuple):
     checked_on: dt.date
     source_label: str = "Official source"
     from_record: bool = False
+    valid_from: dt.date = None
+    valid_through: dt.date = None
 
 
 PRICE_AMOUNT = re.compile(r"(?:[₩$€£]\s*\d[\d,]*|\b(?:KRW|USD)\s*\d[\d,]*|\b\d[\d,]*\s*(?:won\b|KRW\b|원)|\b\d+\s*%\s*(?:off|discount)\b)", re.I)
@@ -1537,7 +1539,188 @@ def restates_nonofficial(v, key, value):
     return False
 
 
-def resolve_publication(v, key, value, today, *, visitor=False, sunday_scope=False):
+class EffectivePeriod(NamedTuple):
+    valid_from: dt.date
+    valid_through: dt.date
+    review: str           # None = clear window; otherwise the review reason code
+    fail_closed: bool     # True = always excluded from "current"
+    source: str           # "structured" | "key" | "none"
+
+
+_EFF_RANGE_SEP = r"(?:~|–|—|\bto\b|-)"
+_EFF_RANGE_SEP_NO_HYPHEN = r"(?:~|–|—|\bto\b)"
+_EFF_FULL_RANGE = re.compile(
+    r"(?P<fy>\d{4})[.-](?P<fm>\d{1,2})[.-](?P<fd>\d{1,2})"
+    r"\s*" + _EFF_RANGE_SEP + r"\s*"
+    r"(?:(?P<ty>\d{4})[.-])?(?P<tm>\d{1,2})[.-](?P<td>\d{1,2})")
+_EFF_YEARLESS_RANGE = re.compile(
+    r"(?<![\d.])(?P<fm>\d{1,2})[./](?P<fd>\d{1,2})\s*" + _EFF_RANGE_SEP + r"\s*(?P<tm>\d{1,2})[./](?P<td>\d{1,2})(?![/.\d])")
+_EFF_PARTIAL_RANGE = re.compile(
+    r"(?:\d{4}[.-]\d{1,2}|\d{1,2}월)\s*" + _EFF_RANGE_SEP_NO_HYPHEN + r"\s*(?:\d{1,2}월?|[A-Za-z]{3,9})"
+    r"|\b[A-Za-z]{3,9}\s*" + _EFF_RANGE_SEP_NO_HYPHEN + r"\s*(?:\d{1,2}|[A-Za-z]{3,9})\b")
+_EFF_VALUE_RANGE = re.compile(
+    r"(?:\d{4}[.-]\d{1,2}[.-]\d{1,2}|\d{1,2}[./]\d{1,2})\s*" + _EFF_RANGE_SEP + r"\s*"
+    r"(?:(?:\d{4}[.-])?\d{1,2}[.-]\d{1,2}|\d{1,2}[./]\d{1,2})")
+
+
+def _eff_parse_iso(value):
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        return None
+    try:
+        return dt.date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def effective_period(key, value, structured=None):
+    """Effective (valid_from–valid_through) window for a price/hours row.
+
+    Only an unambiguous single full-year range (or explicit structured fields)
+    can expire or start a row. Ambiguous ranges stay current under review and
+    are never auto-extended, year-rolled, or reused as a first price.
+    """
+    if isinstance(structured, dict):
+        vf, vt = structured.get("valid_from"), structured.get("valid_through")
+        from_text = vf.strip() if isinstance(vf, str) and vf.strip() else None
+        through_text = vt.strip() if isinstance(vt, str) and vt.strip() else None
+        if from_text is not None or through_text is not None:
+            from_date = _eff_parse_iso(from_text)
+            through_date = _eff_parse_iso(through_text)
+            if (from_text is not None and from_date is None) or (through_text is not None and through_date is None):
+                return EffectivePeriod(None, None, "invalid-dates", True, "structured")
+            if from_date is not None and through_date is not None and through_date < from_date:
+                return EffectivePeriod(None, None, "invalid-dates", True, "structured")
+            return EffectivePeriod(from_date, through_date, None, False, "structured")
+
+    ranges = list(_EFF_FULL_RANGE.finditer(key))
+    if len(ranges) > 1:
+        return EffectivePeriod(None, None, "multiple", False, "key")
+    if len(ranges) == 1:
+        m = ranges[0]
+        try:
+            from_date = dt.date(int(m["fy"]), int(m["fm"]), int(m["fd"]))
+            to_year = int(m["ty"]) if m["ty"] else from_date.year
+            through_date = dt.date(to_year, int(m["tm"]), int(m["td"]))
+        except ValueError:
+            return EffectivePeriod(None, None, "invalid-dates", False, "key")
+        if through_date < from_date:
+            return EffectivePeriod(None, None, "invalid-dates", False, "key")
+        return EffectivePeriod(from_date, through_date, None, False, "key")
+
+    if _EFF_YEARLESS_RANGE.search(key):
+        return EffectivePeriod(None, None, "yearless", False, "key")
+    if _EFF_PARTIAL_RANGE.search(key):
+        return EffectivePeriod(None, None, "partial", False, "key")
+    if _EFF_VALUE_RANGE.search(value or ""):
+        return EffectivePeriod(None, None, "value-range", False, "key")
+    return EffectivePeriod(None, None, None, False, "none")
+
+
+def period_status(period, today):
+    if period.fail_closed:
+        return "fail"
+    if period.valid_through is not None and today > period.valid_through:
+        return "expired"
+    if period.valid_from is not None and today < period.valid_from:
+        return "future"
+    return "current"
+
+
+def period_is_current(period, today):
+    return period_status(period, today) == "current"
+
+
+def row_is_expired(key, value, today, *, structured=None):
+    if claim_scope(key, value) not in ("admission", "scrub", "hours"):
+        return False
+    return period_status(effective_period(key, value, structured=structured), today) != "current"
+
+
+def active_rows(rows, v, today):
+    """Split rows into (current, past-expired) without touching closure/Sunday/visitor rows.
+
+    Future and fail-closed rows are dropped from both surfaces: they are not
+    current, and they are not "past" items (fail-closed rows are flagged by
+    check_quality instead).
+    """
+    active, expired = [], []
+    evidence = (v.get("c") or {}).get("price_hours_evidence", {}) if isinstance(v, dict) else {}
+    if not isinstance(evidence, dict):
+        evidence = {}
+    for row in rows:
+        if isinstance(row, (SundayClaim, SundayStatus, VisitorFact)):
+            active.append(row)
+            continue
+        key, value = row
+        scope = claim_scope(key, value)
+        if scope not in ("admission", "scrub", "hours"):
+            active.append(row)
+            continue
+        status = period_status(effective_period(key, value, structured=evidence.get(key)), today)
+        if status == "expired":
+            expired.append(row)
+        elif status == "current":
+            active.append(row)
+        # future / fail rows are omitted entirely.
+    return active, expired
+
+
+def ko_fact_label(v, key):
+    if not LC.is_ko():
+        return key
+    for ek, kk in zip((k for k, _ in v["facts"]), (k for k, _ in v["facts_ko"])):
+        if ek == key:
+            return kk
+    return shown(key)
+
+
+def past_facts_block(expired_rows, v):
+    """Expired price/hours rows as a labelled 'period ended' block; no amount republished."""
+    if not expired_rows:
+        return ""
+    seen, rows = set(), []
+    for key, _value in expired_rows:
+        if key in seen:
+            continue
+        seen.add(key)
+        label = ko_fact_label(v, key)
+        ended = "기간 종료 · Period ended" if LC.is_ko() else "Period ended"
+        rows.append(f'<tr><th>{E(label)}</th><td>{E(ended)}</td></tr>')
+    summary = "지난 요금·시간 (기간 종료) / Past prices & hours (period ended)"
+    return (f'<details class="past-facts"><summary>{E(summary)}</summary>'
+            f'<table class="facts"><tbody>{"".join(rows)}</tbody></table></details>')
+
+
+def effective_change_schedule(venues, today):
+    """Date boundaries at which a price/hours row flips between current and hidden.
+
+    Includes past boundaries so an external periodic check can tell which
+    boundaries the last build has already crossed. Never redeploys by itself.
+    """
+    schedule = []
+    for v in venues:
+        evidence = (v.get("c") or {}).get("price_hours_evidence", {})
+        if not isinstance(evidence, dict):
+            evidence = {}
+        for key, value in v["facts"]:
+            if claim_scope(key, value) not in ("admission", "scrub", "hours"):
+                continue
+            period = effective_period(key, value, structured=evidence.get(key))
+            if period.review:
+                schedule.append({"kind": "review", "slug": v["slug"], "key": key,
+                                 "change_date": None, "reason": period.review})
+                continue
+            if period.valid_from is not None:
+                schedule.append({"kind": "schedule", "slug": v["slug"], "key": key,
+                                 "change_date": period.valid_from.isoformat(), "reason": "starts"})
+            if period.valid_through is not None:
+                schedule.append({"kind": "schedule", "slug": v["slug"], "key": key,
+                                 "change_date": (period.valid_through + dt.timedelta(days=1)).isoformat(),
+                                 "reason": "expires"})
+    return schedule
+
+
+def _resolve_publication_raw(v, key, value, today, *, visitor=False, sunday_scope=False):
     """Resolve a price or schedule claim, giving closure-specific evidence precedence."""
     if PENDING_CLAIM.search(value) or not value.strip() or "{price}" in value:
         return None
@@ -1610,6 +1793,28 @@ def resolve_publication(v, key, value, today, *, visitor=False, sunday_scope=Fal
     source = v["source"]
     checked = official_check_date(source, raw_date, today)
     return PublicationClaim(value, source, checked) if checked else None
+
+
+def resolve_publication(v, key, value, today, *, visitor=False, sunday_scope=False):
+    """Public resolver: add the effective-period gate for price/hours claims.
+
+    Closure records and Sunday evidence are left untouched. An expired, not-yet
+    started, or fail-closed price/hours claim returns None so the headline
+    price, filter flag, and current surfaces all drop it (while the raw fact
+    row is additionally gated by ``active_rows``).
+    """
+    claim = _resolve_publication_raw(v, key, value, today, visitor=visitor, sunday_scope=sunday_scope)
+    if claim is None or claim.from_record or sunday_scope:
+        return claim
+    scope = claim_scope(key, value)
+    if scope not in ("admission", "scrub", "hours"):
+        return claim
+    fields = v.get("c", {}).get("price_hours_evidence", {}) if isinstance(v, dict) else {}
+    entry = fields.get(key) if isinstance(fields, dict) else None
+    period = effective_period(key, value, structured=entry)
+    if not period_is_current(period, today):
+        return None
+    return claim._replace(valid_from=period.valid_from, valid_through=period.valid_through)
 
 
 def field_clauses(value):
@@ -1774,6 +1979,7 @@ def price_html(v, today):
     # The confirmed headline summarizes the full terms below.
     context = [(k, val) for k, val in v["facts"] if
                is_price_context(k) and val.strip() and val != PENDING]
+    context, _expired = active_rows(context, v, today)
     numeric = ""
     claim = headline_publication(v, today)
     if claim:
@@ -1858,7 +2064,10 @@ def detail_facts(v, today):
     ]
     visible, pending, labels = [], [], set()
     pending_prefixes = ("Not confirmed", "확인 중")
+    past_rows = []
     for heading, rows in sections:
+        rows, expired = active_rows(rows, v, today)
+        past_rows.extend(expired)
         block, missing = [], []
         hours_shown = False
         if heading == "Price":
@@ -1886,18 +2095,13 @@ def detail_facts(v, today):
             pending.append(f'<div><h3>{E(shown(heading))}</h3>{"".join(missing)}</div>')
 
     source, missing_rows = [], []
-    for row in route_sunday_facts(v["facts"], v["facts_ko"])[0]:
+    source_rows, expired = active_rows(route_sunday_facts(v["facts"], v["facts_ko"])[0], v, today)
+    past_rows.extend(expired)
+    for row in source_rows:
         if row[0] == "Operator":
             continue
         value = fact_value_html(row, v, today)
-        key_label = row[0]
-        if LC.is_ko():
-            for ek, kk in zip((k for k, _ in v["facts"]), (k for k, _ in v["facts_ko"])):
-                if ek == row[0]:
-                    key_label = kk
-                    break
-            else:
-                key_label = shown(row[0])
+        key_label = ko_fact_label(v, row[0])
         markup = f'<tr><th>{E(key_label)}</th><td>{value}</td></tr>'
         if value.startswith(pending_prefixes):
             missing_rows.append((row[0], markup))
@@ -1916,7 +2120,8 @@ def detail_facts(v, today):
         summary = f"아직 확인하지 못했어요 ({count})" if LC.is_ko() else f"Not yet confirmed ({count})"
         extra = (f'<details class="pending-facts"><summary>{summary}</summary>'
                  + "".join(pending) + notes + '</details>')
-    return '<div class="glance-grid">' + "".join(visible) + '</div>' + extra, "".join(source), checklist
+    past = past_facts_block(past_rows, v)
+    return '<div class="glance-grid">' + "".join(visible) + '</div>' + extra, "".join(source), checklist, past
 
 
 HANGUL = re.compile(r"[\u3131-\u318e\uac00-\ud7a3]")
@@ -2410,7 +2615,7 @@ def build(site, venues, events, today, vevents=(), creators=()):
         by_city[city].sort(key=lambda v: v["order"])
     all_ordered = sorted(venues, key=lambda v: v["order"])
     for v in venues:
-        glance, source_rows, checklist = detail_facts(v, today)
+        glance, source_rows, checklist, past_block = detail_facts(v, today)
         links = []
         if v["website"] and "map.naver.com" not in v["website"]:
             links.append(f'<a class="btn btn-d" href="{E(v["website"])}" rel="noopener noreferrer">{shown("Official site")}</a>')
@@ -2476,7 +2681,7 @@ def build(site, venues, events, today, vevents=(), creators=()):
 {glance}
 <p class="meta">{checked_word} {dot(v["last_verified"])} {freshness(v["last_verified"], today)} · {ref_word} <a href="{E(v["source"])}" rel="noopener noreferrer">{E(source_host_label(v["source"]))}</a></p></section>
 <h2>{notes_h}</h2><table class="facts"><tbody>{source_rows}{extra_addr}{sunrow}{closed_row(v, today)}{offrows}</tbody></table>
-{tips}{checklist}{aer_blk}{arch_blk}
+{past_block}{tips}{checklist}{aer_blk}{arch_blk}
 <div class="verify"><p><strong>{last_word} {dot(v["last_verified"])}</strong> {freshness(v["last_verified"], today)}</p><p>{source_word}: {" · ".join(srcs)}</p>
 <p><a href="{U("/corrections/")}">{corr}</a></p></div>
 {next_html}
@@ -3344,6 +3549,12 @@ def main(*, release_date=None):
         today = ymd(a.today) if a.today else dt.datetime.now(ZoneInfo("Asia/Seoul")).date()
     dist = Path(a.out)
     venues, events, skipped, ev_skipped = load(today)
+    for entry in sorted(effective_change_schedule(venues, today),
+                        key=lambda e: (e["change_date"] or "", e["slug"], e["key"], e["reason"])):
+        if entry["kind"] == "schedule":
+            print(f'EFFECTIVE-SCHEDULE {entry["change_date"]} {entry["slug"]} {entry["reason"]} "{entry["key"]}"')
+        else:
+            print(f'EFFECTIVE-REVIEW {entry["slug"]} {entry["reason"]} "{entry["key"]}"')
     if a.verified_examples and a.release: sys.exit("ERROR: --verified-examples is preview-only; never with --release")
     if a.verified_examples:
         vevents = VF.load_events(VERIFIED / "examples/events.example.json", today, allow_example=True)
