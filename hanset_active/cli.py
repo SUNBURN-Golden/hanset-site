@@ -51,9 +51,10 @@ def parser():
     commands.add_parser('ig-stub-check')
     collect = commands.add_parser('collect')
     modes = collect.add_subparsers(dest='collect_command', required=True)
-    from .collect import published_gaps, diagnostics
+    from .collect import published_gaps, diagnostics, first_evidence
     from .collect.policy_audit import add_policy_commands
     published_gaps.register(modes)
+    first_evidence.register(modes)
     diagnostics.register(modes)
     web = modes.add_parser('web')
     web.add_argument('--targets', type=Path)
@@ -132,13 +133,16 @@ def _collect_main(args):
     """Dispatch before the active collector opens its store for unrelated commands."""
     from .collect import CollectError
     from .collect.service import _review_error, load_settings, public_result, run_ingest, run_promote, run_report, run_status, run_web
-    from .collect import diagnostics, published_gaps
+    from .collect import diagnostics, published_gaps, first_evidence
     from .collect.ground import offline_diagnostics
     if args.collect_command in diagnostics.COMMANDS or args.collect_command in ('gaps', 'inventory') or (
-            args.collect_command == 'policy' and args.policy_command != 'propose'):
+            args.collect_command == 'policy' and args.policy_command != 'propose') or (
+            args.collect_command == 'first-evidence'):
         with offline_diagnostics():
             if args.collect_command in ('gaps', 'inventory'):
                 return published_gaps.dispatch(args)
+            if args.collect_command == 'first-evidence':
+                return first_evidence.dispatch(args)
             return diagnostics.dispatch(args)
     counts_command = args.collect_command in ('policy', 'backfill')
     review_command = counts_command or args.collect_command in (

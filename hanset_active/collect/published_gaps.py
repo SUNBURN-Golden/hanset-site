@@ -248,7 +248,8 @@ def _baseline_rows(db, *, holds=None):
         return None
     rows = defaultdict(list)
     for r in db.execute("""SELECT b.venue_id,b.venue_key,b.field,b.qualifier_key,b.source_identity,
-            b.target_fingerprint,b.state,b.last_event_id,b.observed_at,o.final_url,o.processed,
+            b.target_fingerprint,b.state,b.last_event_id,b.observed_at,b.value_json,b.comparison_key,
+            o.final_url,o.processed,
             EXISTS (SELECT 1 FROM web_change_observations newer
                     WHERE newer.venue_id=b.venue_id AND newer.venue_key=b.venue_key
                     AND newer.source_identity=b.source_identity AND newer.observed_seq>b.observed_seq) AS newer
