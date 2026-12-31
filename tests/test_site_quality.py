@@ -324,7 +324,7 @@ def test_input_contact_advisory(inputs, quality_cli, kind, escaped):
         raw = raw.replace(char, r'\u%04x' % ord(char))
     (inputs / 'venues_en.json').write_text(raw)
     assert quality_cli(0) == {'as_of': str(TODAY), 'input_review': {'contact.' + kind: 1},
-                              'content': {'counts': {}, 'issues': []}}
+                              'content': {'counts': {}, 'issues': [], 'effective_schedule': []}}
 
 
 @pytest.mark.parametrize('raw', [

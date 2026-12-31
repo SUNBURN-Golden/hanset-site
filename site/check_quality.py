@@ -264,6 +264,13 @@ def content_report(today, venues, events, *, closures, month, feed, creators, ar
             review('sunday', key, venue['sunday_evidence'].source_url)
         for label, value in venue['facts']:
             if site.price_or_schedule(label, value):
+                evidence = venue.get('c', {}).get('price_hours_evidence', {})
+                if site.claim_scope(label, value) in ('admission', 'scrub', 'hours'):
+                    period = site.effective_period(label, value, structured=evidence.get(label) if isinstance(evidence, dict) else None)
+                    if period.fail_closed or (period.source in ('structured', 'key') and not site.period_is_current(period, today)):
+                        flag('price_or_hours', key, 'expired_price_or_hours:' + label)
+                    elif period.review:
+                        flag('price_or_hours', key, 'review_effective_period:' + label + ':' + period.review)
                 for part in site.publication_clauses(label, value):
                     claim = site.resolve_publication(venue, label, part, today)
                     if claim:
@@ -295,7 +302,13 @@ def content_report(today, venues, events, *, closures, month, feed, creators, ar
         changed = manifest.iso_date(article.get('modified', article['date']))
         if not changed or changed > today or (today - changed).days > site.STALE_DAYS:
             flag('article', article['slug'], 'review_date')
-    return {'counts': Counter(i['reason'] for i in issues), 'issues': issues}
+    effective_schedule = []
+    for entry in site.effective_change_schedule(venues, today):
+        reason = entry['reason'] if entry['kind'] == 'schedule' else 'review-' + entry['reason']
+        effective_schedule.append({'slug': entry['slug'], 'key': entry['key'],
+                                   'change_date': entry['change_date'], 'reason': reason})
+    return {'counts': Counter(i['reason'] for i in issues), 'issues': issues,
+            'effective_schedule': effective_schedule}
 
 
 def feed_rows(name):
