@@ -57,10 +57,12 @@ python3 site/check_quality.py --dist "$DIST"
 python3 site/check_mobile.py --dist "$DIST"
 python3 -m hanset_active collect monthly --input "$APPROVED_CSV" --json
 python3 -m hanset_active collect daemon-audit --queue "$QUEUE" --policy "$DAEMON_POLICY" --base "$BASE" --json
+python3 -m hanset_active collect daemon-audit --queue "$QUEUE" --policy "$DAEMON_POLICY" --base "$BASE" \
+    --baseline "$APPROVED_BASELINE" --stages "$STAGE_EVIDENCE" --retry-ticket --json
 ```
 
 * **E01~E06** · 새 임시 출력 경로를 지정합니다. `check_quality.py`는 릴리스 오류와 원본 검토 사항을 분리합니다. 필수 입력 오류나 릴리스 오류는 종료 코드 1입니다. `check_mobile.py`는 로컬 파일만 연결해 360·390·1280 너비에서 홈과 Finder 일치, 필터와 뒤로 가기, 상세와 아카이브 잘림을 검사합니다. 실제 브라우저를 사용할 수 없으면 종료 코드 2입니다.
 * **E07** · `review_reports.py`는 승인받은 비식별 CSV만 처리합니다. 열은 `date,channel,metric,value` 순서입니다. 허용 지표는 `CHANNELS`에 있습니다. 일별 합계와 월별 합계가 중복되면 거절합니다. 순사용자는 월별 합계만 받습니다.
-* **E08** · `daemon-audit`는 보류 정책, 현재 단계와 기준 커밋, 누적 감리 기록, 이전 모델 설정과 충돌하는 작업 수를 대조합니다. 데몬이나 큐를 변경하지 않습니다.
+* **E08** · `daemon-audit`는 보류 정책, 현재 단계와 기준 커밋, 누적 감리 기록, 이전 모델 설정과 충돌하는 작업 수를 대조합니다. 데몬이나 큐를 변경하지 않습니다. `--baseline`을 주면 운영자가 승인한 버전 지정 기준(v2)과 라이브 정책을 비교하고, `--stages`의 단계별 실행 증거(`stages.jsonl`)를 기준 모델·effort·결과·base/head·세션 분리·변경 집합에 맞춰 대조합니다. 증거가 없거나 모델·조건이 다르면 PASS가 아니라 `unknown`/불일치로 보고합니다. `--retry-ticket`을 켤 때만 과거 `1218a-01-` inbox 순위 진단을 포함합니다. 입력 스키마와 PASS 의미는 [데몬 감사 계약](DAEMON_AUDIT.md)을 참고하세요.
 
 일반 테스트는 기본 전송 방식을 사용합니다. 로컬 TCP조차 허용되지 않는 격리 환경에서는 pytest에 `-p tests.unix_loopback`을 지정해 테스트용 서버와 클라이언트만 익명 파이프로 연결할 수 있습니다. 자식 프로세스의 강제 종료·재개 검사와 HTTP, SOCKS 검증은 유지됩니다. 별도 실브라우저 통합 검사는 실제 네트워크 네임스페이스와 Chromium이 필요합니다.

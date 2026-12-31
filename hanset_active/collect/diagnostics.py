@@ -34,6 +34,10 @@ def register(modes):
             command.add_argument('--queue', type=Path, required=True)
             command.add_argument('--policy', type=Path, required=True)
             command.add_argument('--base', required=True, help='Expected checkout revision')
+            command.add_argument('--baseline', type=Path, help='Operator-approved versioned criteria JSON')
+            command.add_argument('--stages', type=Path, help='Per-stage execution evidence JSONL')
+            command.add_argument('--retry-ticket', action='store_true',
+                                 help='Include the legacy 1218a-01 inbox-rank probe')
 
 
 def dispatch(args):
@@ -58,7 +62,12 @@ def dispatch(args):
             result = model_report.retries(settings, review_ids=args.review_ids)
         elif name in ('monthly', 'daemon-audit'):
             from .review_reports import monthly, daemon_audit
-            result = monthly(args.input) if name == 'monthly' else daemon_audit(args.queue, args.policy, args.base)
+            if name == 'monthly':
+                result = monthly(args.input)
+            else:
+                result = daemon_audit(args.queue, args.policy, args.base,
+                                      baseline_path=args.baseline, stages_path=args.stages,
+                                      retry_ticket=args.retry_ticket)
         else:
             from .ops_health import health, deployments
             result = health(settings) if name == 'health' else deployments(settings.data_dir.parent)
