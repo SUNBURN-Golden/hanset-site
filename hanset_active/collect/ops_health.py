@@ -344,6 +344,57 @@ def uploaded_static(root):
     return pointer
 
 
+def _read_runs(root, rm):
+    """Read validated publish-run records; a trailing partial line is ignored."""
+    path = root / 'publish' / 'runs.jsonl'
+    if any(p.is_symlink() for p in (path, *path.parents)) or not path.is_file():
+        return []
+    try:
+        lines = path.read_bytes().splitlines()
+    except OSError:
+        return []
+    runs = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            runs.append(rm.validate_run(json.loads(line.decode('utf-8'))))
+        except (ValueError, UnicodeError, json.JSONDecodeError, rm.GateError):
+            continue
+    return runs
+
+
+def _runs_summary(runs, limit=20):
+    recent = runs[-limit:]
+    dispositions = Counter(r['disposition'] for r in runs)
+
+    def external_calls(r):
+        return (r.get('external') or {}).get('pytest', {}).get('calls') or 0
+
+    def scope_match(r):
+        external = r.get('external')
+        if not external:
+            return False
+        repo_py = (r.get('environment_version') or {}).get('python')
+        ext_py = (external.get('environment') or {}).get('python')
+        return (r['stages']['pytest']['scope'] == external['pytest']['scope']
+                and repo_py is not None and ext_py is not None and repo_py == ext_py)
+
+    return {
+        'count': len(runs),
+        'dispositions': dict(dispositions),
+        'lock_contention_count': dispositions.get('already_running', 0),
+        'lock_contention_at': [r['lock_contention']['at'] for r in runs if r.get('lock_contention')],
+        'pytest_repo_calls': sum(1 for r in runs if r['stages']['pytest']['status'] in ('ok', 'failed')),
+        'pytest_external_calls': sum(external_calls(r) for r in runs),
+        'pytest_scope_match': [scope_match(r) for r in recent],
+        'stage_elapsed_ms': {stage: [r['stages'][stage]['elapsed_ms'] for r in recent]
+                             for stage in ('build', 'pytest', 'seal', 'upload')},
+        'lock_hold_ms': [r['stages']['wait']['lock_hold_ms'] for r in recent],
+        'daemon_hold_ms': [r['stages']['wait']['daemon_hold_ms'] for r in recent],
+    }
+
+
 def deployments(root):
     rm = release_module()
     outbox = Outbox(root)
@@ -372,6 +423,9 @@ def deployments(root):
         result['artifact'] = {'state': 'invalid'}
     result['pending'] = pending_state(outbox, release_id, rm)
     result['automatic'] = _receipts(outbox, release_id)
+    runs = _read_runs(root, rm)
+    result['recent_runs'] = runs[-20:]
+    result['runs_summary'] = _runs_summary(runs)
     return result
 
 

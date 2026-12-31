@@ -118,6 +118,26 @@ if fault == 'confirmed-crash':
     sys.exit(1)
 if fault == 'checkout-interrupted':
     (area / 'checkout/saunas.csv').write_text('concurrent edit')
+if (area / 'report').exists():
+    import hashlib, json as _json
+    def _canonical(v):
+        return (_json.dumps(v, ensure_ascii=False, sort_keys=True, separators=(',', ':')) + '\n').encode()
+    expected = _json.loads(Path(os.environ['HANSET_PUBLISH_EXPECTED']).read_text())
+    manifest_sha256 = hashlib.sha256(_canonical(expected)).hexdigest()
+    tmp = area / 'external-report.tmp'
+    tmp.write_text(_json.dumps({
+        'schema_version': 1,
+        'release_id': os.environ['HANSET_PUBLISH_RELEASE_ID'],
+        'manifest_sha256': manifest_sha256,
+        'environment': {'publisher': None, 'python': '3.11.9'},
+        'pytest': {'calls': 1, 'scope': 'tests', 'collected': None, 'passed': 120,
+                   'failed': 0, 'skipped': 2, 'elapsed_ms': 4500},
+        'build': {'elapsed_ms': 2100},
+        'leak_check': {'status': 'ok', 'elapsed_ms': 80},
+        'upload': {'status': 'ok', 'elapsed_ms': 90000},
+        'lock_wait_ms': 1500,
+    }))
+    run('scripts/release_contract.py', 'report', str(tmp))
 """
 
 
@@ -227,6 +247,13 @@ def baseline(ops):
 def calls(ops):
     path = ops[3].parent / 'calls'
     return path.read_text().splitlines() if path.exists() else []
+
+
+def runs(ops):
+    path = ops[1] / 'publish/runs.jsonl'
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
 def fault(ops, value):
@@ -398,6 +425,10 @@ def test_lock_is_shared_across_processes(ops):
     with lock(ops[1] / 'publish/deploy.lock'):
         result = run(ops)
     assert result.returncode == 1 and 'already_running' in result.stderr and not calls(ops)
+    record = runs(ops)[-1]
+    assert record['disposition'] == 'already_running'
+    assert record['lock_contention']['lock'] == 'deploy.lock'
+    assert record['lock_contention']['waited_ms'] == 0
     assert run(ops).returncode == 0 and calls(ops).count('deploy') == 1
 
 
@@ -520,3 +551,113 @@ def test_legacy_null_claim_provenance_survives_publish(ops):
     assert db_path.read_bytes() == before
     with closing(publisher.readonly(db_path)) as db:
         assert tuple(db.execute('SELECT evidence_origin, evidence_role, verbatim_source FROM claims').fetchone()) == (None, None, None)
+
+
+def test_no_candidates_writes_no_change_record(ops):
+    activate(ops)
+    before = baseline(ops)
+    assert run(ops).returncode == 0
+    assert baseline(ops) == before and not calls(ops)
+    record = runs(ops)[-1]
+    assert record['disposition'] == 'no_change'
+    assert record['reason'] == 'no_candidates'
+    assert record['snapshot_id'] is None and record['commit'] is None
+    assert record['applied_data_sha256'] is None
+    assert record['stages']['build']['status'] == 'skipped'
+    assert record['stages']['upload']['status'] == 'skipped'
+
+
+def test_unchanged_replay_writes_input_unchanged_record(ops):
+    activate(ops)
+    request = batch(ops, 17000)
+    assert run(ops).returncode == 0
+    assert batch(ops, 17000, 2)['change_ids'] == request['change_ids']
+    assert run(ops).returncode == 0 and calls(ops).count('deploy') == 1
+    record = runs(ops)[-1]
+    assert record['disposition'] == 'no_change'
+    assert record['reason'] == 'input_unchanged'
+    assert record['applied_data_sha256']
+    assert record['snapshot_id'] and record['commit'] is None
+    assert record['stages']['build']['status'] == 'skipped'
+    assert record['stages']['pytest']['status'] == 'skipped'
+    assert record['stages']['upload']['status'] == 'skipped'
+
+
+def test_gate_failure_records_run_without_attempt(ops):
+    activate(ops)
+    batch(ops, 17000)
+    fault(ops, 'pytest')
+    assert run(ops).returncode == 1
+    record = runs(ops)[-1]
+    assert record['disposition'] == 'gate_failed'
+    assert record['attempt_id'] is None and record['release_id'] is None
+    assert record['stages']['pytest']['status'] == 'failed'
+    assert record['stages']['upload']['status'] == 'skipped'
+
+
+def test_seal_leak_failure_is_recorded_with_reason(ops):
+    activate(ops)
+    batch(ops, 17000)
+    fault(ops, 'leak')
+    assert run(ops).returncode == 1
+    record = runs(ops)[-1]
+    assert record['disposition'] == 'gate_failed'
+    assert record['attempt_id'] is None and record['release_id'] is None
+    assert record['stages']['build']['status'] == 'ok'
+    assert record['stages']['seal']['status'] == 'failed'
+    assert record['stages']['seal']['reason'] == 'leak'
+    assert record['stages']['upload']['status'] == 'skipped'
+
+
+def test_deployed_run_records_full_pipeline(ops):
+    activate(ops)
+    batch(ops, 17000)
+    assert run(ops).returncode == 0
+    record = runs(ops)[-1]
+    assert record['disposition'] == 'deployed'
+    assert record['attempt_id'] and record['release_id']
+    assert record['applied_data_sha256']
+    assert record['environment_version']['publisher'] == publisher.VERSION
+    assert record['result']['page_count'] > 0 and record['result']['manifest_sha256']
+    assert record['stages']['build']['status'] == 'ok'
+    assert record['stages']['pytest']['status'] == 'ok'
+    assert record['stages']['pytest']['scope'] == 'tests'
+    assert record['stages']['seal']['status'] == 'ok'
+    assert record['stages']['upload']['status'] == 'confirmed'
+    assert record['stages']['upload']['marker'] == 'confirmed'
+    assert record['stages']['upload']['retries'] == 0
+    assert record['date_effects']['season_known'] is True
+
+
+def test_external_report_is_validated_and_recorded(ops):
+    activate(ops)
+    batch(ops, 17000)
+    (ops[3].parent / 'report').write_text('1')
+    assert run(ops).returncode == 0
+    record = runs(ops)[-1]
+    assert record['disposition'] == 'deployed'
+    assert record['external'] is not None
+    assert record['external']['pytest']['scope'] == 'tests'
+    assert record['external']['pytest']['calls'] == 1
+    assert record['external']['manifest_sha256'] == record['result']['manifest_sha256']
+
+
+def test_uncertain_upload_records_no_blind_retry(ops):
+    activate(ops)
+    batch(ops, 17000)
+    fault(ops, 'uncertain')
+    assert run(ops).returncode == 1
+    record = runs(ops)[-1]
+    assert record['disposition'] == 'upload_uncertain'
+    assert record['stages']['upload']['status'] == 'uncertain'
+    assert record['stages']['upload']['retries'] == 0
+    assert calls(ops).count('deploy') == 1
+
+
+def test_runs_jsonl_has_no_volatile_paths_or_secrets(ops):
+    activate(ops)
+    batch(ops, 17000)
+    assert run(ops).returncode == 0
+    text = (ops[1] / 'publish/runs.jsonl').read_text()
+    assert 'stage-' not in text and '--out' not in text
+    assert '/checkout' not in text and TEST_SECRET not in text

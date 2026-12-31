@@ -62,6 +62,12 @@ def operations(action, argument=None):
     elif (action == 'confirmed' and argument is None and not receipt.exists()
           and rm.read_json(marker) == started):
         rm.atomic_json(receipt, {**binding, 'outcome': 'confirmed'})
+    elif action == 'report' and argument is not None:
+        # The external script stages a bounded private report and hands it to the
+        # publisher through the contract so the record stays bound to the release.
+        value = rm.read_json(Path(argument))
+        rm.validate_external_report(value, binding)
+        rm.atomic_json(Path(os.environ['HANSET_PUBLISH_REPORT']), value)
     else:
         raise ValueError
 
