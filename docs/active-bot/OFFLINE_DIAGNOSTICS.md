@@ -35,6 +35,7 @@ python3 -m hanset_active collect inventory --previous "$PREVIOUS_JSON" --json
 * **C04~C05** · `stored_coverage.py`는 공식 승인과 매핑이 일치하는 경우에만 저장된 하위 페이지 심사 후보와 최근 직접 근거를 셉니다. 하위 페이지에 상위 URL의 승인을 상속하지 않습니다. `held`는 검토 가능한 승인 대상이 없다는 의미입니다.
 * **C08** · `target_inventory.py`는 전체 대상 목록을 해시로 비교합니다. 이전 결과를 비공개 JSON 파일로 보관한 경우에만 추가·제외·주소 변경을 진단합니다. 기록에 없는 제외 사유는 추정하지 않습니다.
 * **D01~D02** · `gaps`의 `first_evidence_review`와 `unwatched_fields`는 최초 근거 검토와 기존 변경 감지의 사각지대를 구분합니다. 기초값 생성이나 정보 갱신은 없습니다.
+* **D09** · `collect first-evidence [--json] [--out]`은 아직 공개되지 않은 필드의 최초 공식 관측을 읽기 전용 검토안으로 변환합니다. 사이트·수집 DB·Outbox·배포 실적에는 쓰지 않고, stdout은 `site_slug`/`stable_id`/`status`/`reason`만 노출하며 URL·값·업장 키·업장명은 `--out`의 비공개 산출물에만 남습니다. `auto_publish_to_site`는 항상 `false`이고 검토안은 배포 실적으로 집계하지 않습니다.
 
 ## 운영 상태와 발행
 
