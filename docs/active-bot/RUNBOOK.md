@@ -289,6 +289,53 @@ scheduled run's usage export, expect `glm-5.3-flash` completions and no
 DeepSeek probes or other provider calls. GLM quota stops can occur with
 zero `deepseek_calls`.
 
+### Strict scheduled-provider verification
+
+`HANSET_COLLECT_MODEL_ONLY` silently maps any unrecognized value — including
+a typo such as `glmm` — to `deepseek`. To hold model work on a mismatch
+instead, set `HANSET_COLLECT_STRICT_PROVIDER` to the exact expected provider
+(`deepseek`, `qwen`, `glm` or `codex`) in the same private environment. When
+the configured `model_only` differs from the strict value, every model call
+stops with `model_provider_mismatch` before dispatch: no cost, no usage row,
+no provider-health write. Normal rules-only collection and retry scheduling
+still proceed; the public result carries a top-level `provider_mismatch`.
+Unset/empty keeps the current fallback behavior byte-identical.
+
+`collect health --json` reports `databases.runtime.provider_expected`,
+`provider_mismatch` and `ledger_model_ok`. For GLM, `ledger_model_ok` is
+`true` only when the recorded completion models are exactly `glm-5.3-flash`,
+`false` when any unexpected model is recorded, and `null` when no completion
+has been recorded. These fields read the ledger without contacting a provider.
+
+### Cohort accounting
+
+The scheduled `reconfirm` summary also reports per-run cohort accounting. The
+mutually-exclusive end-state partition `cohort_confirmed`, `cohort_replaced`,
+`cohort_quarantined`, `cohort_held`, `cohort_unprocessed` and
+`cohort_unconfirmed` sums to `cohort_initial` (the starting unconfirmed rules
+cohort), and `cohort_remaining` equals the quarantined, held, unprocessed and
+unconfirmed tail. Activity identity is separate:
+`cohort_attempted == cohort_confirmed_attempts + cohort_mismatch +
+Σ cohort_failed_by_reason`, with `cohort_confirmed_attempts` bounded by
+`cohort_confirmed + cohort_replaced` (a claim confirmed this run can be
+superseded before the run ends). `cohort_attribution` classifies every cohort
+claim into `authorization`, `model`, `source`, `publication` or `unknown` and
+also sums to `cohort_initial`; an `unprocessed` claim is attributed to `source`
+only when it was never attempted and never selected this run, otherwise to
+`model`. `rules_backlog` and `rules_backlog_legacy` remain separate and are
+never summed into these counts. When processable claims remain but zero
+attempts are recorded outside a model/config hold (quota, model holds,
+disabled or single-provider), the summary sets `reconfirm_starved` with the
+fixed reason `selected_unprocessed`; the detailed zero-attempt cause is always
+carried by `cohort_attribution`. A `source_changed` quarantine is attributed to
+`source`, matching the policy-audit backlog classification.
+
+Scheduled runs set a soft deadline so that new long completions are held with
+`model_budget_exhausted` near the 25-minute supervisor limit; existing leases
+and checkpoints are recovered by the next run. The first operational
+verification after a provider switch is limited to two normal cycles and only
+observes these counters — it never auto-switches providers or auto-publishes.
+
 On a fully missed date, legacy inventory carries forward while all new
 promotion fields and release identity are unknown. Waiting is never carried
 forward or reconstructed from current files. A missing observation or

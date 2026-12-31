@@ -700,8 +700,179 @@ def test_changed_version_is_extracted_without_confirming_history(tmp_path, monke
     report = collect(model())['reconfirm']
     assert report['changed_content'] == report['cohort_remaining'] == 1
     assert report['cohort_confirmed'] == 0 and fetched == urls
+    assert report['cohort_attribution'] == {'authorization': 0, 'model': 0, 'source': 1,
+                                            'publication': 0, 'unknown': 0}
     assert diagnostic(settings, clock)['rules_backlog'] == {'source_changed': 1}
     with closing(store.connect(settings.data_dir)) as db:
         claims = store.read_claims(db)
         assert len({row['content_hash'] for row in claims}) == 2
         assert {row['extraction_method']: row['model_confirmed'] for row in claims} == {'rules': False, 'model': True}
+
+
+def test_strict_provider_mismatch_holds_model_calls(tmp_path, monkeypatch):
+    settings, clock, collect, urls, pages, fetched = workset(tmp_path, monkeypatch, 2)
+    complete(settings, clock, urls)
+    monkeypatch.setenv('HANSET_COLLECT_STRICT_PROVIDER', 'glm')  # model_only stays deepseek
+    runner = model()
+    result = collect(runner)
+    assert result['provider_mismatch'] is True
+    assert result['reconfirm']['stop'] == 'model_unavailable'
+    assert not runner.calls and not runner.probes
+    assert result['reconfirm']['cohort_failed_by_reason'] == {'model_unavailable': 2}
+    with closing(runtime.connect(settings.active_dir)) as db:
+        assert db.execute("SELECT count(*) FROM model_usage WHERE kind='completion'").fetchone()[0] == 0
+
+
+def test_cohort_accounting_invariants_and_attribution(tmp_path, monkeypatch):
+    settings, clock, collect, urls, pages, fetched = workset(tmp_path, monkeypatch, 3)
+    complete(settings, clock, urls)
+    runner = model()
+    result = collect(runner)
+    summary = result['reconfirm']
+    assert reconfirm.cohort_valid(summary)
+    assert summary['cohort_initial'] == summary['cohort_size'] == 3
+    assert summary['cohort_confirmed'] == summary['cohort_confirmed_attempts'] == 3
+    assert summary['cohort_remaining'] == 0
+    assert summary['cohort_end_unconfirmed'] == 0 and summary['cohort_incoming'] == 0
+    assert summary['cohort_attempted'] == 3 and summary['cohort_failed_by_reason'] == {}
+    assert summary['cohort_attribution'] == {'authorization': 0, 'model': 0, 'source': 0,
+                                             'publication': 3, 'unknown': 0}
+    # Same evidence+value replayed after confirmation => no new model work.
+    second = collect(runner)
+    assert second['reconfirm']['reconfirm_attempted'] == 0
+    assert second['reconfirm']['cohort_initial'] == 0 and second['reconfirm']['cohort_attempted'] == 0
+    assert len(runner.calls) == 1
+    with closing(runtime.connect(settings.active_dir)) as db:
+        assert db.execute("SELECT count(*) FROM model_usage WHERE kind='completion'").fetchone()[0] == 1
+
+
+def test_same_evidence_dedupe_after_confirmed(tmp_path, monkeypatch):
+    # A re-collected receipt with identical canonical evidence+value but a new
+    # receipt/claim id must be skipped in reconfirm_candidates, not re-billed.
+    # Regression: success_key_for received a sqlite3.Row (no .get()) and
+    # returned None, so the same-evidence skip never fired.
+    settings, clock, collect, urls, pages, fetched = workset(tmp_path, monkeypatch, 1)
+    complete(settings, clock, urls)
+    collect(model())
+    with closing(store.connect(settings.data_dir)) as db:
+        confirmed = store.read_claims(db)[0]
+        assert confirmed['model_confirmed']
+        receipt = db.execute('SELECT * FROM receipts WHERE receipt_id=?',
+                             (confirmed['receipt_id'],)).fetchone()
+        claim = db.execute('SELECT * FROM claims WHERE claim_id=?',
+                           (confirmed['claim_id'],)).fetchone()
+        dup_receipt = dict(receipt)
+        dup_receipt['receipt_id'] = 'r-dup'
+        dup_receipt['source_url'] = receipt['source_url'] + '#dup'
+        dup_receipt['disposition'] = 'rules_only'
+        dup_receipt['binding_current'] = 1
+        columns = list(dup_receipt)
+        db.execute(f"INSERT INTO receipts ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
+                   tuple(dup_receipt[c] for c in columns))
+        db.execute("""INSERT INTO web_receipt_scopes (scope, receipt_id, parent_url, binding_current)
+                      SELECT scope, 'r-dup', parent_url, 1 FROM web_receipt_scopes WHERE receipt_id=?""",
+                   (confirmed['receipt_id'],))
+        dup_claim = dict(claim)
+        dup_claim['claim_id'] = 'c-dup'
+        dup_claim['receipt_id'] = 'r-dup'
+        dup_claim['source_url'] = dup_receipt['source_url']
+        dup_claim['extraction_method'] = 'rules'
+        columns = list(dup_claim)
+        db.execute(f"INSERT INTO claims ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
+                   tuple(dup_claim[c] for c in columns))
+        now = kst_now(clock)
+        assert not list(store.reconfirm_candidates(db, 'default', now))  # deduped
+        # A corrected value is a different fingerprint and re-verifies.
+        with db:
+            db.execute("UPDATE claims SET value_json=? WHERE claim_id='c-dup'",
+                       (json.dumps({'hours': '09:00-19:00', 'scope': 'unspecified'}),))
+        assert [r['claim_id'] for r in store.reconfirm_candidates(db, 'default', now)] == ['c-dup']
+
+
+def test_cohort_valid_rejects_inconsistent_summary(tmp_path, monkeypatch):
+    settings, clock, collect, urls, pages, fetched = workset(tmp_path, monkeypatch)
+    complete(settings, clock, urls)
+    summary = collect(model())['reconfirm']
+    assert reconfirm.cohort_valid(summary)
+    for patch in ({'cohort_initial': summary['cohort_initial'] + 1},
+                  {'cohort_confirmed': -1},
+                  {'cohort_attempted': summary['cohort_attempted'] + 1},
+                  {'cohort_confirmed_attempts': 99},
+                  {'cohort_attribution': {'publication': summary['cohort_initial'] - 1}}):
+        assert not reconfirm.cohort_valid({**summary, **patch})
+
+
+def test_cohort_valid_allows_confirm_then_supersede():
+    # A claim confirmed this run can be superseded later in the same run
+    # (reconfirm runs before bulk extraction), landing in cohort_replaced while
+    # its attempt still counts as confirmed. The activity bound is therefore
+    # confirmed + replaced, not confirmed alone.
+    summary = {
+        'cohort_initial': 1,
+        'cohort_confirmed': 0, 'cohort_replaced': 1, 'cohort_quarantined': 0,
+        'cohort_held': 0, 'cohort_unprocessed': 0, 'cohort_unconfirmed': 0,
+        'cohort_remaining': 0, 'cohort_incoming': 0, 'cohort_end_unconfirmed': 0,
+        'cohort_attempted': 1, 'cohort_confirmed_attempts': 1, 'cohort_mismatch': 0,
+        'cohort_failed_by_reason': {},
+        'cohort_attribution': {'authorization': 0, 'model': 0, 'source': 1,
+                               'publication': 0, 'unknown': 0},
+    }
+    assert reconfirm.cohort_valid(summary)
+    assert not reconfirm.cohort_valid({**summary, 'cohort_confirmed_attempts': 2})
+
+
+def test_starved_signal_condition():
+    # selected > 0 and zero attempts warn for non-model/config stops only.
+    base = {'selected': 3, 'reconfirm_attempted': 0, 'stop': 'empty'}
+    assert reconfirm.starved(base)
+    assert reconfirm.starved({**base, 'stop': 'active_body_cap'})
+    assert reconfirm.starved({**base, 'stop': 'proxy_unavailable'})
+    for stop in ('quota', 'model_unavailable', 'model_budget_exhausted',
+                 'disabled', 'single_provider_required'):
+        assert not reconfirm.starved({**base, 'stop': stop})
+    assert not reconfirm.starved({**base, 'selected': 0})
+    assert not reconfirm.starved({**base, 'reconfirm_attempted': 1})
+
+
+def test_unprocessed_attribution_distinguishes_selected():
+    # never-attempted, never-selected -> source-text gap.
+    assert store._cohort_attribution('unprocessed', None, 1, False, False) == 'source'
+    # selected-but-not-reached (awaiting_model) -> model gap.
+    assert store._cohort_attribution('unprocessed', None, 1, False, True) == 'model'
+    # previously attempted -> model gap.
+    assert store._cohort_attribution('unprocessed', None, 1, True, False) == 'model'
+    # a revoked binding is authorization regardless of attempt/selection.
+    assert store._cohort_attribution('unprocessed', None, 0, False, False) == 'authorization'
+
+
+def test_reconfirm_attempt_links_model_usage_and_cost_unknown(tmp_path, monkeypatch):
+    settings, clock, collect, urls, pages, fetched = workset(tmp_path, monkeypatch, 2)
+    complete(settings, clock, urls)
+    collect(model())
+    with closing(store.connect(settings.data_dir)) as db:
+        attempts = list(db.execute("SELECT * FROM reconfirm_attempts WHERE outcome='confirmed'"))
+        assert len(attempts) == 2
+        assert all(a['model_attempt_id'] is not None and a['success_key'] for a in attempts)
+        assert len({a['success_key'] for a in attempts}) == 2  # distinct evidence+value
+    with closing(runtime.connect(settings.active_dir)) as db:
+        usage_id = db.execute("SELECT attempt_id FROM model_usage WHERE kind='completion'").fetchone()[0]
+        assert db.execute("SELECT cost_amount FROM model_usage WHERE kind='completion'").fetchone()[0] is None
+    assert {a['model_attempt_id'] for a in attempts} == {usage_id}
+
+
+def test_deadline_stop_reports_model_budget_exhausted(tmp_path, monkeypatch):
+    # A scheduled run whose soft deadline is already past holds new completions
+    # before dispatch and labels the stop model_budget_exhausted (not the
+    # generic model_unavailable), while the retryable claim ledger keeps the
+    # existing model_unavailable reason.
+    settings, clock, collect, urls, pages, fetched = workset(tmp_path, monkeypatch, 2)
+    complete(settings, clock, urls)
+    monkeypatch.setattr('hanset_active.collect.service.COLLECT_TIMEOUT_SECONDS', 0)
+    monkeypatch.setattr('hanset_active.collect.service.DEADLINE_MARGIN', 0)
+    runner = model()
+    report = collect(runner)['reconfirm']
+    assert report['stop'] == 'model_budget_exhausted'
+    assert report['reconfirm_failed_by_reason'] == {'model_unavailable': 2}
+    assert not runner.calls
+    with closing(runtime.connect(settings.active_dir)) as db:
+        assert db.execute("SELECT count(*) FROM model_usage WHERE kind='completion'").fetchone()[0] == 0

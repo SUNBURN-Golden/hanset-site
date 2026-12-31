@@ -145,3 +145,17 @@ def test_invalid_content(glm, content):
     with deepseek.DeepSeek(glm, session=session) as router, pytest.raises(CollectError) as error:
         router.ask(['a'], policy=deepseek.Policy.EXTRACTION)
     assert error.value.reason == 'model_invalid' and len(session.calls) == 1
+
+
+def test_strict_provider_mismatch_in_glm_only(glm, monkeypatch):
+    monkeypatch.setenv(deepseek.STRICT_PROVIDER_ENV, 'deepseek')  # model_only stays glm
+    session = Session()
+    with deepseek.DeepSeek(glm, session=session) as router:
+        with pytest.raises(CollectError) as caught:
+            router.ask(['a'], policy=deepseek.Policy.EXTRACTION)
+        assert caught.value.reason == 'model_provider_mismatch'
+        assert router.provider_mismatch and glm.provider_mismatch
+    assert not session.calls and not session.probes
+    with closing(runtime.connect(glm.active_dir)) as db:
+        assert db.execute('SELECT count(*) FROM model_usage').fetchone()[0] == 0
+        assert db.execute('SELECT count(*) FROM provider_health').fetchone()[0] == 0

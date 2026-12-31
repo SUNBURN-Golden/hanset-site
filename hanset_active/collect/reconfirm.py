@@ -23,11 +23,75 @@ from .web_extraction import batches_fit, fragments, page_text
 PRIORITY = {'price_day_pass', 'hours', 'closures', 'tattoo_policy', 'foreigner_policy', 'drop_in_available'}
 STOPS = {'disabled', 'single_provider_required', 'empty', 'quota',
          'model_unavailable', 'model_budget_exhausted', 'active_body_cap', 'proxy_unavailable'}
+# Zero-attempt stops that are a model or config hold, not reconfirm starvation:
+# quota / model_unavailable / model_budget_exhausted (model held) and
+# disabled / single_provider_required (selected is 0 anyway). Any other stop
+# (empty, active_body_cap, proxy_unavailable, or a future stop) means selected
+# work existed but no attempt was made, so it warns.
+STARVATION_EXEMPT = frozenset({'quota', 'model_unavailable', 'model_budget_exhausted',
+                               'disabled', 'single_provider_required'})
 PROGRESS = {'selected', 'never_attempted', 'changed_destination', 'changed_content', 'changed_fragment',
             'approved_total', 'approved_blocked', 'approved_gaps', 'approved_due', 'approved_scheduled',
             'approved_fetched', 'approved_refreshed', 'approved_deferred', 'bindings_restored',
-            'bindings_rejected', 'reserved', 'cohort_size', 'cohort_remaining', 'cohort_confirmed', 'incoming_unconfirmed'}
+            'bindings_rejected', 'reserved', 'cohort_size', 'cohort_remaining', 'cohort_confirmed',
+            'incoming_unconfirmed', 'cohort_initial', 'cohort_replaced', 'cohort_quarantined', 'cohort_held',
+            'cohort_unprocessed', 'cohort_unconfirmed', 'cohort_incoming', 'cohort_end_unconfirmed',
+            'cohort_attempted', 'cohort_confirmed_attempts', 'cohort_mismatch'}
 VENUES = REPO_ROOT / 'site/content/venues.json'
+STARVED_REASON = 'selected_unprocessed'
+COHORT_END_STATES = ('cohort_confirmed', 'cohort_replaced', 'cohort_quarantined', 'cohort_held',
+                     'cohort_unprocessed', 'cohort_unconfirmed')
+ATTRIBUTION_BUCKETS = frozenset({'authorization', 'model', 'source', 'publication', 'unknown'})
+
+
+def starved(summary):
+    """True when selected work existed but zero attempts were made for a
+    non-model/config stop, i.e. reconfirm was starved rather than held."""
+    return (summary.get('selected', 0) > 0 and summary.get('reconfirm_attempted', 0) == 0
+            and summary.get('stop') not in STARVATION_EXEMPT)
+
+
+def cohort_valid(summary):
+    """Acceptance invariants for one run's cohort accounting (see store.reconfirm_cohort)."""
+    initial = summary.get('cohort_initial')
+    if not isinstance(initial, int) or initial < 0:
+        return False
+    if not all(isinstance(summary.get(key), int) and summary[key] >= 0 for key in COHORT_END_STATES):
+        return False
+    if sum(summary[key] for key in COHORT_END_STATES) != initial:
+        return False
+    remaining = summary.get('cohort_remaining')
+    if not isinstance(remaining, int) or remaining < 0:
+        return False
+    if remaining != sum(summary[key] for key in ('cohort_quarantined', 'cohort_held',
+                                                 'cohort_unprocessed', 'cohort_unconfirmed')):
+        return False
+    if initial != summary['cohort_confirmed'] + summary['cohort_replaced'] + remaining:
+        return False
+    attempted = summary.get('cohort_attempted')
+    if not isinstance(attempted, int) or attempted < 0:
+        return False
+    failures = summary.get('cohort_failed_by_reason')
+    if (not isinstance(failures, dict) or not all(isinstance(key, str) and isinstance(value, int) and value >= 0
+                                                  for key, value in failures.items())):
+        return False
+    confirmed_attempts = summary.get('cohort_confirmed_attempts')
+    mismatch = summary.get('cohort_mismatch')
+    if (not isinstance(confirmed_attempts, int) or not isinstance(mismatch, int)
+            or confirmed_attempts < 0 or mismatch < 0):
+        return False
+    if attempted != confirmed_attempts + mismatch + sum(failures.values()):
+        return False
+    # A claim confirmed this run can be superseded later in the same run
+    # (reconfirm runs before bulk extraction), landing in cohort_replaced while
+    # its attempt still counts as confirmed. Bound by confirmed + replaced.
+    if confirmed_attempts > summary['cohort_confirmed'] + summary['cohort_replaced']:
+        return False
+    attribution = summary.get('cohort_attribution')
+    if (not isinstance(attribution, dict) or not set(attribution) <= ATTRIBUTION_BUCKETS
+            or not all(isinstance(value, int) and value >= 0 for value in attribution.values())):
+        return False
+    return sum(attribution.values()) == initial
 
 
 def published(directory):
@@ -229,7 +293,7 @@ def parse_batch(answer, docs):
     return parse_items(answer, docs, web=True)
 
 
-def dispatch(router, provider, batch, answers, db=None):
+def dispatch(router, provider, batch, answers, db=None, attempt_ids=None):
     from .source_metrics import inputs
     batch = {key: doc for key, doc in batch.items()
              if not (db is not None and revocations.blocked(db, doc.get('_binding', {})))
@@ -250,6 +314,10 @@ def dispatch(router, provider, batch, answers, db=None):
             return 'quota' if quota else 'model_unavailable'
         parsed = error.partial if isinstance(error, ModelInvalid) else None
         parsed = parsed or [None] * len(docs)
+    attempt_id = getattr(router, 'last_attempt_id', None)
+    if attempt_ids is not None and attempt_id is not None:
+        for key in batch:
+            attempt_ids[key] = attempt_id
     for key, result in zip(batch, parsed):
         answers[key] = (*result, None) if result is not None else ([], [], 'model_invalid')
     return None
@@ -294,11 +362,12 @@ def run(db, ledger, grants, targets, jobs, waiting, directory, clock, router, fe
 
     def finish(stop):
         # Keep the existing retryable model_unavailable claim outcome in the ledger.
-        if stop == 'model_unavailable' and router.dispatch_stop() == 'model_budget_exhausted':
+        if stop == 'model_unavailable' and (router.dispatch_stop() == 'model_budget_exhausted'
+                                            or router.deadline_exhausted):
             stop = 'model_budget_exhausted'
         summary['reserved'] = db.execute(
             "SELECT count(*) FROM reconfirm_attempts WHERE outcome='reserved'").fetchone()[0]
-        return {**summary, **store.reconfirm_counts(db, run_id=run_id), 'stop': stop}
+        return {**summary, **store.reconfirm_counts(db, run_id=run_id), 'stop': stop, 'run_id': run_id}
 
     if not size:
         if before_bulk:
@@ -318,9 +387,11 @@ def run(db, ledger, grants, targets, jobs, waiting, directory, clock, router, fe
                           approved=approved)
     summary['selected'] = len(selected)
     summary['never_attempted'] = sum(not c['started_at'] for c in selected)
+    summary['_selected_ids'] = tuple(c['claim_id'] for c in selected)
     first = sum((c['requested_url'], c['venue_id'], c['venue_key']) in approved for c in selected)
     queue = iter(selected[:first])
     evidence = {}
+    attempt_ids = {}
     bulk = False
     while True:
         if router.dispatch_stop():
@@ -363,13 +434,13 @@ def run(db, ledger, grants, targets, jobs, waiting, directory, clock, router, fe
                 key = (claim['requested_url'], claim['content_hash'], doc['offset'])
                 if key not in answers and key not in batch and not stop:
                     if batch and not batches_fit(payload_items([*batch.values(), doc])):
-                        stop = dispatch(router, provider, batch, answers, db)
+                        stop = dispatch(router, provider, batch, answers, db, attempt_ids)
                         batch.clear()
                     if not stop:
                         batch[key] = dict(doc, _binding=claim)
             pending.append((attempt, claim, key, reason))
         if batch and not stop:
-            stop = dispatch(router, provider, batch, answers, db)
+            stop = dispatch(router, provider, batch, answers, db, attempt_ids)
         for attempt, claim, key, reason in pending:
             if revocations.blocked(db, claim, grants.scope):
                 with db:
@@ -383,6 +454,8 @@ def run(db, ledger, grants, targets, jobs, waiting, directory, clock, router, fe
             else:
                 reason = reason or 'source_unavailable'
             now = kst_now(clock)
-            store.finish_reconfirm(db, attempt, claim, reason, now, retry(db, claim, reason, now))
+            success_key = store.success_key_for(claim) if reason is None else None
+            store.finish_reconfirm(db, attempt, claim, reason, now, retry(db, claim, reason, now),
+                                   model_attempt_id=attempt_ids.get(key), success_key=success_key)
         if stop:
             return finish(stop)

@@ -69,6 +69,10 @@ MODEL_ONLY_ENV = 'HANSET_COLLECT_MODEL_ONLY'
 # before the 25-minute scheduler deadline. These counters never span runs.
 ASTRA_MAX_CALLS = 24
 ASTRA_DISPATCH_SECONDS = 18 * 60
+# Strict scheduled-time provider verification. When set to a known provider,
+# ask() holds model calls unless model_only() matches exactly. Unset/empty
+# keeps the current silent fallback behavior (including the typo->deepseek path).
+STRICT_PROVIDER_ENV = 'HANSET_COLLECT_STRICT_PROVIDER'
 
 
 def model_only():
@@ -77,6 +81,11 @@ def model_only():
         return ''  # explicit legacy opt-in only
     provider = raw.strip().lower()
     return provider if provider in ('qwen', 'glm', 'codex') else 'deepseek'
+
+
+def strict_provider():
+    raw = os.environ.get(STRICT_PROVIDER_ENV, '').strip().lower()
+    return raw if raw in ('deepseek', 'qwen', 'glm', 'codex') else None
 
 
 _TRANSIENT = frozenset({'rate_limited', 'timeout', 'transport'})
@@ -90,7 +99,7 @@ class Policy(Enum):
 
 
 AVAILABILITY_REASONS = frozenset({'model_rate_limited', 'model_insufficient_balance', 'model_unavailable',
-                                  'model_budget_exhausted'})
+                                  'model_budget_exhausted', 'model_provider_mismatch'})
 
 
 def deepseek_key():
@@ -260,7 +269,8 @@ class DeepSeek:
     """A run-scoped router shared by ranking and extraction."""
     scheduled = False
 
-    def __init__(self, state, *, model=DEFAULT_MODEL, session=None, qwen_session=None, codex=None, started=None):
+    def __init__(self, state, *, model=DEFAULT_MODEL, session=None, qwen_session=None, codex=None, started=None,
+                 deadline=None):
         self.state = state
         self.model = configured_model(model)
         self.session = session
@@ -275,6 +285,10 @@ class DeepSeek:
         self._glm_balance_latched = False
         self._legacy_export_pending = False
         self.last_model = None
+        self.last_attempt_id = None
+        self.provider_mismatch = False
+        self.deadline = deadline
+        self.deadline_exhausted = False
 
     def __enter__(self):
         return self
@@ -350,6 +364,12 @@ class DeepSeek:
             'qwen': (QWEN_MODEL, QWEN_ENDPOINT, QWEN_TIMEOUT, QWEN_EXTRAS),
             'glm': (GLM_MODEL, GLM_ENDPOINT, GLM_TIMEOUT, GLM_EXTRAS),
         }[provider]
+        # A scheduled run approaching its soft deadline holds only new long
+        # completions. This gate is separate from dispatch_stop and never
+        # touches fetch/search/extract or the ASTRA admission contract.
+        if self.deadline is not None and self.state.clock.monotonic() + timeout[1] >= self.deadline:
+            self.deadline_exhausted = True
+            raise CollectError('model_budget_exhausted')
         payload = {'model': model, 'messages': [{'role': 'system', 'content': instruction},
                                                {'role': 'user', 'content': content}],
                    'temperature': 0, 'stream': False, 'max_tokens': output,
@@ -359,6 +379,7 @@ class DeepSeek:
         source_metrics.checked_inputs(self.state.active_dir)
         self.state.reserve_model(chars, output)
         attempt = runtime.dispatched(db, provider, model, 'completion', self.state.clock, chars, output)
+        self.last_attempt_id = attempt
         self.state.record_provider(provider)
         usage, outcome, completion_received = {}, 'model_interrupted', False
         metrics = {'channel': self.channel, 'split_child': self.split_child}
@@ -543,6 +564,7 @@ class DeepSeek:
     def ask(self, documents, *, policy, instruction=INSTRUCTION, validate=lambda answer: answer, split_child=False,
             reconfirm_provider=None):
         self.last_model = None
+        self.last_attempt_id = None
         content = encode_payload(documents)
         count = len(documents) if isinstance(documents, list) else 1
         if not 1 <= count <= MAX_BATCH_ITEMS or not fits(content, instruction):
@@ -550,6 +572,12 @@ class DeepSeek:
         batch = content, instruction, OUTPUT_TOKENS_PER_ITEM * count, validate
         self.channel, self.split_child = policy.value, split_child
         only = model_only()
+        expected = strict_provider()
+        if expected and only != expected:
+            # Config hold only: no dispatch, no cost, no provider health write.
+            self.provider_mismatch = True
+            self.state.provider_mismatch = True
+            raise CollectError('model_provider_mismatch')
         if (self.scheduled or only == 'codex') and only in self.quota:
             raise CollectError(self.quota[only])
         single = reconfirm_provider is not None

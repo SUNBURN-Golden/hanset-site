@@ -5,7 +5,7 @@ import os
 import re
 import sqlite3
 import struct
-from collections import Counter
+from collections import Counter, defaultdict
 from hanset_active.crawl_policy import is_korean_news
 from hanset_active.locks import hostname
 from hanset_active.util.urls import canonicalize
@@ -17,9 +17,10 @@ from hanset_active.db import deterministic_id
 from hanset_active.extract import fields
 from hanset_active.util.timeutil import kst_now
 
-from . import CollectError, revocations
+from . import CollectError, revocations, runtime
 from .config import BLOCK_COOLDOWN_DAYS, UNCHANGED_COOLDOWN_DAYS, outside
 from .ground import FIELDS, secrets, valid_claim_value
+from .normalize import stable_json
 from .safety import evidence_rejection, venue_identity_safe
 
 FULL_HASH_VERSION = 'full-nfkc-1'
@@ -257,6 +258,11 @@ def connect(directory):
     from .web_grants import SCHEMA as GRANT_SCHEMA
     db.executescript(GRANT_SCHEMA)
     db.executescript(RECONFIRM_SCHEMA)
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        # Additive migration: reconfirm_attempts already exists on deployed
+        # collectors, so CREATE TABLE IF NOT EXISTS alone would not add these.
+        _add_columns(db, 'reconfirm_attempts', {'model_attempt_id': 'INTEGER', 'success_key': 'TEXT'})
     db.executescript(revocations.SCHEMA)
     os.chmod(path, 0o600)
     return db
@@ -1191,7 +1197,28 @@ def reconfirm_candidates(db, scope, now):
     rows = db.execute(_RECONFIRM_ROWS + """
         AND x.disposition IS NOT 'model_confirmed' AND (a.outcome IS NOT 'reserved' OR a.lease_until<=?)
         AND (a.retry_at IS NULL OR a.retry_at<=?)""", (scope, FULL_HASH_VERSION, now.isoformat(), now.isoformat()))
-    return (r for r in rows if not revocations.blocked(db, r, scope))
+    by_key = _confirmed_by_key(db)
+    for r in rows:
+        if revocations.blocked(db, r, scope):
+            continue
+        key = success_key_for(dict(r))
+        if key is not None and any(cid != r['claim_id'] for cid in by_key.get(key, ())):
+            continue  # Same evidence+value already confirmed by another claim.
+        yield r
+
+
+def _confirmed_by_key(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='reconfirm_attempts'").fetchone():
+        return {}
+    columns = {row[1] for row in db.execute('PRAGMA table_info(reconfirm_attempts)')}
+    if 'success_key' not in columns:
+        return {}
+    by_key = defaultdict(set)
+    for cid, key in db.execute(
+            "SELECT claim_id, success_key FROM reconfirm_attempts "
+            "WHERE outcome='confirmed' AND success_key IS NOT NULL"):
+        by_key[key].add(cid)
+    return by_key
 
 
 def _current_attempt(db, claim):
@@ -1227,7 +1254,7 @@ def reserve_reconfirm(db, candidates, run_id, now, limit):
     return reserved
 
 
-def finish_reconfirm(db, attempt, claim, reason, now, retry_at):
+def finish_reconfirm(db, attempt, claim, reason, now, retry_at, *, model_attempt_id=None, success_key=None):
     """Commit immutable confirmation and lease completion together, without page coverage."""
     with db:
         db.execute('BEGIN IMMEDIATE')
@@ -1252,9 +1279,12 @@ def finish_reconfirm(db, attempt, claim, reason, now, retry_at):
             outcome = 'failed'
         elif reason is not None:
             raise ValueError('invalid_reconfirm_reason')
+        if outcome != 'confirmed':
+            success_key = None
         db.execute("""UPDATE reconfirm_attempts SET outcome=?,reason=?,finished_at=?,retry_at=?,
-                      lease_until=NULL WHERE attempt_id=?""",
-                   (outcome, reason, now.isoformat(), retry_at.isoformat() if retry_at else None, attempt))
+                      lease_until=NULL,model_attempt_id=?,success_key=? WHERE attempt_id=?""",
+                   (outcome, reason, now.isoformat(), retry_at.isoformat() if retry_at else None,
+                    model_attempt_id, success_key, attempt))
 
 
 def reconfirm_counts(db, *, bounds=None, run_id=None):
@@ -1273,4 +1303,185 @@ def reconfirm_counts(db, *, bounds=None, run_id=None):
             counts['reconfirm_failed_by_reason'][reason] = total
         else:
             raise ValueError('invalid_reconfirm_outcome')
+    return counts
+
+
+def _canonical_value_json(claim):
+    """A separator-stable value serialization shared by receipts and read_claims."""
+    value_json = claim.get('value_json')
+    if isinstance(value_json, str):
+        try:
+            return stable_json(json.loads(value_json))
+        except (ValueError, TypeError, RecursionError):
+            pass
+    if 'value' in claim:
+        try:
+            return stable_json(claim['value'])
+        except (ValueError, TypeError, RecursionError):
+            pass
+    return None
+
+
+def _value_qualifiers(field, value_json):
+    """Qualifiers folded from the value, or an empty canonical object on failure."""
+    try:
+        value = json.loads(value_json)
+    except (ValueError, TypeError, RecursionError):
+        return '{}'
+    try:
+        from .normalize import normalize_value
+        result = normalize_value(field, value)
+    except (TypeError, ValueError, KeyError, RecursionError):
+        return '{}'
+    qualifiers = result.get('qualifiers', {}) if result.get('reason') is None else {}
+    try:
+        return stable_json(qualifiers)
+    except (ValueError, TypeError, RecursionError):
+        return '{}'
+
+
+def success_key_for(claim):
+    """Dedupe fingerprint: same evidence + value re-verifies only on a change.
+
+    Receipt/claim ids are excluded so a re-collected receipt dedupes, while a
+    corrected value (different value_json) or authorization change re-verifies.
+    """
+    try:
+        value_json = _canonical_value_json(claim)
+        if not isinstance(value_json, str) or not isinstance(claim.get('field'), str):
+            return None
+        content = claim.get('content_hash') or claim.get('rules_input_hash')
+        if not content:
+            return None
+        material = (claim['requested_url'], content, claim['field'],
+                    _value_qualifiers(claim['field'], value_json), runtime.extractor_version(), value_json)
+        return digest(stable_json(material))
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        return None
+
+
+_ATTRIBUTION_BUCKETS = ('authorization', 'model', 'source', 'publication', 'unknown')
+# Held end-states can only carry finite retry_at reasons; source_changed always
+# quarantines (year-9999) and is classified in the quarantined branch below.
+_SOURCE_HELD = frozenset({'source_unavailable', 'not_found'})
+
+
+def _cohort_attribution(state, reason, binding_current, attempted_before, selected_this_run=False):
+    if state == 'confirmed':
+        return 'publication'
+    if state == 'replaced':
+        return 'source'
+    if state == 'quarantined':
+        # source_changed is an evidence-version change (원문); parse/grounding
+        # exhaustion is a model failure. Matches policy_audit._BACKLOG_BUCKETS.
+        return 'source' if reason == 'source_changed' else 'model'
+    if state == 'held':
+        if reason in _SOURCE_HELD:
+            return 'source'
+        if binding_current == 0:
+            return 'authorization'
+        return 'model'
+    if state == 'unprocessed':
+        if binding_current == 0:
+            return 'authorization'
+        # A claim selected this run (awaiting_model / selected-not-reached) or
+        # previously attempted is a model gap; a never-attempted claim with no
+        # evidence is a source-text gap.
+        return 'source' if not attempted_before and not selected_this_run else 'model'
+    if state == 'unconfirmed':
+        return 'model'
+    return 'unknown'
+
+
+def reconfirm_cohort(db, cohort_ids, run_id, end_now, *, selected_ids=()):
+    """Mutually-exclusive per-run cohort accounting.
+
+    End-state partition (exactly one label per claim, precedence order) and a
+    separate run-activity identity. ``cohort_initial`` is the starting
+    unconfirmed rules cohort; ``cohort_incoming`` and ``cohort_end_unconfirmed``
+    describe new inflow and the period-end unconfirmed population.
+    ``selected_ids`` are the claims selected this run, used to attribute
+    ``unprocessed`` claims that were selected-but-not-reached to ``model``.
+    """
+    cohort = list(cohort_ids or ())
+    cohort_set = set(cohort)
+    selected_set = set(selected_ids or ())
+    counts = {
+        'cohort_initial': len(cohort),
+        'cohort_confirmed': 0, 'cohort_replaced': 0, 'cohort_quarantined': 0,
+        'cohort_held': 0, 'cohort_unprocessed': 0, 'cohort_unconfirmed': 0,
+        'cohort_remaining': 0, 'cohort_incoming': 0, 'cohort_end_unconfirmed': 0,
+        'cohort_attempted': 0, 'cohort_confirmed_attempts': 0, 'cohort_mismatch': 0,
+        'cohort_failed_by_reason': {},
+        'cohort_attribution': dict.fromkeys(_ATTRIBUTION_BUCKETS, 0),
+    }
+    claims = {c['claim_id']: c for c in read_claims(db, include_superseded=True)}
+    latest = {}
+    this_run = set()
+    by_key = {}
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='reconfirm_attempts'").fetchone():
+        for row in db.execute("""SELECT * FROM reconfirm_attempts WHERE attempt_id IN
+                (SELECT max(attempt_id) FROM reconfirm_attempts GROUP BY claim_id)"""):
+            latest[row['claim_id']] = row
+        if run_id is not None:
+            this_run = {cid for (cid,) in db.execute(
+                'SELECT DISTINCT claim_id FROM reconfirm_attempts WHERE run_id=?', (run_id,))}
+        by_key = _confirmed_by_key(db)
+    end = end_now.isoformat()
+
+    def deduped(claim):
+        key = success_key_for(claim)
+        return key is not None and any(cid != claim['claim_id'] for cid in by_key.get(key, ()))
+
+    for cid in cohort:
+        claim = claims.get(cid)
+        row = latest.get(cid)
+        reason = row['reason'] if row is not None else None
+        if claim is None:
+            state = 'replaced'
+        elif claim.get('superseded'):
+            state = 'replaced'
+        elif claim.get('model_confirmed') or deduped(claim):
+            state = 'confirmed'
+        elif row is not None and row['retry_at'] and row['retry_at'].startswith('9999'):
+            state = 'quarantined'
+        elif row is not None and (row['outcome'] == 'reserved' and row['lease_until'] and row['lease_until'] > end
+                                  or row['retry_at'] and row['retry_at'] > end):
+            state = 'held'
+        elif cid in this_run:
+            state = 'unconfirmed'
+        else:
+            state = 'unprocessed'
+        counts['cohort_' + state] += 1
+        binding = 1 if claim is None else int(claim.get('binding_current') or 0)
+        counts['cohort_attribution'][_cohort_attribution(
+            state, reason, binding, row is not None, cid in selected_set)] += 1
+
+    for c in claims.values():
+        if c.get('extraction_method') != 'rules' or c['claim_id'] in cohort_set:
+            continue
+        if not c.get('model_confirmed') and not c.get('superseded'):
+            counts['cohort_incoming'] += 1
+
+    if cohort and run_id is not None:
+        # Chunk the IN clause to stay under SQLite's variable limit (older
+        # builds cap it at 999) for very large backlogs.
+        for offset in range(0, len(cohort), 500):
+            chunk = cohort[offset:offset + 500]
+            placeholders = ','.join('?' for _ in chunk)
+            for outcome, reason, total in db.execute(
+                    f"SELECT outcome,reason,count(*) FROM reconfirm_attempts WHERE run_id=?"
+                    f" AND finished_at IS NOT NULL AND claim_id IN ({placeholders}) GROUP BY outcome,reason",
+                    (run_id, *chunk)):
+                counts['cohort_attempted'] += total
+                if outcome == 'confirmed':
+                    counts['cohort_confirmed_attempts'] += total
+                elif outcome == 'mismatch':
+                    counts['cohort_mismatch'] += total
+                elif reason in RECONFIRM_FAILURES:
+                    counts['cohort_failed_by_reason'][reason] = \
+                        counts['cohort_failed_by_reason'].get(reason, 0) + total
+    counts['cohort_remaining'] = (counts['cohort_quarantined'] + counts['cohort_held']
+                                  + counts['cohort_unprocessed'] + counts['cohort_unconfirmed'])
+    counts['cohort_end_unconfirmed'] = counts['cohort_remaining'] + counts['cohort_incoming']
     return counts
