@@ -522,6 +522,8 @@ class Executor:
                 self.documents[task['url']] = dict(url=task['url'],outcome=result.outcome,text='')
                 for row in self.db.execute('SELECT DISTINCT venue_id FROM gaps').fetchall(): self.update_gaps(row[0], terminal=result.outcome in ('blocked','login_wall','robots_disallowed'))
                 if result.reason == 'excluded': return
+                if result.reason == 'browser unavailable':
+                    raise TaskFailure('browser unavailable')
                 terminal = result.outcome in ('blocked','login_wall','robots_disallowed','denied')
                 raise TaskFailure(result.outcome,terminal=terminal,retry_after=result.retry_after)
             if (result.url not in self.documents and result.identity_url not in self.documents

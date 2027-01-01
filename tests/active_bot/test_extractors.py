@@ -317,3 +317,39 @@ def test_browser_requires_socket_guard(bot,server,monkeypatch):
     monkeypatch.setitem(sys.modules,'playwright.sync_api',SimpleNamespace(sync_playwright=Playwright))
     result=browser.fetch(bot,server.base+'/app')
     assert result.outcome=='error' and result.reason=='browser lacks socket guard'
+
+def test_browser_launch_failure_is_expected(bot,server,monkeypatch):
+    from types import SimpleNamespace
+    server.add('/app',SHELL)
+    class Playwright:
+        chromium=SimpleNamespace(launch=lambda **kwargs: (_ for _ in ()).throw(RuntimeError('missing executable')))
+        def __enter__(self):
+            return self
+        def __exit__(self,*args):
+            pass
+    monkeypatch.setitem(sys.modules,'playwright.sync_api',SimpleNamespace(sync_playwright=Playwright))
+    result=browser.fetch(bot,server.base+'/app')
+    assert result.outcome=='error' and result.reason=='browser unavailable' and result.fetch_method=='browser'
+    assert result.url==server.base+'/app'
+    assert 'missing executable' not in result.reason and 'missing executable' not in result.url
+
+def test_browser_context_failure_closes_browser(bot,server,monkeypatch):
+    from types import SimpleNamespace
+    server.add('/app',SHELL)
+    closed=[]
+    class Browser:
+        def new_context(self,**kwargs):
+            raise RuntimeError('no context')
+        def close(self):
+            closed.append(True)
+    class Playwright:
+        chromium=SimpleNamespace(launch=lambda **kwargs: Browser())
+        def __enter__(self):
+            return self
+        def __exit__(self,*args):
+            pass
+    monkeypatch.setitem(sys.modules,'playwright.sync_api',SimpleNamespace(sync_playwright=Playwright))
+    result=browser.fetch(bot,server.base+'/app')
+    assert result.outcome=='error' and result.reason=='browser unavailable' and result.fetch_method=='browser'
+    assert result.url==server.base+'/app'
+    assert closed==[True]

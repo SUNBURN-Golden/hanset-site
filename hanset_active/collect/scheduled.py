@@ -276,6 +276,10 @@ class Scheduled:
             if blocked:
                 print(json.dumps({'state': 'stopped', 'reason': blocked}))
                 return False
+            if not self.testing:
+                from ..preflight import ensure_browser_installed
+                if not ensure_browser_installed():
+                    self.diagnostic('active', 'browser_executable_missing')
             fetcher = Fetcher(active, guard.db, clock, egress=egress, public_scope=True, policy=COLLECTION)
             fetcher.facts_only = True
             try:

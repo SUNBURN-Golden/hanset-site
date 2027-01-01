@@ -19,7 +19,8 @@ from .util.pii import strip_pii
 from .util.urls import is_collect_denied, is_excluded, task_denial
 from .maintenance import (close_article_title_venues, prune_offsite_followups,
                           reopen_non_news_robots, requeue_browser_aux_softfail_trials,
-                          requeue_spa_shell_trials, scrub_portal_venue_domains)
+                          requeue_browser_launch_failures, requeue_spa_shell_trials,
+                          scrub_portal_venue_domains)
 from .venues import is_article_title
 
 BACKOFF_SECONDS = (600, 3600, 21600)
@@ -137,6 +138,7 @@ def run(fetcher, *, max_minutes=None, max_requests=None, classes=None, dry_run=F
             robots_reopen = reopen_non_news_robots(db, clock=clock)
             news_cache = fetcher.host_policy.db
             requeue_spa_shell_trials(db, clock=clock, news_cache=news_cache)
+            requeue_browser_launch_failures(db, clock=clock, news_cache=news_cache)
             requeue_browser_aux_softfail_trials(db, clock=clock, news_cache=news_cache)
             recover(db,clock=clock)
             from .extract.validation import eligible_fact

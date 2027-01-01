@@ -5,7 +5,7 @@ from hanset_active.cli import main
 from hanset_active.db import deterministic_id
 from hanset_active.maintenance import (close_article_title_venues, prune_offsite_followups,
                                        reopen_non_news_robots, requeue_browser_aux_softfail_trials,
-                                       requeue_spa_shell_trials)
+                                       requeue_browser_launch_failures, requeue_spa_shell_trials)
 from hanset_active.runner import run, fail_task
 from hanset_active.executor import TaskFailure
 from hanset_active.scheduler import enqueue
@@ -388,9 +388,80 @@ def test_dry_run_does_not_reopen_browser_aux(bot):
     assert not bot.db.execute("SELECT 1 FROM failures WHERE reason='browser_aux_softfail_retry'").fetchone()
 
 
+@pytest.mark.parametrize('reason',['Error','browser unavailable'])
+def test_requeue_browser_launch_reopens_dead_launch_trial(bot,reason):
+    domain='example-sauna.test'
+    tid=stuck_shell(bot,domain=domain,death=reason)
+    assert bot.db.execute('SELECT attempts,state FROM tasks WHERE task_id=?',(tid,)).fetchone()[:]==(3,'dead')
+    assert requeue_browser_launch_failures(bot.db,clock=bot.clock)==[domain]
+    opened=bot.db.execute('SELECT * FROM tasks WHERE task_id=?',(tid,)).fetchone()
+    assert opened['state']=='pending' and opened['attempts']==0 and opened['repeat_failures']==0
+    assert opened['next_at']==kst_now(bot.clock).isoformat()
+    assert bot.db.execute('SELECT state,reason FROM sources').fetchone()[:]==('candidate','browser_launch_retry')
+    audit=bot.db.execute("SELECT * FROM failures WHERE reason='browser_launch_retry'").fetchone()
+    assert audit['attempts']==1 and audit['state']=='pending' and audit['domain']==domain and audit['task_id']==tid
+    assert requeue_browser_launch_failures(bot.db,clock=bot.clock)==[]
+
+def test_requeue_browser_launch_without_source_row(bot):
+    tid=stuck_shell(bot,source_state=None,death='Error')
+    assert requeue_browser_launch_failures(bot.db,clock=bot.clock)==['example-sauna.test']
+    assert bot.db.execute('SELECT count(*) FROM sources').fetchone()[0]==0
+    assert bot.db.execute('SELECT state,attempts FROM tasks WHERE task_id=?',(tid,)).fetchone()[:]==('pending',0)
+
+def test_requeue_browser_launch_precedes_aux_for_error(bot):
+    domain='example-sauna.test'
+    tid=stuck_shell(bot,domain=domain,death='Error',spent=True)
+    assert run(bot,max_requests=0,initialize=False)['requests']==0
+    assert bot.db.execute('SELECT state,attempts FROM tasks WHERE task_id=?',(tid,)).fetchone()[:]==('pending',0)
+    assert bot.db.execute("SELECT reason FROM failures WHERE reason='browser_launch_retry'").fetchone()[0]=='browser_launch_retry'
+    assert not bot.db.execute("SELECT 1 FROM failures WHERE reason='browser_aux_softfail_retry'").fetchone()
+
+@pytest.mark.parametrize('reason',['error','render failed','empty_body','blocked','login_wall','robots_disallowed'])
+def test_requeue_browser_launch_skips_other_reasons(bot,reason):
+    tid=stuck_shell(bot,death=reason)
+    before=bot.db.execute("SELECT count(*) FROM failures WHERE reason='browser_launch_retry'").fetchone()[0]
+    assert requeue_browser_launch_failures(bot.db,clock=bot.clock)==[]
+    assert bot.db.execute('SELECT state FROM tasks WHERE task_id=?',(tid,)).fetchone()[0]=='dead'
+    assert bot.db.execute("SELECT count(*) FROM failures WHERE reason='browser_launch_retry'").fetchone()[0]==before
+
+def test_requeue_browser_launch_leaves_inaccessible(bot):
+    tid=stuck_shell(bot,death='Error',source_state='inaccessible',source_reason='blocked')
+    before=bot.db.execute("SELECT count(*) FROM failures WHERE reason='browser_launch_retry'").fetchone()[0]
+    assert requeue_browser_launch_failures(bot.db,clock=bot.clock)==[]
+    assert bot.db.execute('SELECT state FROM tasks WHERE task_id=?',(tid,)).fetchone()[0]=='dead'
+    assert bot.db.execute("SELECT count(*) FROM failures WHERE reason='browser_launch_retry'").fetchone()[0]==before
+
+def test_run_accounts_browser_unavailable_as_expected(bot,monkeypatch):
+    from types import SimpleNamespace
+    from hanset_active.fetcher import FetchResult
+    from hanset_active.extract import browser
+    domain='example-sauna.test'
+    tid=stuck_shell(bot,domain=domain,death='Error')
+    shell=b'<html><div id="app"></div><script src="/app.js"></script></html>'
+    routes={'http://'+domain:(200,'text/html',shell)}
+    calls=[]
+    def get(url,**kwargs):
+        calls.append(url)
+        status,ctype,body=routes[url]
+        return SimpleNamespace(status_code=status,headers={'Content-Type':ctype},iter_content=lambda _:iter([body]),close=lambda:None)
+    seen=[]
+    def render(fetcher,url):
+        seen.append(url)
+        return FetchResult(url,'error',reason='browser unavailable',fetch_method='browser')
+    monkeypatch.setattr(bot.session,'get',get)
+    monkeypatch.setattr(browser,'fetch',render)
+    result=run(bot,max_requests=1,initialize=False,providers=[])
+    assert result['checkpoint_complete'] is True
+    assert calls==['http://'+domain] and seen==['http://'+domain]
+    task=bot.db.execute('SELECT state,attempts FROM tasks WHERE task_id=?',(tid,)).fetchone()
+    assert task[:]==('failed',1)
+    assert bot.db.execute("SELECT count(*) FROM failures WHERE task_id=? AND reason='browser unavailable'",(tid,)).fetchone()[0]==1
+
+
 @pytest.mark.parametrize('resume,death,spent', [
     (requeue_spa_shell_trials, 'empty_body', False),
     (requeue_browser_aux_softfail_trials, 'error', True),
+    (requeue_browser_launch_failures, 'Error', False),
 ])
 def test_news_render_reopen_needs_current_origin_policy(bot, monkeypatch, resume, death, spent):
     domain = 'news-fixture.test'
