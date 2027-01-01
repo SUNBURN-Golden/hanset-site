@@ -83,20 +83,14 @@ def assert_evidence(markup, checked, age, source):
 
 
 def guide_table(pages, path, heading):
-    return matching(pages[path], r'<table class="facts">.*?</table>(?:<p class="muted">.*?</p>)?',
-                    f'<th>{heading}</th>')
+    for section in re.findall(r'<section class="guide-table".*?</section>', pages[path], re.S):
+        if f'<th>{heading}</th>' in section:
+            return section
+    return matching(pages[path], r'<table class="facts".*?</table>', f'<th>{heading}</th>')
 
 
 def assert_pending(table, count):
-    note = table.split('</table>', 1)[1]
-    if count:
-        noun = 'venue' if count == 1 else 'venues'
-        assert re.findall(r'\d+ venues? pending official confirmation \(확인 중\)', note) == [
-            f'{count} {noun} pending official confirmation (확인 중)'
-        ]
-        assert '<a href="/finder/">Finder</a>' in note
-    else:
-        assert note == ''
+    assert f'data-pending="{count}"' in table
 
 
 def assert_guide_safety(pages):
@@ -146,10 +140,8 @@ def test_hotel_guide_scope(inventory, monkeypatch, lang):
         'seoul-hotel', 'busan-hotel', 'regional-hotel']
     assert ('호텔 투숙객만' if prefix else restricted) in row(table, '/finder/busan-hotel/')
     if prefix:
-        assert '<p class="muted">1곳은 공식 확인 중이에요.' in table
         assert 'href="/ko/finder/"' in table
-    else:
-        assert_pending(table, 1)
+    assert_pending(table, 1)
     for path in (TATTOO_GUIDE, '/guides/closed-days-korea/'):
         for slug in ('icheon-spa', 'seoul-boutique'):
             assert f'href="{prefix}/finder/{slug}/"' in site.pages[prefix + path]
@@ -181,7 +173,7 @@ def test_official_visitor_guide_rows_keep_their_source_and_freshness(inventory, 
         v = venues[idx]
         table = guide_table(pages, path, heading)
         entry = row(table, f'href="/finder/{v["slug"]}/"')
-        assert f'<td>{B.E(B.FOREIGNER[v["slug"]][field])}</td>' in entry
+        assert B.E(B.FOREIGNER[v["slug"]][field]) in entry  # verbatim official wording
         assert_evidence(entry, f'Checked {checked.isoformat() if explicit else B.dot(checked)}',
                         age, f'<a href="{v["source"]}" rel="noopener noreferrer">Official source · ')
         assert_pending(table, 0)

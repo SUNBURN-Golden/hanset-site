@@ -21,6 +21,7 @@ def venue(slug, city, *, box=False):
     return dict(
         slug=slug, title='Fixture ' + slug, title_ko='테스트 지점', city=city, city_ko=city,
         location='District', location_ko='지역', area='Center', city_key=city.lower(),
+        summary='A fixture venue.',
         kind='CrossFit Box' if box else 'Hotel Sauna', kind_key='box' if box else 'sauna',
         sub='box' if box else 'hotel', c={'kind': '크로스핏 박스' if box else '호텔 사우나', 'hyrox': box},
         facts=[('Booking', 'Book ahead.'), ('Facilities', 'Showers.')], facts_ko=[], tips=[], unverified=[],
@@ -397,3 +398,141 @@ def test_creator_verification_date_in_report():
     report = Q.content_report(TODAY, [], [], closures={}, month={}, feed=[],
                               creators=[creator, future], articles=[])
     assert report['issues'] == [{'kind': 'creator', 'slug': None, 'reason': 'invalid_record'}]
+
+
+GUIDE_SLUGS = ('tattoo-friendly-saunas-korea', 'hotel-saunas-korea-non-guests',
+               'crossfit-hyrox-drop-in-korea', 'closed-days-korea')
+
+
+def guide_section(markup):
+    sec = re.search(
+        r'<section class="guide-table" data-denominator="(\d+)" data-confirmed="(\d+)" '
+        r'data-unconfirmed="(\d+)" data-pending="(\d+)">', markup)
+    return [int(x) for x in sec.groups()] if sec else None
+
+
+@pytest.fixture
+def guide_pages(monkeypatch):
+    venues = [
+        venue('tattoo-ban', 'Seoul'),
+        venue('tattoo-cover', 'Busan'),
+        venue('tattoo-allow', 'Jeju'),
+        venue('tattoo-private', 'Seoul'),
+        venue('tattoo-reply', 'Seoul'),
+        venue('tattoo-missing', 'Busan'),
+    ]
+    monkeypatch.setattr(B, 'FOREIGNER', {
+        'tattoo-ban': {'tattoo': 'No entry with tattoos.', 'dropin': 'No. Hotel guests only.'},
+        'tattoo-cover': {'tattoo': 'Tattoos 15cm or larger must be covered with a patch.', 'dropin': 'Yes, walk-in rate listed.'},
+        'tattoo-allow': {'tattoo': 'Tattoos are allowed.', 'dropin': 'No. Hotel guests only.'},
+        'tattoo-private': {'tattoo': 'Private room format (no shared bath exposure; no tattoo restriction stated).', 'dropin': 'Not confirmed'},
+        'tattoo-reply': {'tattoo': 'Only tattoos within hand size are admitted (venue reply, 2026-12-03).', 'dropin': 'Not confirmed'},
+        'tattoo-missing': {'dropin': 'No. Hotel guests only.'},
+    })
+    monkeypatch.setattr(B, 'CLOSED_ALL', {})
+    monkeypatch.setattr(B, 'CLOSED_MONTH', {})
+    monkeypatch.setattr(B, 'ARTICLES', [])
+    for key in ('ARCHIVE', 'AERIAL'):
+        monkeypatch.setattr(B, key, [])
+    result = B.Site(TODAY, True)
+    B.build(result, venues, [], TODAY)
+    return result
+
+
+@pytest.fixture
+def bilingual(monkeypatch):
+    venues = [venue('alpha', 'Seoul'), venue('beta', 'Busan'), venue('gamma', 'Seoul', box=True)]
+    monkeypatch.setattr(B, 'ARTICLES', [])
+    monkeypatch.setattr(B, 'FOREIGNER', {})
+    monkeypatch.setattr(B, 'CLOSED_ALL', {})
+    monkeypatch.setattr(B, 'CLOSED_MONTH', {})
+    for key in ('ARCHIVE', 'AERIAL'):
+        monkeypatch.setattr(B, key, [])
+    site = B.Site(TODAY, True)
+    B.build(site, venues, [], TODAY)
+    B.LC.set_lang('ko')
+    site.lang = 'ko'
+    B.build(site, B.localize_venues(venues), [], TODAY)
+    B.LC.set_lang('en')
+    return site
+
+
+def test_guide_partition_and_buckets(guide_pages):
+    page = guide_pages.pages['/guides/tattoo-friendly-saunas-korea/']
+    d, c, u, p = guide_section(page)
+    assert [d, c, u, p] == [6, 3, 1, 2]
+    assert c + u + p == d
+    # 금지/가림 조건/명시적 허용 stay separate in the rendered rows.
+    assert 'Prohibited' in page and 'Must be covered' in page and 'Explicitly allowed' in page
+    # private-room / "no … restriction stated" wording lands in 미확인, never 허용.
+    private_row = re.search(r'<tr><th><a href="[^"]*tattoo-private[^"]*">.*?</tr>', page, re.S).group(0)
+    assert 'Unconfirmed' in private_row and 'Explicitly allowed' not in private_row
+    # venue-reply wording is pending and never rendered.
+    assert 'venue reply' not in page and 'tattoo-reply' not in page
+
+
+@pytest.mark.parametrize('prefix', ['', '/ko'])
+def test_guide_sections_satisfy_partition_invariant(bilingual, prefix):
+    for slug in GUIDE_SLUGS:
+        page = bilingual.pages[prefix + '/guides/' + slug + '/']
+        sec = guide_section(page)
+        assert sec is not None, slug
+        d, c, u, p = sec
+        assert c + u + p == d
+
+
+def test_empty_scope_guide_is_not_an_error(monkeypatch):
+    box = venue('only-box', 'Seoul', box=True)
+    monkeypatch.setattr(B, 'FOREIGNER', {})
+    monkeypatch.setattr(B, 'CLOSED_ALL', {})
+    monkeypatch.setattr(B, 'CLOSED_MONTH', {})
+    monkeypatch.setattr(B, 'ARTICLES', [])
+    for key in ('ARCHIVE', 'AERIAL'):
+        monkeypatch.setattr(B, key, [])
+    result = B.Site(TODAY, True)
+    B.build(result, [box], [], TODAY)
+    page = result.pages['/guides/tattoo-friendly-saunas-korea/']
+    assert guide_section(page) == [0, 0, 0, 0]
+    assert 'No venues in this category are listed yet.' in page
+
+
+@pytest.mark.parametrize('prefix', ['', '/ko'])
+def test_guide_links_resolve_and_use_language_prefix(bilingual, prefix):
+    for slug in GUIDE_SLUGS:
+        page = bilingual.pages[prefix + '/guides/' + slug + '/']
+        main = re.search(r'<main\b[^>]*>(.*?)</main>', page, re.S)[1]
+        for href in re.findall(r'href="([^"]+)"', main):
+            if href.startswith(('http', 'mailto:', '#')):
+                continue
+            path = href.split('#', 1)[0].split('?', 1)[0] or '/'
+            target = path if path.endswith('/') else path + '/'
+            assert target in bilingual.pages, (slug, href)
+            if prefix:
+                assert target == '/ko/' or target.startswith('/ko/'), (slug, href)
+            else:
+                assert not target.startswith('/ko/'), (slug, href)
+
+
+def test_guide_more_guides_never_self_links(rendered):
+    for slug in GUIDE_SLUGS:
+        route = '/guides/' + slug + '/'
+        main = re.search(r'<main\b[^>]*>(.*?)</main>', rendered.pages[route], re.S)[1]
+        assert f'href="{route}"' not in main
+
+
+@pytest.mark.parametrize('prefix', ['', '/ko'])
+def test_guide_metadata_is_webpage_matching_h1(bilingual, prefix):
+    for slug in GUIDE_SLUGS:
+        route = prefix + '/guides/' + slug + '/'
+        page = Q.Page(bilingual.pages[route])
+        node, = [json.loads(raw) for raw in page.fields['script']]
+        assert node['@type'] == 'WebPage'
+        assert node['name'] == page.one('h1')
+        forbidden = {'offer', 'price', 'pricerange', 'openinghours', 'aggregaterating',
+                     'telephone', 'email', 'rating', 'address'}
+        assert forbidden.isdisjoint(metadata_keys(node))
+
+
+def test_guide_bodies_have_no_unverified_prices(guide_pages):
+    for slug in GUIDE_SLUGS:
+        assert '₩' not in guide_pages.pages['/guides/' + slug + '/']
