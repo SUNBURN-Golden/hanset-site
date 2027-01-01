@@ -16,7 +16,32 @@ CHANNELS = {
     'instagram': {'saves', 'shares', 'profile_link_clicks', 'impressions', 'published'},
     'newsletter': {'sent', 'clicks', 'published'},
     'youtube': {'views', 'shares', 'published'},
-    'manual': {'contracts', 'renewals', 'revenue_krw', 'refunds_krw', 'published'},
+    'manual': {'contracts', 'renewals', 'revenue_krw', 'refunds_krw', 'published',
+               'valid_partnership_inquiries', 'proposals_sent'},
+}
+
+# Derived ratios (view/reaction metrics) computed only when the same
+# source, channel and exact observation-period set exist for both operands.
+# Contract/revenue attribution never enters rates: manual has no rate pairs.
+RATES = {
+    'search_console': {'ctr': ('clicks', 'impressions')},
+    'newsletter':     {'ctr': ('clicks', 'sent')},
+    'instagram': {
+        'saves_rate':               ('saves', 'impressions'),
+        'shares_rate':              ('shares', 'impressions'),
+        'profile_link_clicks_rate': ('profile_link_clicks', 'impressions'),
+    },
+    'youtube':        {'shares_rate': ('shares', 'views')},
+}
+
+# Non-overlapping public-report sections. Each metric belongs to exactly one
+# section; the value 0 is a real observation, not a missing value.
+SECTIONS = {
+    'venues':              {'site':           ('published',)},
+    'search':              {'search_console': ('clicks', 'impressions')},
+    'social':              {'instagram':      ('saves', 'shares', 'profile_link_clicks', 'impressions')},
+    'inquiries_contracts': {'manual':         ('contracts', 'renewals', 'revenue_krw', 'refunds_krw',
+                                               'valid_partnership_inquiries', 'proposals_sent')},
 }
 
 
@@ -32,11 +57,18 @@ def monthly(path):
 
     CSV header: date,channel,metric,value. Date is YYYY-MM-DD (KST) or YYYY-MM.
     Unique users are monthly only. Missing values stay absent, including revenue.
+
+    Beyond the raw ``months`` totals (0 preserved, missing stays absent) the
+    result adds ``rates`` (derived ratios: null on missing operand, zero
+    denominator, or mismatched observation-period sets — a monthly total never
+    mixes with daily counts, nor different days with each other) and
+    ``sections`` (non-overlapping view/search/social/inquiry buckets). No
+    tracker, ad, affiliate link, or contact text is accepted anywhere.
     """
     if path.suffix != '.csv':
         raise ValueError
     rows = csv.reader(io.StringIO(_read(path), newline=''), strict=True)
-    seen, monthly_totals, months = set(), set(), {}
+    seen, monthly_totals, months, periods = set(), set(), {}, {}
     try:
         if next(rows, []) != ['date', 'channel', 'metric', 'value']:
             raise ValueError
@@ -52,6 +84,7 @@ def monthly(path):
             if day in seen or key in monthly_totals:
                 raise ValueError
             seen.add(day)
+            periods.setdefault(key, set()).add(period)
             record = months.setdefault(month, {}).setdefault(channel, {})
             if period == month:
                 if metric in record:
@@ -62,7 +95,62 @@ def monthly(path):
             record[metric] = record.get(metric, 0) + int(value)
     except csv.Error:
         raise ValueError from None
-    return {'state': 'ok', 'rows': len(seen), 'months': months}
+    return {'state': 'ok', 'rows': len(seen), 'months': months,
+            'rates': _rates(months, periods), 'sections': _sections(months)}
+
+
+def _rates(months, periods):
+    """Derived ratios per month/channel.
+
+    A ratio is emitted only when at least one operand exists; it is ``null``
+    when either operand is missing, the two operands were observed over
+    different period sets (monthly vs daily, or different days), or the
+    denominator is zero. A real zero numerator with a positive denominator
+    yields ``0.0``.
+    """
+    rates = {}
+    for month, channels in months.items():
+        for channel, pairs in RATES.items():
+            record = channels.get(channel)
+            if record is None:
+                continue
+            for name, (num_m, den_m) in pairs.items():
+                num = record.get(num_m)
+                den = record.get(den_m)
+                if num is None and den is None:
+                    continue
+                if (num is None or den is None
+                        or periods[(month, channel, num_m)] != periods[(month, channel, den_m)]
+                        or den == 0):
+                    value = None
+                else:
+                    value = round(num / den, 6)
+                rates.setdefault(month, {}).setdefault(channel, {})[name] = value
+    return rates
+
+
+def _sections(months):
+    """Bucket each observed metric into exactly one public-report section.
+
+    Empty sections and channels are omitted; a value of 0 is kept.
+    """
+    sections = {}
+    for month, channels in months.items():
+        month_sections = {}
+        for section, channel_metrics in SECTIONS.items():
+            section_record = {}
+            for channel, metrics in channel_metrics.items():
+                record = channels.get(channel)
+                if record is None:
+                    continue
+                channel_record = {metric: record[metric] for metric in metrics if metric in record}
+                if channel_record:
+                    section_record[channel] = channel_record
+            if section_record:
+                month_sections[section] = section_record
+        if month_sections:
+            sections[month] = month_sections
+    return sections
 
 
 # Expected policy at the 2026-12-20 review. A mismatch never changes the daemon.

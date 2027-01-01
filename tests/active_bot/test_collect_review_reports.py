@@ -93,9 +93,17 @@ def test_monthly_totals_and_missing_revenue(tmp_path, capsys):
                     '2026-12,manual,revenue_krw,0\n2026-12,search_console,clicks,13\n')
     assert dispatch(Namespace(collect_command='monthly', input=path, data_dir=tmp_path, json=True)) == 0
     assert json.loads(capsys.readouterr().out) == {
-        'state': 'ok', 'rows': 5, 'months': {
+        'state': 'ok', 'rows': 5,
+        'months': {
             '2026-11': {'site': {'monthly_users': 20}, 'instagram': {'saves': 6}},
-            '2026-12': {'manual': {'revenue_krw': 0}, 'search_console': {'clicks': 13}}}}
+            '2026-12': {'manual': {'revenue_krw': 0}, 'search_console': {'clicks': 13}}},
+        'rates': {
+            '2026-11': {'instagram': {'saves_rate': None}},
+            '2026-12': {'search_console': {'ctr': None}}},
+        'sections': {
+            '2026-11': {'social': {'instagram': {'saves': 6}}},
+            '2026-12': {'search': {'search_console': {'clicks': 13}},
+                        'inquiries_contracts': {'manual': {'revenue_krw': 0}}}}}
 
 
 @pytest.mark.parametrize('rows', [
@@ -112,6 +120,125 @@ def test_monthly_rejects_unapproved_or_ambiguous_rows(tmp_path, rows):
     path.write_text(HEADER + rows)
     with pytest.raises(ValueError):
         monthly(path)
+
+
+def _monthly(tmp_path, rows):
+    path = tmp_path / 'stats.csv'
+    path.write_text(HEADER + rows)
+    return monthly(path)
+
+
+def test_monthly_ctr_monthly_total(tmp_path):
+    report = _monthly(tmp_path, '2026-12,search_console,clicks,13\n2026-12,search_console,impressions,100\n')
+    assert report['rates']['2026-12']['search_console']['ctr'] == 0.13
+
+
+def test_monthly_ctr_same_day_daily(tmp_path):
+    report = _monthly(tmp_path, '2026-12-01,search_console,clicks,5\n'
+                      '2026-12-01,search_console,impressions,100\n')
+    assert report['rates']['2026-12']['search_console']['ctr'] == 0.05
+
+
+def test_monthly_ctr_different_days_null(tmp_path):
+    report = _monthly(tmp_path, '2026-12-01,search_console,clicks,5\n'
+                      '2026-12-02,search_console,impressions,100\n')
+    assert report['rates']['2026-12']['search_console']['ctr'] is None
+    assert report['months']['2026-12']['search_console'] == {'clicks': 5, 'impressions': 100}
+
+
+def test_monthly_ctr_monthly_vs_daily_null(tmp_path):
+    report = _monthly(tmp_path, '2026-12,search_console,clicks,13\n'
+                      '2026-12-01,search_console,impressions,100\n')
+    assert report['rates']['2026-12']['search_console']['ctr'] is None
+
+
+def test_monthly_rate_missing_denominator_null(tmp_path):
+    report = _monthly(tmp_path, '2026-12,search_console,clicks,13\n')
+    assert report['rates']['2026-12']['search_console']['ctr'] is None
+
+
+def test_monthly_rate_zero_denominator_null(tmp_path):
+    report = _monthly(tmp_path, '2026-12,search_console,clicks,5\n'
+                      '2026-12,search_console,impressions,0\n')
+    assert report['rates']['2026-12']['search_console']['ctr'] is None
+
+
+def test_monthly_rate_real_zero_numerator(tmp_path):
+    report = _monthly(tmp_path, '2026-12,search_console,clicks,0\n'
+                      '2026-12,search_console,impressions,10\n')
+    assert report['rates']['2026-12']['search_console']['ctr'] == 0.0
+
+
+def test_monthly_youtube_shares_rate(tmp_path):
+    report = _monthly(tmp_path, '2026-12,youtube,shares,3\n2026-12,youtube,views,10\n')
+    assert report['rates']['2026-12']['youtube']['shares_rate'] == 0.3
+
+
+def test_monthly_newsletter_ctr(tmp_path):
+    report = _monthly(tmp_path, '2026-12,newsletter,clicks,4\n2026-12,newsletter,sent,20\n')
+    assert report['rates']['2026-12']['newsletter']['ctr'] == 0.2
+
+
+def test_monthly_rate_missing_operands_omitted(tmp_path):
+    report = _monthly(tmp_path, '2026-11,instagram,saves,6\n')
+    assert report['rates']['2026-11']['instagram'] == {'saves_rate': None}
+
+
+def test_monthly_manual_new_metrics(tmp_path):
+    report = _monthly(tmp_path, '2026-12-01,manual,valid_partnership_inquiries,2\n'
+                      '2026-12-02,manual,valid_partnership_inquiries,1\n'
+                      '2026-12,manual,proposals_sent,5\n')
+    assert report['months']['2026-12']['manual'] == {
+        'valid_partnership_inquiries': 3, 'proposals_sent': 5}
+    assert 'manual' not in report['rates'].get('2026-12', {})
+    assert report['sections']['2026-12']['inquiries_contracts']['manual'] == {
+        'valid_partnership_inquiries': 3, 'proposals_sent': 5}
+
+
+def test_monthly_rejects_typo_metric(tmp_path):
+    with pytest.raises(ValueError):
+        _monthly(tmp_path, '2026-12,manual,valid_partnership_inquirie,1\n')
+
+
+def test_monthly_empty_csv(tmp_path):
+    assert _monthly(tmp_path, '') == {'state': 'ok', 'rows': 0, 'months': {}, 'rates': {}, 'sections': {}}
+
+
+@pytest.mark.parametrize('metric', ['reservation_rate', 'dwell_time', 'partner_conversion'])
+def test_monthly_rejects_unmeasured_metrics(tmp_path, metric):
+    with pytest.raises(ValueError):
+        _monthly(tmp_path, f'2026-12,manual,{metric},1\n')
+
+
+@pytest.mark.parametrize('value', ['010-0000-0000', 'hanset@soulbound.co.kr', '02-123-4567'])
+def test_monthly_rejects_pii_values(tmp_path, value):
+    with pytest.raises(ValueError):
+        _monthly(tmp_path, f'2026-12,manual,contracts,{value}\n')
+
+
+def test_monthly_partial_equals_full(tmp_path):
+    full = tmp_path / 'full.csv'
+    full.write_text(HEADER + '2026-11-01,instagram,saves,4\n2026-11-02,instagram,saves,2\n'
+                    '2026-12,search_console,clicks,13\n2026-12,search_console,impressions,100\n')
+    part = tmp_path / 'part.csv'
+    part.write_text(HEADER + '2026-12,search_console,clicks,13\n2026-12,search_console,impressions,100\n')
+    full_report = monthly(full)
+    part_report = monthly(part)
+    assert full_report['months']['2026-12'] == part_report['months']['2026-12']
+    assert full_report['rates']['2026-12'] == part_report['rates']['2026-12']
+    assert full_report['sections']['2026-12'] == part_report['sections']['2026-12']
+
+
+def test_monthly_dispatch_includes_rates_sections(tmp_path, capsys):
+    path = tmp_path / 'stats.csv'
+    path.write_text(HEADER + '2026-12,search_console,clicks,13\n2026-12,search_console,impressions,100\n')
+    assert dispatch(Namespace(collect_command='monthly', input=path, data_dir=tmp_path, json=True)) == 0
+    raw = capsys.readouterr().out
+    report = json.loads(raw)
+    assert report['rates']['2026-12']['search_console']['ctr'] == 0.13
+    assert report['sections']['2026-12']['search']['search_console']['clicks'] == 13
+    for token in ('010-0000-0000', 'hanset@soulbound.co.kr', '@'):
+        assert token not in raw
 
 
 @pytest.fixture
