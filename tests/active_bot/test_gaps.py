@@ -56,6 +56,24 @@ def test_box_fields(bot):
     assert len(ensure_gaps(bot.db,vid))==4
 
 
+def test_site_links_follows_own_domain_guide_pages_for_rapid(bot):
+    from hanset_active.discover.reverse import followups
+    from hanset_active import gaps as gaps_module
+    assert 'rapid_cold_plunge' in gaps_module.KEY_FIELDS
+    vid = upsert_venue(bot.db, 'Guide Spa', website='https://spa.example.com')
+    bot.db.execute("UPDATE venues SET state='active' WHERE venue_id=?", (vid,))
+    bot.db.commit()
+    venue = dict(bot.db.execute('SELECT * FROM venues WHERE venue_id=?', (vid,)).fetchone())
+    documents = [{'links': [
+        {'url': 'https://spa.example.com/이용안내', 'text': '안내', 'kind': 'internal'},
+        {'url': 'https://other.example.net/guide', 'text': 'guide', 'kind': 'external'},
+    ]}]
+    tasks = followups(bot.db, venue, 'rapid_cold_plunge', documents, strategy='site_links', clock=bot.clock)
+    urls = {bot.db.execute('SELECT url FROM tasks WHERE task_id=?', (tid,)).fetchone()[0] for tid in tasks}
+    assert 'https://spa.example.com/이용안내' in urls
+    assert not any('other.example.net' in u for u in urls)
+
+
 def test_retired_fact_relinks_only_live_same_value_confirmation(bot, gap):
     from hanset_active.venues import apply_observation
     first = observe(bot, gap)

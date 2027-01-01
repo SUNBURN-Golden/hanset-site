@@ -279,6 +279,21 @@ def test_reextract_reclassifies_prices_without_data_loss(env, monkeypatch):
     reextract(Ctx(twin, None, csv_path=csv, snippets_path=csv.with_name('snippets.jsonl'), run_id='rex2'))
     assert tuple(twin.execute('SELECT count(*), sum(effective_to IS NOT NULL) FROM facts').fetchone()) == tuple(n_before)
 
+def test_reextract_backfilled_rapid_becomes_fact_and_q1_yes(env):
+    from hanset_active.reextract_fields import reextract_fields
+    a, twin, run, _, csv, _ = env
+    url = 'https://sauna-alpha.example/info'
+    a.venue('alpha::', 'Sauna Alpha', url)
+    a.doc(url, '2026-10-01T09:00:00+09:00', [('bath_composition', ['냉탕'], 'fact', '급냉탕 5℃')], 'alpha::')
+    reextract_fields(a.db, apply=True)  # backfill the rapid_cold_plunge observation from the stored quote
+    assert run()[1] == 'ok'
+    bid = branch_id(twin, 'Sauna Alpha')
+    rows = open_facts(twin, bid, 'facility', 'rapid_cold_plunge', 'exists')
+    assert [json.loads(r['value_json']) for r in rows] == [True]
+    ans = {x['name']: x for x in q_rapid_cold_foreigner_day_pass(twin, date(2026, 10, 28))}
+    assert ans['Sauna Alpha']['criteria']['rapid_cold_plunge'] == 'yes'
+
+
 def test_reextract_closes_removed_values_as_evidence_removed(env, monkeypatch):
     a, twin, run, load, csv, _ = env
     load([csv_line('Tattoo Demo Spa', notes='Tattoos allowed but price not listed.')])

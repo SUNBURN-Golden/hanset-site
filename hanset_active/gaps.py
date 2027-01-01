@@ -13,7 +13,7 @@ from .venues import review
 from .extract.validation import eligible_fact, with_aliases
 
 KEY_FIELDS = ('hours', 'price_day_pass', 'sauna_temp_c', 'cold_bath_temp_c',
-              'tattoo_policy', 'foreigner_policy')
+              'rapid_cold_plunge', 'tattoo_policy', 'foreigner_policy')
 COUNTED_GAP_STATES = frozenset({'open', 'conflict', 'not_extracted', 'inaccessible', 'absent_in_source'})
 NEED_REASONS = frozenset({'gap_' + state for state in COUNTED_GAP_STATES} | {
     'gap_unknown', 'missing_fact', 'evidence_conflict', 'evidence_invalid',

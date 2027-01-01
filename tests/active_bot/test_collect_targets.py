@@ -420,7 +420,7 @@ def test_derivation_orders_by_projected_gap_count_and_preserves_manual_urls(env)
     more = eligible(db, 2, website='https://venue2.example/hours')
     result = assembly(env)
     assert [t['venue_id'] for t in result['targets']] == [more['venue_id'], less['venue_id']]
-    assert [r['gap_count'] for r in result['snapshot'][0]] == [6, 5]
+    assert [r['gap_count'] for r in result['snapshot'][0]] == [7, 6]
     extra = {**less, 'urls': ['https://manual.example/sauna'], 'domains': {'manual.example'}}
     save_targets(settings.data_dir / 'web_targets.json', [less, extra])
     merged = next(t for t in assembly(env)['targets'] if t['venue_id'] == less['venue_id'])

@@ -27,7 +27,7 @@ def labels(text, *, source_type='third_party', content_type='', **kwargs):
         if item not in out: out.append(item)
     return out
 
-def store_observation(db, venue_key, evidence, *, source_url, source_type, raw_id=None, extraction_id=None, clock=None, own_domain=None):
+def store_observation(db, venue_key, evidence, *, source_url, source_type, raw_id=None, extraction_id=None, clock=None, own_domain=None, observed_at=None):
     from .source_revocations import denied
     from .collect.config import official_site
     from .discover.listings import excluded
@@ -44,7 +44,7 @@ def store_observation(db, venue_key, evidence, *, source_url, source_type, raw_i
     vh=deterministic_id(value); oid=deterministic_id(venue_key,evidence['field'],vh,raw_id or source_url)
     status=claim_status(source_type,ambiguous=evidence.get('ambiguous',False),ocr_confidence=evidence.get('ocr_confidence'))
     with db:
-        inserted = db.execute('INSERT OR IGNORE INTO observations(obs_id,venue_key,field,value_json,value_text,value_hash,unit,label_status,source_url,source_type,quote,locator,raw_id,extraction_id,extractor_version,rule_id,observed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (oid,venue_key,evidence['field'],value,value,vh,evidence.get('unit'),status,source_url,source_type,strip_pii(evidence['quote'])[:240],json.dumps(evidence['locator']),raw_id,extraction_id,evidence.get('extractor_version',VERSION),evidence['rule_id'],kst_now(clock).isoformat()))
+        inserted = db.execute('INSERT OR IGNORE INTO observations(obs_id,venue_key,field,value_json,value_text,value_hash,unit,label_status,source_url,source_type,quote,locator,raw_id,extraction_id,extractor_version,rule_id,observed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (oid,venue_key,evidence['field'],value,value,vh,evidence.get('unit'),status,source_url,source_type,strip_pii(evidence['quote'])[:240],json.dumps(evidence['locator']),raw_id,extraction_id,evidence.get('extractor_version',VERSION),evidence['rule_id'],observed_at or kst_now(clock).isoformat()))
     if not inserted.rowcount:
         return oid
     from .collect.source_metrics import count

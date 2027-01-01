@@ -26,7 +26,8 @@ def test_steam(token):
 def test_rapid(name):
     assert values(name + ' available', 'rapid_cold_plunge') == [True]
     assert values(name + ' not available', 'rapid_cold_plunge') == [False]
-    assert values(name + ' 5°C', 'rapid_cold_plunge') == []
+    assert values(name + ' 5°C', 'rapid_cold_plunge') == [True]
+    assert values(name + ' 5°C', 'cold_bath_temp_c') == [5.0]
     assert values('Spa features ' + name, 'rapid_cold_plunge') == [True]
     assert values('Spa equipped with ' + name, 'rapid_cold_plunge') == [True]
     assert values('Spa not equipped with ' + name, 'rapid_cold_plunge') == [False]
