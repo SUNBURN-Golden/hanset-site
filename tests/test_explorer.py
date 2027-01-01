@@ -445,10 +445,10 @@ class Explorer(unittest.TestCase):
                 ('hotel-saunas-korea-non-guests', hotels, ('Open to visitors?',)),
                 ('crossfit-hyrox-drop-in-korea', boxes, ('Drop-in', 'English'))):
             page = self.site.pages[f'/guides/{slug}/']
-            tables = re.findall(r'<table class="facts">(.*?)</table>(<p class="muted">.*?</p>)?', page, re.S)
+            tables = re.findall(r'<table class="facts"[^>]*>(.*?)</table>', page, re.S)
             self.assertEqual(len(tables), len(headers))
             candidates = {f'/finder/{v["slug"]}/' for v in inventory}
-            for (table, note), header in zip(tables, headers):
+            for table, header in zip(tables, headers):
                 with self.subTest(guide=slug, column=header):
                     self.assertIn(f'<th>{header}</th>', table)
                     rows = re.findall(r'<tr>.*?</tr>', table.split('<tbody>', 1)[1], re.S)
@@ -459,13 +459,14 @@ class Explorer(unittest.TestCase):
                     for entry in rows:
                         self.assertIn('Checked ', entry)
                         self.assertRegex(entry, r'<a href="https?://[^"]+"[^>]*>Official source · ')
-                    pending = len(candidates) - len(rows)
-                    if pending:
-                        noun = 'venue' if pending == 1 else 'venues'
-                        self.assertIn(f'{pending} {noun} pending official confirmation (확인 중)', note)
-                        self.assertIn('<a href="/finder/">Finder</a>', note)
-                    else:
-                        self.assertEqual(note, '')
+            # The answer guide carries exactly one denominator section: C + U + P == D.
+            sec = re.search(
+                r'<section class="guide-table" data-denominator="(\d+)" data-confirmed="(\d+)" '
+                r'data-unconfirmed="(\d+)" data-pending="(\d+)">', page)
+            self.assertIsNotNone(sec, slug)
+            d, c, u, p = map(int, sec.groups())
+            self.assertEqual(d, len(inventory))
+            self.assertEqual(c + u + p, d)
 
     def test_cards_use_three_groups_and_details_keep_actions_and_safety(self):
         for v in self.venues:

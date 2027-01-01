@@ -37,6 +37,15 @@ LABELS = {
     "Yes": "있음",
     "No": "없음",
     "Open": "가능",
+    "Explicitly allowed": "명시적 허용",
+    "Must be covered": "가림 조건",
+    "May be restricted": "제한 가능",
+    "Prohibited": "금지",
+    "Venue": "업장",
+    "Check date": "확인일",
+    "Sauna finder": "사우나 찾기",
+    "Box finder": "박스 찾기",
+    "Related guides & filters": "관련 가이드 · 필터",
     "Save": "저장",
     "Saved": "저장됨",
     "Preview": "미리보기",
@@ -449,10 +458,10 @@ PAGES = {
 }
 
 GUIDES = [
-    ("tattoo-friendly-saunas-korea", "한국 사우나와 문신", "한국 호텔 사우나와 스파 공식 페이지가 문신에 대해 말하는 내용이에요. 확인일, 출처와 함께 적었어요."),
-    ("hotel-saunas-korea-non-guests", "한국 호텔 사우나, 비투숙객도 들어갈 수 있나요?", "객실 없이 방문객이 이용할 수 있는 한국 호텔 사우나를 공식 페이지 기준으로 모았어요."),
-    ("crossfit-hyrox-drop-in-korea", "한국 크로스핏 · HYROX 드롭인", "공식 페이지에 드롭인이나 영어 안내가 있는 한국 크로스핏·HYROX 박스예요."),
-    ("closed-days-korea", "휴무일: 한국 사우나와 짐", "확인된 한국 사우나, 스파, 크로스핏 박스 휴무일이에요. 출처와 확인일을 함께 적었어요."),
+    ("tattoo-friendly-saunas-korea", "문신이 있으면 한국 사우나에 들어갈 수 있나요?", "한국 호텔 사우나와 스파 공식 페이지가 문신에 대해 말하는 내용이에요. 확인일, 출처와 함께 적었어요."),
+    ("hotel-saunas-korea-non-guests", "객실이 없어도 한국 호텔 사우나에 들어갈 수 있나요?", "객실 없이 방문객이 이용할 수 있는 한국 호텔 사우나를 공식 페이지 기준으로 모았어요."),
+    ("crossfit-hyrox-drop-in-korea", "한국 크로스핏·HYROX 드롭인, 가격과 예약 규칙", "공식 페이지에 드롭인이나 영어 안내가 있는 한국 크로스핏·HYROX 박스예요."),
+    ("closed-days-korea", "오늘 쉬는 한국 사우나와 짐은 어디인가요?", "확인된 한국 사우나, 스파, 크로스핏 박스 휴무일이에요. 출처와 확인일을 함께 적었어요."),
 ]
 
 ARTICLE = {

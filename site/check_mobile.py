@@ -119,9 +119,9 @@ def inspect_guides(page, width, errors, prefix):
                 const bounds = table.getBoundingClientRect();
                 if (bounds.left < 0 || bounds.right > innerWidth || !table.tHead) return false;
                 const headers = [...table.tHead.rows[0].cells].map(cell => cell.getBoundingClientRect());
-                return headers.length === 3 && [...table.rows].every(row => {
+                return headers.length === 4 && [...table.rows].every(row => {
                     const cells = [...row.cells];
-                    return cells.length === 3 && cells.every((cell, i) => {
+                    return cells.length === 4 && cells.every((cell, i) => {
                         const box = cell.getBoundingClientRect();
                         if (!box.width || !box.height || !fits(box, bounds)) return false;
                         const range = document.createRange();

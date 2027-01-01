@@ -119,6 +119,62 @@ def schema_valid(page, route, urls):
         return False
 
 
+_GUIDE_ROUTE = re.compile(r'^/(?:ko/)?guides/[a-z0-9-]+/$')
+_DETAIL_ROUTE = re.compile(r'^/(?:ko/)?finder/[a-z0-9-]+/$')
+
+
+def _guide_link_errors(href, route, routes, lang):
+    errors = Counter()
+    if href.startswith(('http://', 'https://', 'mailto:', '#')):
+        return errors
+    path = href.split('#', 1)[0].split('?', 1)[0] or '/'
+    if path.startswith('/assets/') or path == '/favicon.svg' or not path.startswith('/'):
+        return errors
+    target = path if path.endswith('/') else path + '/'
+    if target == route:
+        errors['guide_self_link'] += 1
+    if target not in routes:
+        errors['guide_broken_link'] += 1
+    if lang == 'ko':
+        if not (target == '/ko/' or target.startswith('/ko/')):
+            errors['guide_lang'] += 1
+    elif target.startswith('/ko/'):
+        errors['guide_lang'] += 1
+    return errors
+
+
+def guide_release_check(dist, routes, files):
+    """Guide-specific release gate: one denominator section per page with C+U+P==D,
+    content links that resolve, never self-link and stay on the page's language."""
+    errors = Counter()
+    for route in sorted(r for r in routes if _GUIDE_ROUTE.fullmatch(r)):
+        markup = (dist / routes[route]).read_text(encoding='utf-8')
+        lang, _ = route_lang(route)
+        sections = re.findall(
+            r'<section class="guide-table" data-denominator="(\d+)" data-confirmed="(\d+)" '
+            r'data-unconfirmed="(\d+)" data-pending="(\d+)">', markup)
+        if len(sections) != 1:
+            errors['guide_denominator'] += 1
+        else:
+            d, c, u, p = (int(x) for x in sections[0])
+            if c + u + p != d:
+                errors['guide_denominator'] += 1
+        main = re.search(r'<main\b[^>]*>(.*?)</main>', markup, re.S)
+        if main:
+            for href in re.findall(r'href="([^"]+)"', main[1]):
+                errors.update(_guide_link_errors(href, route, routes, lang))
+    for route, name in routes.items():
+        if not _DETAIL_ROUTE.fullmatch(route):
+            continue
+        markup = (dist / name).read_text(encoding='utf-8')
+        lang, _ = route_lang(route)
+        block = re.search(r'<section class="related-guides">(.*?)</section>', markup, re.S)
+        if block:
+            for href in re.findall(r'href="([^"]+)"', block[1]):
+                errors.update(_guide_link_errors(href, route, routes, lang))
+    return errors
+
+
 def release_report(dist):
     errors = Counter()
     result = {'pages': 0, 'errors': errors}
@@ -178,6 +234,7 @@ def release_report(dist):
                 errors['open_graph'] += 1
             if not schema_valid(page, route, urls):
                 errors['json_ld'] += 1
+        errors.update(guide_release_check(dist, routes, files))
         for _, rule in site.leak_check(dist):
             errors[rule] += 1
     except (OSError, ValueError, manifest.GateError, ElementTree.ParseError):

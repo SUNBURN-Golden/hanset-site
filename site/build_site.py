@@ -197,83 +197,318 @@ def fchk(v, today, *, pending=None):
     return f'<h2>{heading}</h2><table class="facts"><tbody>{"".join(rows)}</tbody></table>'
 
 GUIDES = [  # (slug, title, description); page bodies are built in guides()
-    ("tattoo-friendly-saunas-korea", "Tattoos and saunas in Korea", "What official pages of Korean hotel saunas and spas say about tattoos. Verified, dated, sourced."),
-    ("hotel-saunas-korea-non-guests", "Hotel saunas in Korea: can non-guests get in?", "Which Korean hotel saunas are open to visitors without a room, per their official pages."),
-    ("crossfit-hyrox-drop-in-korea", "CrossFit & HYROX drop-in in Korea", "CrossFit and HYROX boxes in Korea that list drop-ins or English support on their official pages."),
-    ("closed-days-korea", "Closed days: saunas and gyms in Korea", "Confirmed closed days for Korean saunas, spas and CrossFit boxes. Each with its source and check date.")]
+    ("tattoo-friendly-saunas-korea", "Are tattoos allowed in Korean saunas?", "What official pages of Korean hotel saunas and spas say about tattoos. Verified, dated, sourced."),
+    ("hotel-saunas-korea-non-guests", "Can you enter a Korean hotel sauna without a room?", "Which Korean hotel saunas are open to visitors without a room, per their official pages."),
+    ("crossfit-hyrox-drop-in-korea", "CrossFit & HYROX drop-in in Korea: prices and booking rules", "CrossFit and HYROX boxes in Korea that list drop-ins or English support on their official pages."),
+    ("closed-days-korea", "Which Korean saunas and gyms are closed today?", "Confirmed closed days for Korean saunas, spas and CrossFit boxes. Each with its source and check date.")]
+
+
+_TATTOO_BAN = re.compile(r"no entry with tattoos|not admitted with tattoos|tattoos (?:are )?(?:prohibited|not allowed|banned)", re.I)
+_TATTOO_COVER = re.compile(r"must be covered|permitted only when covered|only when covered|covered with a (?:patch|rash guard)", re.I)
+_TATTOO_MAY = re.compile(r"may (?:limit|restrict)|may be restricted|at the (?:venue|staff)[’']s discretion", re.I)
+_TATTOO_ALLOW = re.compile(r"tattoos (?:are )?(?:allowed|permitted|welcome)|no restrictions? on tattoos|entry (?:allowed|permitted) regardless of tattoos", re.I)
+
+
+def tattoo_bucket(value):
+    """Five-way tattoo classification. Explicit positive wording only becomes 'allow';
+    absence of a ban, 'no … ban stated', private-room wording and unknowns fail closed."""
+    v = (value or "").strip()
+    if not v or not _is_confirmed(v):
+        return "unconfirmed"  # defensive; the guide gate keeps these pending
+    if _TATTOO_BAN.search(v):
+        return "ban"
+    if _TATTOO_COVER.search(v):
+        return "cover"
+    if _TATTOO_MAY.search(v):
+        return "may"
+    if _TATTOO_ALLOW.search(v):
+        return "allow"
+    return "unconfirmed"
+
+
+def access_bucket(value):
+    return {"yes": "open", "conditional": "conditional", "no": "restricted"}.get(_access_polarity(value), "unconfirmed")
+
+
+def bucket_label(bucket):
+    return {"allow": shown("Explicitly allowed"), "cover": shown("Must be covered"),
+            "may": shown("May be restricted"), "ban": shown("Prohibited"),
+            "open": shown("Open to visitors"), "conditional": shown("Conditional"),
+            "restricted": shown("Guests only"), "unconfirmed": shown("Unconfirmed")}.get(bucket, "")
+
+
+def fact_provenance_parts(v, value, today):
+    """Split a confirmed fact's provenance into its (check-date, source) cells."""
+    checked_text, checked = fact_check_date(v, value)
+    checked_word = "확인" if LC.is_ko() else "Checked"
+    source = f'<a href="{E(v["source"])}" rel="noopener noreferrer">{E(source_caption(shown("Official source"), v["source"]))}</a>'
+    fresh = freshness(checked, today)
+    return f'{checked_word} {E(checked_text)}' + (f' {fresh}' if fresh else ''), source
+
+
+def closure_provenance_parts(c, today):
+    """Split a closure record's provenance into its (check-date, source) cells."""
+    raw = c.get("checked") or ""
+    checked = parse_evidence_date(raw)
+    checked_text = dot(checked) if checked else f'{raw} (date not confirmed)'.strip()
+    checked_word = "확인" if LC.is_ko() else "Checked"
+    source = KO.label(c["source"]) if LC.is_ko() else c["source"]
+    fresh = freshness(checked, today)
+    return (f'{checked_word} {E(checked_text)}' + (f' {fresh}' if fresh else ''),
+            f'<a href="{E(c["url"])}" rel="noopener noreferrer">{E(source_caption(source, c["url"]))}</a>')
+
+
+def _answer_guide_rows(vs, key, classify, today):
+    """Render one answer guide's rows, partitioning venues into confirmed/unconfirmed/pending."""
+    rows, counts, pending = [], {}, 0
+    for v in vs:
+        value = (FOREIGNER.get(v["slug"], {}).get(key) or "").strip()
+        if not _is_confirmed(value) or value.lower().rstrip(".") in ("unknown", "n/a"):
+            pending += 1
+            continue
+        parts = venue_field_parts(v, key, value, today, visitor=True, guide=True)
+        if not parts:
+            pending += 1
+            continue
+        bucket = classify(value)
+        counts[bucket] = counts.get(bucket, 0) + 1
+        for text, _ in parts:
+            checked_cell, source_cell = fact_provenance_parts(v, text, today)
+            shown_value = KO.foreigner(text) if LC.is_ko() else text
+            badge_html = badge(bucket_label(bucket)) if bucket != "unconfirmed" else badge(bucket_label("unconfirmed"), "badge-part")
+            rows.append(f'<tr><th><a href="{U("/finder/" + v["slug"] + "/")}">{E(v["title"])}</a><br>'
+                        f'<span class="muted">{E(v["city_ko"])}</span></th>'
+                        f'<td>{badge_html} {E(shown_value)}</td><td>{checked_cell}</td><td>{source_cell}</td></tr>')
+    d = len(vs)
+    u = counts.get("unconfirmed", 0)
+    c = d - pending - u
+    return rows, counts, d, c, u, pending
+
+
+def _plain_guide_rows(vs, key, today):
+    """Rows for a secondary, non-denominator guide table (no badge, no partition)."""
+    rows, pending = [], 0
+    for v in vs:
+        value = (FOREIGNER.get(v["slug"], {}).get(key) or "").strip()
+        if not _is_confirmed(value) or value.lower().rstrip(".") in ("unknown", "n/a"):
+            pending += 1
+            continue
+        parts = venue_field_parts(v, key, value, today, visitor=True, guide=True)
+        if not parts:
+            pending += 1
+            continue
+        for text, _ in parts:
+            checked_cell, source_cell = fact_provenance_parts(v, text, today)
+            shown_value = KO.foreigner(text) if LC.is_ko() else text
+            rows.append(f'<tr><th><a href="{U("/finder/" + v["slug"] + "/")}">{E(v["title"])}</a><br>'
+                        f'<span class="muted">{E(v["city_ko"])}</span></th>'
+                        f'<td>{E(shown_value)}</td><td>{checked_cell}</td><td>{source_cell}</td></tr>')
+    return "".join(rows), pending
+
+
+def _guide_headers(head):
+    return (("업장", head, "확인일", "공식 근거") if LC.is_ko() else ("Venue", head, "Check date", "Official source"))
+
+
+def _guide_section(d, c, u, p, head, rows, summary):
+    h = _guide_headers(head)
+    return (f'<section class="guide-table" data-denominator="{d}" data-confirmed="{c}" data-unconfirmed="{u}" data-pending="{p}">'
+            f'<p class="muted guide-summary">{summary}</p>'
+            f'<table class="facts"><thead><tr><th>{h[0]}</th><th>{h[1]}</th><th>{h[2]}</th><th>{h[3]}</th></tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table></section>')
+
+
+def _plain_guide_table(head, rows, pending):
+    h = _guide_headers(head)
+    return (f'<table class="facts" data-pending="{pending}"><thead><tr><th>{h[0]}</th><th>{h[1]}</th><th>{h[2]}</th><th>{h[3]}</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table>')
+
+
+def _join_clauses(clauses):
+    return " ".join(c for c in clauses if c)
+
+
+def _plural(n, singular, plural):
+    return singular if n == 1 else plural
+
+
+def guide_title(slug):
+    table = KO.GUIDES if LC.is_ko() else GUIDES
+    for s, t, _ in table:
+        if s == slug:
+            return t
+    return slug
+
+
+def detail_related_guides(v):
+    """Related visitor guides + finder filters for a venue detail page (never self)."""
+    items = []
+    if v["kind_key"] == "box":
+        items.append((U("/guides/crossfit-hyrox-drop-in-korea/"), guide_title("crossfit-hyrox-drop-in-korea")))
+        items.append((U("/finder/?type=box"), shown("Box finder")))
+    elif v.get("sub") == "hotel":
+        items.append((U("/guides/hotel-saunas-korea-non-guests/"), guide_title("hotel-saunas-korea-non-guests")))
+        items.append((U("/guides/tattoo-friendly-saunas-korea/"), guide_title("tattoo-friendly-saunas-korea")))
+        items.append((U("/finder/?type=sauna"), shown("Sauna finder")))
+    else:
+        items.append((U("/guides/tattoo-friendly-saunas-korea/"), guide_title("tattoo-friendly-saunas-korea")))
+        items.append((U("/guides/closed-days-korea/"), guide_title("closed-days-korea")))
+        items.append((U("/finder/?type=sauna"), shown("Sauna finder")))
+    return (f'<section class="related-guides"><h2>{shown("Related guides & filters")}</h2><p>'
+            + " · ".join(f'<a href="{href}">{E(label)}</a>' for href, label in items) + "</p></section>")
+
 
 def guides(site, venues, today):
     sau = [v for v in venues if v["kind_key"] == "sauna"]
     hotels = [v for v in sau if v.get("sub") == "hotel"]
     box = [v for v in venues if v["kind_key"] == "box"]
-    def tbl(vs, key, head):
-        rows = []
-        for v in vs:
-            value = FOREIGNER.get(v["slug"], {}).get(key) or ""
-            if not _is_confirmed(value) or value.strip().lower().rstrip(".") in ("unknown", "n/a"):
-                continue
-            parts = venue_field_parts(v, key, value, today, visitor=True, guide=True)
-            if not parts:
-                continue
-            shown_parts = [(KO.foreigner(text) if LC.is_ko() else text, note) for text, note in parts]
-            rows.append(f'<tr><th><a href="{U("/finder/" + v["slug"] + "/")}">{E(v["title"])}</a><br>'
-                        f'<span class="muted">{E(v["city_ko"])}</span></th>'
-                        f'<td>{E(" · ".join(text for text, _ in shown_parts))}</td>'
-                        f'<td>{" · ".join(note for _, note in shown_parts if note)}</td></tr>')
-        pending = len(vs) - len(rows)
-        pending_note = ""
-        if pending:
-            if LC.is_ko():
-                pending_note = (f'<p class="muted">{pending}곳은 공식 확인 중이에요. '
-                                f'자세한 내용은 <a href="{U("/finder/")}">찾기</a>에서 볼 수 있어요.</p>')
-            else:
-                noun = "venue" if pending == 1 else "venues"
-                pending_note = (f'<p class="muted">{pending} {noun} pending official confirmation (확인 중). '
-                                'See the <a href="/finder/">Finder</a> for full details.</p>')
-        heads = (("업장", head, "확인 · 출처") if LC.is_ko() else ("Venue", head, "Checked · Source"))
-        return (f'<table class="facts"><thead><tr><th>{heads[0]}</th><th>{heads[1]}</th><th>{heads[2]}</th></tr></thead>'
-                f'<tbody>{"".join(rows)}</tbody></table>{pending_note}')
-    note = ('<p class="muted">공식 페이지만 사용해요. 각 줄에 확인일과 출처 링크가 있어요.</p>' if LC.is_ko()
-            else '<p class="muted">Official pages only. Each row includes the check date and a link to the source.</p>')
-    safety = f'<p class="safety">{safety_text()}</p>'
-    if LC.is_ko():
-        bodies = {"tattoo-friendly-saunas-korea": "<h1>문신이 있다면 먼저 읽어 주세요.</h1><p class=\"lead\">일부 한국 사우나는 문신이 있으면 입장을 제한해요. 공식 페이지에 적힌 내용만 그대로 모았어요.</p>" + note + tbl(sau, "tattoo", "문신 규정") + safety,
-                  "hotel-saunas-korea-non-guests": "<h1>객실이 없어도 열리는 문이 있어요.</h1><p class=\"lead\">한국 호텔 사우나의 비투숙객 입장 조건을 공식 페이지에서 확인해 정리했어요. 드롭인은 박스만, 사우나는 비투숙객 입장 조건으로 따로 안내해요.</p>" + note + tbl(hotels, "dropin", "방문객 이용") + safety,
-                  "crossfit-hyrox-drop-in-korea": "<h1>여행 중에도 운동을 이어 가요.</h1><p class=\"lead\">한국의 크로스핏·HYROX 박스예요. 드롭인은 박스만, 사우나는 비투숙객 입장 조건으로 따로 안내해요. 드롭인과 영어 안내는 공식 페이지만 기준으로 해요.</p>" + note + tbl(box, "dropin", "드롭인") + "<h2>영어 안내</h2>" + tbl(box, "english", "영어")}
-    else:
-        bodies = {"tattoo-friendly-saunas-korea": "<h1>Tattoos? Read this first.</h1><p class=\"lead\">Some Korean saunas limit entry with tattoos. Here’s exactly what each official page says. Nothing more.</p>" + note + tbl(sau, "tattoo", "Tattoo rule") + safety,
-                  "hotel-saunas-korea-non-guests": "<h1>No room? Some doors still open.</h1><p class=\"lead\">Hotel saunas in Korea. Here’s what their official pages say about access without a room booking. Sauna access is listed as a non-guest entry condition; drop-in covers boxes separately.</p>" + note + tbl(hotels, "dropin", "Open to visitors?") + safety,
-                  "crossfit-hyrox-drop-in-korea": "<h1>Traveling? Keep training.</h1><p class=\"lead\">CrossFit and HYROX boxes in Korea. Drop-in covers CrossFit/HYROX boxes; sauna access is listed separately as a non-guest entry condition. Drop-in and English support, from official pages only.</p>" + note + tbl(box, "dropin", "Drop-in") + "<h2>English support</h2>" + tbl(box, "english", "English")}
     by_slug = {v["slug"]: v for v in venues}
-    crow = "".join(f'<tr><th><a href="{U("/finder/" + k + "/")}">{E(by_slug[k]["title"])}</a><br><span class="muted">{E(by_slug[k]["city_ko"])}</span></th><td>{E(KO.closed(c["closed"]) if LC.is_ko() else c["closed"])}</td>'
-                   f'<td>{closure_provenance(c, today)}</td></tr>'
-                   for k, c in sorted(((k, c) for k, c in active_closed(today).items()
-                                       if k in by_slug and venue_closure_applies(by_slug[k], c)),
-                                      key=lambda kc: (by_slug[kc[0]]["city_key"] != "seoul", by_slug[kc[0]]["city_key"], by_slug[kc[0]]["title"])))
+    safety = f'<p class="safety">{safety_text()}</p>'
+    finder_href = U("/finder/")
+
+    def finder_summary(c, u, p):
+        if LC.is_ko():
+            return (f'{c}곳 확인 · {u}곳 미확인 · {p}곳 공식 확인 중. '
+                    f'모든 업장은 <a href="{finder_href}">찾기</a>에서 볼 수 있어요.')
+        return (f'{c} confirmed · {u} unconfirmed · {p} pending official confirmation. '
+                f'Every venue is in the <a href="{finder_href}">Finder</a>.')
+
+    def tattoo_lead(d, c, u, p, counts):
+        if not d:
+            return "이 분류에는 아직 등록된 업장이 없어요." if LC.is_ko() else "No venues in this category are listed yet."
+        ban, cover, may, allow = (counts.get(k, 0) for k in ("ban", "cover", "may", "allow"))
+        if LC.is_ko():
+            allow_ko = (f'{allow}곳은 문신을 명시적으로 허용해요.' if allow else '문신을 명시적으로 허용한다고 밝힌 곳은 없어요.')
+            return _join_clauses([
+                f'한국 사우나 {d}곳을 모았어요.',
+                f'{ban}곳은 문신을 금지해요.' if ban else "",
+                f'{cover}곳은 큰 문신을 가려야 해요.' if cover else "",
+                f'{may}곳은 입장을 제한할 수 있어요.' if may else "",
+                allow_ko,
+                f'{u}곳은 공식 페이지에 명확한 문신 규정이 없어요.' if u else "",
+                f'{p}곳은 공식 확인 중이에요.' if p else "",
+            ])
+        return _join_clauses([
+            f'We list {d} Korean saunas.',
+            f'{ban} {_plural(ban, "prohibits", "prohibit")} tattoos.' if ban else "",
+            f'{cover} {_plural(cover, "requires", "require")} larger tattoos to be covered.' if cover else "",
+            f'{may} may restrict entry.' if may else "",
+            (f'{allow} explicitly {_plural(allow, "allows", "allow")} tattoos.' if allow else "None explicitly allow tattoos."),
+            f'{u} {_plural(u, "has", "have")} official pages that don’t state a clear tattoo rule.' if u else "",
+            f'{p} {_plural(p, "is", "are")} pending official confirmation.' if p else "",
+        ])
+
+    def access_lead(d, c, u, p, counts, kind):
+        if not d:
+            return "이 분류에는 아직 등록된 업장이 없어요." if LC.is_ko() else "No venues in this category are listed yet."
+        open_, cond, restricted = (counts.get(k, 0) for k in ("open", "conditional", "restricted"))
+        if kind == "hotel":
+            intro_ko, intro_en = "한국 호텔 사우나예요. 호텔 사우나 {d}곳을 모았어요.", "Hotel saunas in Korea. We list {d} hotel saunas."
+            open_ko, open_en, open_verb = "객실 없이도 이용할 수 있어요", "open to visitors without a room", ("is", "are")
+            cond_ko, cond_en, cond_verb = "사전 예약이나 신청이 필요해요", "advance booking or a request", ("requires", "require")
+            rest_ko, rest_en, rest_verb = "투숙객·회원만 이용할 수 있어요", "guests/members only", ("is", "are")
+        else:
+            intro_ko, intro_en = "한국의 크로스핏·HYROX 박스 {d}곳을 모았어요.", "We list {d} CrossFit and HYROX boxes."
+            open_ko, open_en, open_verb = "드롭인 요금이나 워크인을 안내해요", "a drop-in rate or walk-in", ("lists", "list")
+            cond_ko, cond_en, cond_verb = "예약이나 신청서가 필요해요", "booking or a request form", ("requires", "require")
+            rest_ko, rest_en, rest_verb = "회원·수업만 이용할 수 있어요", "members/class only", ("is", "are")
+        if LC.is_ko():
+            return _join_clauses([
+                intro_ko.format(d=d),
+                f'{open_}곳은 {open_ko}.' if open_ else "",
+                f'{cond}곳은 {cond_ko}.' if cond else "",
+                f'{restricted}곳은 {rest_ko}.' if restricted else "",
+                f'{u}곳은 규정이 명확하지 않아요.' if u else "",
+                f'{p}곳은 공식 확인 중이에요.' if p else "",
+            ])
+        return _join_clauses([
+            intro_en.format(d=d),
+            f'{open_} {_plural(open_, *open_verb)} {open_en}.' if open_ else "",
+            f'{cond} {_plural(cond, *cond_verb)} {cond_en}.' if cond else "",
+            f'{restricted} {_plural(restricted, *rest_verb)} {rest_en}.' if restricted else "",
+            f'{u} {_plural(u, "doesn’t", "don’t")} state a clear rule.' if u else "",
+            f'{p} {_plural(p, "is", "are")} pending official confirmation.' if p else "",
+        ])
+
+    # Tattoo guide
+    t_rows, t_counts, t_d, t_c, t_u, t_p = _answer_guide_rows(sau, "tattoo", tattoo_bucket, today)
+    # Non-guest guide
+    n_rows, n_counts, n_d, n_c, n_u, n_p = _answer_guide_rows(hotels, "dropin", access_bucket, today)
+    # Drop-in guide
+    d_rows, d_counts, d_d, d_c, d_u, d_p = _answer_guide_rows(box, "dropin", access_bucket, today)
+    en_rows, en_pending = _plain_guide_rows(box, "english", today)
+
+    # Closed-days guide (denominator = the Finder universe; no bucket column)
+    active = sorted(((k, c) for k, c in active_closed(today).items()
+                     if k in by_slug and venue_closure_applies(by_slug[k], c)),
+                    key=lambda kc: (by_slug[kc[0]]["city_key"] != "seoul", by_slug[kc[0]]["city_key"], by_slug[kc[0]]["title"]))
+    def closed_row(k, c):
+        checked_cell, source_cell = closure_provenance_parts(c, today)
+        return (f'<tr><th><a href="{U("/finder/" + k + "/")}">{E(by_slug[k]["title"])}</a><br><span class="muted">{E(by_slug[k]["city_ko"])}</span></th>'
+                f'<td>{E(KO.closed(c["closed"]) if LC.is_ko() else c["closed"])}</td>'
+                f'<td>{checked_cell}</td><td>{source_cell}</td></tr>')
+    crow = "".join(closed_row(k, c) for k, c in active)
+    cl_d = len(venues)
+    cl_c = len(active)
+    cl_p = cl_d - cl_c
+
     if LC.is_ko():
-        bodies["closed-days-korea"] = ('<h1>오늘 쉬나요? 먼저 확인해 주세요.</h1><p class="lead">어떤 사우나와 짐은 한 달에 하루 쉬고, 어떤 곳은 매주 쉬어요. 확인된 곳만 모았어요.</p>'
-            + closed_month_block(today, by_slug)
-            + '<p class="muted">확인된 곳만 출처와 확인일과 함께 실어요. 목록에 없다면 가기 전에 확인해 주세요. 공휴일에는 운영이 바뀔 수 있어요.</p>'
-            f'<table class="facts"><thead><tr><th>업장</th><th>휴무일</th><th>확인 · 출처</th></tr></thead><tbody>{crow}</tbody></table>'
-            f'<p class="muted">찾기 목록의 다른 업장은 휴무일이 확인되기 전까지 “{KO.CLOSED_CHECK}”로 보여요.</p>')
+        tattoo_body = (f'<h1>{E(guide_title("tattoo-friendly-saunas-korea"))}</h1>'
+                       f'<p class="lead">{tattoo_lead(t_d, t_c, t_u, t_p, t_counts)}</p>'
+                       + _guide_section(t_d, t_c, t_u, t_p, "문신 규정", t_rows, finder_summary(t_c, t_u, t_p)) + safety)
+        hotel_body = (f'<h1>{E(guide_title("hotel-saunas-korea-non-guests"))}</h1>'
+                      f'<p class="lead">{access_lead(n_d, n_c, n_u, n_p, n_counts, "hotel")}</p>'
+                      + _guide_section(n_d, n_c, n_u, n_p, "방문객 이용", n_rows, finder_summary(n_c, n_u, n_p)) + safety)
+        dropin_body = (f'<h1>{E(guide_title("crossfit-hyrox-drop-in-korea"))}</h1>'
+                       f'<p class="lead">{access_lead(d_d, d_c, d_u, d_p, d_counts, "box")}</p>'
+                       + _guide_section(d_d, d_c, d_u, d_p, "드롭인", d_rows, finder_summary(d_c, d_u, d_p))
+                       + "<h2>영어 안내</h2>" + _plain_guide_table("영어", en_rows, en_pending))
+        closed_lead = (f'추적 중인 사우나와 짐 {cl_d}곳 중 {cl_c}곳은 공식 페이지에서 휴무일이 확인됐어요. '
+                       f'나머지 {cl_p}곳은 휴무일이 확인되기 전까지 “{KO.CLOSED_CHECK}”로 보여요.')
+        closed_body = (f'<h1>{E(guide_title("closed-days-korea"))}</h1><p class="lead">{closed_lead}</p>'
+                       + closed_month_block(today, by_slug)
+                       + '<p class="muted">확인된 곳만 출처와 확인일과 함께 실어요. 목록에 없다면 가기 전에 확인해 주세요. 공휴일에는 운영이 바뀔 수 있어요.</p>'
+                       + _guide_section(cl_d, cl_c, 0, cl_p, "휴무일", crow, f'{cl_c}곳 확인 · {cl_p}곳 공식 확인 중. 모든 업장은 <a href="{finder_href}">찾기</a>에서 볼 수 있어요.'))
+        bodies = {"tattoo-friendly-saunas-korea": tattoo_body,
+                  "hotel-saunas-korea-non-guests": hotel_body,
+                  "crossfit-hyrox-drop-in-korea": dropin_body,
+                  "closed-days-korea": closed_body}
         G = [(s, t, d, bodies[s]) for s, t, d in KO.GUIDES]
         links = "".join(f'<li><a href="{U("/guides/" + s + "/")}">{E(t)}</a></li>' for s, t, _, _ in G)
         for s, t, d, b in G:
+            others = "".join(f'<li><a href="{U("/guides/" + os + "/")}">{E(ot)}</a></li>' for os, ot, _, _ in G if os != s)
             site.add(f"/guides/{s}/", t, d, f'<div class="page">{b}<p><a href="{U("/guides/")}">방문 가이드 전체</a></p>'
-                     f'<h2>다른 가이드</h2><ul class="clean">{links}</ul></div>', "visitors")
+                     f'<h2>다른 가이드</h2><ul class="clean">{others}</ul></div>', "visitors")
         site.add("/guides/", "한국 방문 가이드", "공식 출처로 확인한 사우나, 문신, 호텔 사우나, 크로스핏·HYROX 드롭인 가이드예요.",
                  f'<div class="page"><h1>한국에 오셨다면 여기부터 보세요.</h1><p class="lead">짧은 가이드예요. 공식 사실만 담았어요.</p><ul class="clean">{links}</ul></div>', "visitors")
         return
-    bodies["closed-days-korea"] = ('<h1>Closed today? Check first.</h1><p class="lead">Some Korean saunas and gyms close one day a month. Others close every week. Here are the ones we’ve confirmed.</p>'
-        + closed_month_block(today, by_slug)
-        + '<p class="muted">Only places we’ve confirmed are listed, each with its source and check date. Not on the list? Check before you go. Holidays can change hours.</p>'
-        f'<table class="facts"><thead><tr><th>Venue</th><th>Closed on</th><th>Checked · Source</th></tr></thead><tbody>{crow}</tbody></table>'
-        '<p class="muted">Every other venue in the <a href="/finder/">Finder</a> shows “Check before you go” until its closed day is confirmed.</p>')
+
+    tattoo_body = (f'<h1>{E(guide_title("tattoo-friendly-saunas-korea"))}</h1>'
+                   f'<p class="lead">{tattoo_lead(t_d, t_c, t_u, t_p, t_counts)}</p>'
+                   + _guide_section(t_d, t_c, t_u, t_p, "Tattoo rule", t_rows, finder_summary(t_c, t_u, t_p)) + safety)
+    hotel_body = (f'<h1>{E(guide_title("hotel-saunas-korea-non-guests"))}</h1>'
+                  f'<p class="lead">{access_lead(n_d, n_c, n_u, n_p, n_counts, "hotel")}</p>'
+                  + _guide_section(n_d, n_c, n_u, n_p, "Open to visitors?", n_rows, finder_summary(n_c, n_u, n_p)) + safety)
+    dropin_body = (f'<h1>{E(guide_title("crossfit-hyrox-drop-in-korea"))}</h1>'
+                   f'<p class="lead">{access_lead(d_d, d_c, d_u, d_p, d_counts, "box")}</p>'
+                   + _guide_section(d_d, d_c, d_u, d_p, "Drop-in", d_rows, finder_summary(d_c, d_u, d_p))
+                   + "<h2>English support</h2>" + _plain_guide_table("English", en_rows, en_pending))
+    closed_lead = (f'Of the {cl_d} saunas and gyms we track, {cl_c} have a confirmed closure day on their official page. '
+                   f'The other {cl_p} show “Check before you go” until their closed day is confirmed.')
+    closed_body = (f'<h1>{E(guide_title("closed-days-korea"))}</h1><p class="lead">{closed_lead}</p>'
+                   + closed_month_block(today, by_slug)
+                   + '<p class="muted">Only places we’ve confirmed are listed, each with its source and check date. Not on the list? Check before you go. Holidays can change hours.</p>'
+                   + _guide_section(cl_d, cl_c, 0, cl_p, "Closed on", crow, f'{cl_c} confirmed · {cl_p} pending official confirmation. Every venue is in the <a href="{finder_href}">Finder</a>.'))
+    bodies = {"tattoo-friendly-saunas-korea": tattoo_body,
+              "hotel-saunas-korea-non-guests": hotel_body,
+              "crossfit-hyrox-drop-in-korea": dropin_body,
+              "closed-days-korea": closed_body}
     G = [(s, t, d, bodies[s]) for s, t, d in GUIDES]
     links = "".join(f'<li><a href="/guides/{s}/">{E(t)}</a></li>' for s, t, _, _ in G)
     for s, t, d, b in G:
+        others = "".join(f'<li><a href="/guides/{os}/">{E(ot)}</a></li>' for os, ot, _, _ in G if os != s)
         site.add(f"/guides/{s}/", t, d, f'<div class="page">{b}<p><a href="/guides/">All visitor guides</a></p>'
-                 f'<h2>More guides</h2><ul class="clean">{links}</ul></div>', "visitors")
+                 f'<h2>More guides</h2><ul class="clean">{others}</ul></div>', "visitors")
     site.add("/guides/", "Guides for visitors to Korea", "Verified guides for international visitors: saunas, tattoos, hotel saunas, CrossFit and HYROX drop-ins in Korea.",
              f'<div class="page"><h1>Visiting Korea? Start here.</h1><p class="lead">Short guides. Official facts only.</p><ul class="clean">{links}</ul></div>', "visitors")
 
@@ -2835,6 +3070,7 @@ def build(site, venues, events, today, vevents=(), creators=()):
 <div class="verify"><p><strong>{last_word} {dot(v["last_verified"])}</strong> {freshness(v["last_verified"], today)}</p><p>{source_word}: {" · ".join(srcs)}</p>
 <p><a href="{U("/corrections/")}">{corr}</a></p></div>
 {next_html}
+{detail_related_guides(v)}
 <div class="btnrow">{"".join(links)}</div>{safety}</div>'''
         desc = (clip(f"{v['title']} — {v['kind']}, {v['city_ko']}. 출처, 확인 상태, 방문 정보를 모았어요.") if LC.is_ko()
                 else clip(f"{v['title']} — {v['kind']} in {v['city']}. Sources, verification status and visitor information."))
