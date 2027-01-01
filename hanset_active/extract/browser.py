@@ -66,14 +66,21 @@ def fetch(fetcher, url: str) -> FetchResult:
     documents = {url}
     with sync_playwright() as p:
         proxy = fetcher.egress.request_proxy()
-        if proxy:
-            from ..web_proxy import browser_server
-            # Defense in depth: every request is also routed through Fetcher.
-            browser=p.chromium.launch(headless=True,proxy={'server':browser_server(proxy)})
-        else:
-            browser=p.chromium.launch(headless=True)
         try:
-            context=browser.new_context(user_agent=USER_AGENT,service_workers='block')
+            if proxy:
+                from ..web_proxy import browser_server
+                # Defense in depth: every request is also routed through Fetcher.
+                browser=p.chromium.launch(headless=True,proxy={'server':browser_server(proxy)})
+            else:
+                browser=p.chromium.launch(headless=True)
+        except Exception:
+            # Fixed reason only; never store the Playwright message or cache path.
+            return FetchResult(strip_pii(url),'error',reason='browser unavailable',fetch_method=NAME)
+        try:
+            try:
+                context=browser.new_context(user_agent=USER_AGENT,service_workers='block')
+            except Exception:
+                return FetchResult(strip_pii(url),'error',reason='browser unavailable',fetch_method=NAME)
             def route_request(route):
                 request=route.request
                 if failure:

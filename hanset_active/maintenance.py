@@ -218,6 +218,40 @@ def requeue_browser_aux_softfail_trials(db, clock=None, *, news_cache=None):
             reopened.append(domain)
     return reopened
 
+BROWSER_LAUNCH_RETRY='browser_launch_retry'
+
+def _launch_failure(reason):
+    """Historical rows stored the Playwright Error class name; new rows use the fixed label."""
+    return (reason or '').strip() in ('Error', 'browser unavailable')
+
+def requeue_browser_launch_failures(db, clock=None, *, news_cache=None):
+    """Reopen dead browser trials whose browser never launched.
+
+    ``Error`` is the pre-fix class-name row; ``browser unavailable`` is the
+    fixed post-fix label. Unlike the aux-softfail path there is no spent
+    spa_shell_retry requirement: the browser never started, so there is nothing
+    to render. One-time, domain-wide, robots must still allow the URL, and
+    inaccessible sources stay dead. Attempts reset for one normal retry cycle.
+    """
+    now=kst_now(clock); reopened=[]
+    with db:
+        for domain,task in _dead_trials(db):
+            if not _robots_permits(task['url'], news_cache, now): continue
+            death=db.execute("SELECT reason FROM failures WHERE task_id=? AND state='dead' ORDER BY created_at DESC,failure_id DESC LIMIT 1",(task['task_id'],)).fetchone()
+            if not death or not _launch_failure(death['reason']): continue
+            if db.execute("SELECT 1 FROM failures WHERE domain=? AND reason=?",(domain,BROWSER_LAUNCH_RETRY)).fetchone(): continue
+            source=db.execute('SELECT state FROM sources WHERE domain=?',(domain,)).fetchone()
+            if source and source['state']=='inaccessible': continue
+            reason=BROWSER_LAUNCH_RETRY
+            stamp=now.isoformat()
+            db.execute("UPDATE tasks SET state='pending',attempts=0,repeat_failures=0,next_at=?,lease_until=NULL,updated_at=? WHERE task_id=?",(stamp,stamp,task['task_id']))
+            if source and source['state']=='candidate':
+                db.execute("UPDATE sources SET reason=?,next_at=? WHERE domain=?",(reason,stamp,domain))
+            db.execute("INSERT INTO failures(failure_id,task_id,url,domain,reason,state,attempts,next_at,created_at) VALUES (?,?,?,?,?,'pending',?,?,?) ON CONFLICT(task_id,url,reason) DO UPDATE SET attempts=excluded.attempts,state='pending',next_at=excluded.next_at",
+                (deterministic_id(task['task_id'],reason),task['task_id'],task['url'],domain,reason,1,stamp,stamp))
+            reopened.append(domain)
+    return reopened
+
 def close_article_title_venues(db, clock=None):
     """Close invalid identities and record the correction without touching evidence."""
     from .venues import is_article_title, is_listing_url, review
