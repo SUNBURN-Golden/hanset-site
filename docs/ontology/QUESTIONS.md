@@ -51,9 +51,12 @@ Run Q1: `python3 -m hanset_twin ask --date YYYY-MM-DD`. Summary: `python3 -m han
 - **Policy evidence.** Review-style tattoo/foreigner quotes get `user_review_text`. Foreigner policy
   requires a same-sentence sauna/spa/bath/facility/이용/입장/admission cue, excluding generic pass/passport chrome.
   Explicit 외국인 이용 가능/고객, foreign guests/international visitors, and English staff/availability are supported.
-- **Rapid plunge.** 급냉탕/급랭탕/초냉탕 and rapid/extra-cold/ice-cold plunge require explicit
-  presence (including features/equipped) or absence; temperature alone gives no rapid-plunge fact.
+- **Rapid plunge.** An explicitly named 급냉탕/급랭탕/초냉탕 (or rapid/extra-cold/ice-cold plunge)
+  states presence by itself — alone, in a bath list, or with a temperature (`급냉탕 5℃`). Negation
+  (`없음`, `not available`, `not equipped`) states absence; review/event text is rejected.
   "No mention" (급랭탕 언급/기재/정보 없음, not mentioned) is neither presence nor absence and yields nothing.
+  A cold-bath temperature within [1,15]°C with no explicit rapid-plunge name yields only an `unverified`
+  review candidate on `rapid_cold_plunge`, never a fact (threshold is a documented proposal, not in the ontology).
 - **Baths and hours.** English bath words use whole-word boundaries and exclude identifiers.
   Explicit hot/cold bath lists preserve 온탕 and very-hot preserves 열탕; sauna (dry+wet)
   preserves both 건식 and 습식. Maintenance windows never produce opening hours.
@@ -71,7 +74,8 @@ Run Q1: `python3 -m hanset_twin ask --date YYYY-MM-DD`. Summary: `python3 -m han
   stating the fact is unconfirmed/unlisted/미확인/확인 안 됨 etc.; tattoo maps to
   not_allowed/cover_required/conditional exactly as stated; "hot/cold baths", "one cold",
   "cold bath(s)", 냉탕 and "cold plunge" give `cold_plunge.exists=true` while "cold shower" does not;
-  nothing infers `rapid_cold_plunge` unless an explicit rapid-plunge name and presence/absence cue are stated.
+  nothing infers `rapid_cold_plunge` as a fact unless an explicit rapid-plunge name is stated
+  (a cold-bath temperature ≤15°C yields only an `unverified` review candidate).
 
 ## Official page snippets
 

@@ -1,7 +1,7 @@
 """Explicit bilingual field rules. Offsets refer to sanitized input text."""
 import re
 from ..util.pii import strip_pii
-VERSION = '1.12.0'
+VERSION = '1.13.0'
 # Shuttle/transport timetables are never opening hours.
 TRANSPORT_CUE = re.compile(r'운행|셔틀|픽업|배차|shuttle|\bbus\b|pick-?up', re.I)
 # Race/event timetables ("HYROX MEN 8:30 - 11:00", heats, waves) are not venue opening hours.
@@ -12,7 +12,33 @@ RESTRICTION_CUE = re.compile(r'^[^,;，；·|\n.!?]{0,8}?' + _RESTRICTION, re.I)
 _RESTRICTION_PREFIX = re.compile(_RESTRICTION + r'.{0,15}$', re.I)
 BREAK_CUE = re.compile(r'lunch\s*break|break\s*time|브레이크\s*타임|휴게\s*시간|점심\s*시간|청소\s*시간|cleaning\s*time', re.I)
 USER_REVIEW = re.compile(r'\bI\s+(?:think|was)\b|\bme\s|저는|후기|\breviews?\b', re.I)
-POLICY_CONTEXT = re.compile(r'\b(?:sauna|spa|baths?|facility|admission)\b|사우나|이용|입장', re.I)
+POLICY_CONTEXT = re.compile(r'\b(?:sauna|spa|baths?|facility|admission)\b|사우나|이용|입장|利用|入場', re.I)
+# Rapid cold plunge: an explicitly named facility is itself the presence claim.
+RAPID_COLD_CANDIDATE_MAX_C = 15.0  # PROPOSAL — twin ontology has no numeric bound; review-only candidate threshold.
+_RAPID_PATTERN = r'급냉탕|급랭탕|초냉탕|rapid cold plunge|extra-cold plunge|ice-cold plunge'
+_RAPID_NAME = re.compile(_RAPID_PATTERN, re.I)
+# Nearest-preceding-facility temperature classification (cold vs sauna vs hot/shower).
+_TEMP_COLD = r'급\s*냉탕|급랭탕|초냉탕|냉\s*탕|냉수|아이스\s*배스|ice\s*baths?|cold\s+plunge|cold\s+baths?|冷水|水風呂'
+_TEMP_SAUNA = r'사우나|핀란드식|건식|\bsauna\b'
+_TEMP_HOT = r'온\s*탕|열\s*탕|온수|hot\s+baths?|warm\s+baths?'
+_TEMP_SHOWER = r'샤워|\bshowers?\b'
+_TEMP_KIND = re.compile(f'(?P<cold>{_TEMP_COLD})|(?P<sauna>{_TEMP_SAUNA})|(?P<hot>{_TEMP_HOT})|(?P<shower>{_TEMP_SHOWER})', re.I)
+_FOREIGNER_SUBJECT = re.compile(
+    r'외국인|外国人|外国の方|海外の方|foreign\s+(?:visitors?|guests?)|international\s+visitors?|foreigners?|tourists?', re.I)
+
+
+def _temp_kind(before):
+    m = None
+    for mm in _TEMP_KIND.finditer(before):
+        m = mm
+    if not m:
+        return None
+    for kind in ('cold', 'sauna', 'hot', 'shower'):
+        if m.group(kind):
+            return kind
+    return None
+
+
 NAME = 'fields'
 
 # A sentence that explicitly says a fact is unconfirmed/unlisted yields nothing at all:
@@ -177,22 +203,39 @@ def extract(text: str, *, locator=None, ocr_confidence=None) -> list[dict]:
         for m in matches(r'(?:휴무|휴관)\s*[:：]\s*(?:매주|매월)[^;]{0,40}|(?:매주|매월)[^;]{0,50}(?:휴무|휴관)|closed (?:on |every )?(?:Mondays?|Tuesdays?|Wednesdays?|Thursdays?|Fridays?|Saturdays?|Sundays?)|\d{4}[-/]\d{2}[-/]\d{2}\s*[~–]\s*\d{4}[-/]\d{2}[-/]\d{2}[^;]{0,30}(?:closed|휴무|휴관)'):
             add('closures',m[0].strip(),m)
         for m in matches(r'(?:섭씨\s*)?\d+(?:\.\d+)?(?:\s*[~–-]\s*\d+(?:\.\d+)?)?\s*(?:℃|°\s*C|도)'):
-            before=s[:m.start()]
-            cues=list(re.finditer(r'냉탕|냉수|cold plunge|ice bath|아이스|사우나|핀란드식|건식|sauna',before,re.I))
-            if cues:
-                cold=bool(re.search(r'냉탕|냉수|cold plunge|ice bath|아이스',cues[-1][0],re.I))
-                nums=[float(n) for n in re.findall(r'\d+(?:\.\d+)?',m[0])]
-                add('cold_bath_temp_c' if cold else 'sauna_temp_c',nums[0] if len(nums)==1 else nums,m,'C',bool(re.search(r'아님|아니|not confirmed|not actually',s,re.I)))
-        for m in matches(r'급냉탕|급랭탕|초냉탕|rapid cold plunge|extra-cold plunge|ice-cold plunge'):
+            kind = _temp_kind(s[:m.start()])
+            if kind in (None, 'hot', 'shower'):
+                continue
+            if re.search(r'샤워|showers?', s[m.end():m.end()+20], re.I):
+                continue
+            nums = [float(n) for n in re.findall(r'\d+(?:\.\d+)?', m[0])]
+            hedged = bool(re.search(r'아님|아니|not confirmed|not actually', s, re.I))
+            if kind == 'cold':
+                add('cold_bath_temp_c', nums[0] if len(nums) == 1 else nums, m, 'C', hedged)
+                if (1 <= min(nums) and max(nums) <= RAPID_COLD_CANDIDATE_MAX_C
+                        and not _RAPID_NAME.search(s)):
+                    add('rapid_cold_plunge', True, m, ambiguous=True)  # review-only candidate (D3)
+            else:
+                add('sauna_temp_c', nums[0] if len(nums) == 1 else nums, m, 'C', hedged)
+        for m in matches(_RAPID_PATTERN):
+            # Review/event text never yields a rapid-plunge claim. Guard on a window of the
+            # full text (not just this block) so an adjacent "후기/review" across a `!`/`?`
+            # sentence boundary is still rejected.
+            abs_start = block.start() + m.start()
+            if USER_REVIEW.search(text[max(0, abs_start - 60):abs_start + (m.end() - m.start()) + 60]):
+                continue
             tail=re.split(r'[,;]',s[m.end():m.end()+30])[0]
             prefix=s[max(0,m.start()-40):m.start()]
-            if re.match(r'\s*(?:\([^)]*\)\s*)?(?:에\s*대한\s*)?(?:언급|기재|표기|안내|정보|내용)\s*(?:이|은|는|도)?\s*없|\s*(?:is\s+)?not\s+mentioned',tail,re.I):
-                continue  # "no mention of 급랭탕" is not evidence of absence
-            if (_UNAVAILABLE.match(tail) or re.search(r'없|불가|미운영|not available|absent|not provided',tail,re.I)
-                    or re.search(r'\bno\s*$|not equipped(?: with)?\s*$',prefix,re.I)): value=False
-            elif re.search(r'있|운영|제공|구비|available|present|yes',tail,re.I) or re.search(r'features|equipped(?: with)?\s*$',prefix,re.I): value=True
-            else: continue
-            add('rapid_cold_plunge',value,m)
+            if re.match(r'\s*(?:\([^)]*\)\s*)?(?:에\s*대한\s*)?(?:언급|기재|표기|안내|정보|내용)\s*(?:이|은|는|도)?\s*없'
+                        r'|\s*(?:is\s+)?not\s+mentioned',tail,re.I):
+                continue  # "no mention" is not evidence of absence (unchanged)
+            negated = (_UNAVAILABLE.match(tail)
+                       or re.search(r'없|불가|미운영|미보유|미설치|제외|아님|아니|not available|absent|not provided', tail, re.I)
+                       or re.search(r'\bno\s*$|not equipped(?: with)?\s*$', prefix, re.I))
+            if not tail.strip() and re.search(r'[,，;；·]\s*[^,，;；·.!?\n]*?(?:없음|없어요|없습니다|미운영|미보유|not\s+(?:available|provided))\s*$',
+                                              re.split(r'[.!?\n]', s[m.end():])[0], re.I):
+                negated = True  # bare list item whose whole list is absent
+            add('rapid_cold_plunge', False if negated else True, m)
         baths=[]
         def bath(tok,m):
             if not _UNAVAILABLE.match(s[m.end():]) and not re.search(r'\bno\s*$', s[:m.start()], re.I):
@@ -230,12 +273,12 @@ def extract(text: str, *, locator=None, ocr_confidence=None) -> list[dict]:
                     value = _availability(s, m)
                     if value is not None:
                         add(field, value, m)
-        for m in matches(r'문신|타투|tattoos?'):
+        for m in matches(r'문신|타투|tattoos?|タトゥー|刺青|入れ墨'):
             if USER_REVIEW.search(s): continue
             tail=re.split(r'[,;]',s[m.end():m.end()+160])[0]
             if re.search(r'커버.*(?:불필요|필요 없)|cover.*not required',tail,re.I): value='allowed'
             elif re.search(r'금지하지 않|불가하지 않|not prohibited|not forbidden|not banned',tail,re.I): value='allowed'
-            elif re.search(r'not allowed|not admitted|not permitted|prohibited|forbidden|banned|출입금지|입장불가',tail,re.I) and not re.search(r'unless|except|제외|경우|하면',tail,re.I): value='not_allowed'
+            elif re.search(r'not allowed|not admitted|not permitted|prohibited|forbidden|banned|출입금지|입장불가|入場不可|入店拒否',tail,re.I) and not re.search(r'unless|except|제외|경우|하면',tail,re.I): value='not_allowed'
             elif re.search(r'커버|스티커|패치|patch|rash.?guard|래쉬가드|레이시가드|covered',tail,re.I) and re.search(r'필요|필수|착용|부착|가려|가린|must|needs?|required|only when|unless|covered',tail,re.I): value='cover_required'
             elif re.search(r'may be restrict|restrictions?\s+may\s+apply|제한될\s*수|거절될\s*수',tail,re.I): value='conditional'
             elif re.search(r'허용하지 않|가능하지 않|불가|금지|제한|거절|not allowed|not admitted|not permitted|prohibited|forbidden|banned|restricted',tail,re.I): value='not_allowed'
@@ -243,13 +286,15 @@ def extract(text: str, *, locator=None, ocr_confidence=None) -> list[dict]:
             elif re.search(r'조건|conditional',tail,re.I): value='conditional'
             else: continue
             add('tattoo_policy',value,m)
-        for m in matches(r'외국인|foreign visitors?|foreign guests?|international visitors?|foreigners?|tourists?|English|passport|여권|영어|\bID\b'):
-            if USER_REVIEW.search(s) or not POLICY_CONTEXT.search(s): continue
-            if re.search(r'허용하지 않|가능하지 않|불가|금지|not allowed|not accepted',s,re.I): value='not_allowed'
-            elif re.search(r'여권|passport|\bID\b',s,re.I) and re.search(r'필요|지참|required|bring',s,re.I): value='id_required'
+        for m in matches(r'외국인|外国人|外国の方|海外の方|foreign visitors?|foreign guests?|international visitors?|foreigners?|tourists?'
+                         r'|English|passport|パスポート|여권|영어|\bID\b'):
+            if USER_REVIEW.search(s): continue
+            if not (_FOREIGNER_SUBJECT.search(m[0]) or POLICY_CONTEXT.search(s)): continue
+            if re.search(r'허용하지 않|가능하지 않|불가|금지|不可|not allowed|not accepted',s,re.I): value='not_allowed'
+            elif re.search(r'여권|passport|パスポート|\bID\b',s,re.I) and re.search(r'필요|지참|제시|提示|required|bring|present',s,re.I): value='id_required'
             elif re.search(r'English|영어',m[0],re.I) and re.search(r'미제공|없|not available|no guide',s,re.I): value='english_unavailable'
             elif re.search(r'English|영어',m[0],re.I) and re.search(r'안내|guide|available|speaking staff',s,re.I): value='english_guide'
-            elif re.search(r'가능|환영|허용|고객|accepted|welcome|allowed|permitted',s,re.I): value='accepted'
+            elif re.search(r'가능|可能|환영|허용|고객|accepted|welcome|allowed|permitted',s,re.I): value='accepted'
             else: continue
             add('foreigner_policy',value,m)
     unique={ (r['field'],repr(r['value']),repr(r['locator'])):r for r in results }

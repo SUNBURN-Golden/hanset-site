@@ -49,6 +49,10 @@ def parser():
     commands.add_parser('prune-followups').add_argument('--apply',action='store_true')
     commands.add_parser('export-service-data').add_argument('--out',type=Path,required=True)
     commands.add_parser('ig-stub-check')
+    reex = commands.add_parser('reextract-fields')
+    reex.add_argument('--apply', action='store_true')
+    reex.add_argument('--field', action='append', default=[])
+    reex.add_argument('--source-field', action='append', default=[])
     collect = commands.add_parser('collect')
     modes = collect.add_subparsers(dest='collect_command', required=True)
     from .collect import published_gaps, diagnostics, first_evidence
@@ -114,6 +118,9 @@ def main(argv=None):
                 result = [dict(r) for r in db.execute('SELECT g.*,v.name FROM gaps g JOIN venues v USING(venue_id)') if not args.venue or args.venue in (r['name'],r['venue_id'])]
             elif command in ('tasks','failures'): result = [dict(r) for r in db.execute('SELECT * FROM '+command)]
             elif command=='export-service-data': result = {'files':export_service_data(db,args.out)}
+            elif command=='reextract-fields':
+                from .reextract_fields import reextract_fields
+                result = reextract_fields(db, apply=args.apply, fields=args.field, source_fields=args.source_field)
             else:
                 try: InstagramConnector().read_profile('')
                 except ConnectorPaused: result = {'state':'paused'}

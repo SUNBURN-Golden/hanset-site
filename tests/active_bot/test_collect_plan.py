@@ -99,14 +99,14 @@ def test_applicability_and_more_gaps_first(env):
     targets = [less, more]
     watch(settings, targets)
     plan = make_plan(env, targets)
-    assert [r['gap_count'] for r in plan['ranked_venues']] == [6, 5]
+    assert [r['gap_count'] for r in plan['ranked_venues']] == [7, 6]
     assert [r['venue_id'] for r in plan['ranked_venues']] == ['v002', 'v001']
     assert plan['web_targets'][0]['venue_id'] == 'v002'
     assert plan['ig_read_list'][0]['venue_id'] == 'v002'
     assert validate_plan(plan, plan['day'])
 
 
-@pytest.mark.parametrize('kind,count', [('sauna', 6), ('hotel_spa', 6), ('crossfit_box', 3), ('hyrox_box', 3)])
+@pytest.mark.parametrize('kind,count', [('sauna', 7), ('hotel_spa', 7), ('crossfit_box', 3), ('hyrox_box', 3)])
 def test_profile_applicability(env, kind, count):
     _, clock, db = env
     target = venue(db, 1, kind)
@@ -132,7 +132,7 @@ def test_current_fact_beats_missing_or_stale_gap(env, gap_state):
     if gap_state:
         gap(db, target, state=gap_state, obs=obs)
     result = project_needs(db, target['venue_id'], now=kst_now(clock))
-    assert result['gap_count'] == 5 and reason_for(result) is None
+    assert result['gap_count'] == 6 and reason_for(result) is None
     assert bool(result['diagnostics']) == (gap_state in ('open', 'conflict'))
 
 
@@ -195,7 +195,7 @@ def test_latest_per_source_and_duplicate_observations(env):
     with db:
         db.execute("UPDATE venue_fields SET obs_id='duplicate'")
     result = project_needs(db, target['venue_id'], now=now)
-    assert result['gap_count'] == 5 and reason_for(result) is None
+    assert result['gap_count'] == 6 and reason_for(result) is None
 
 
 def test_same_value_reobservation_does_not_invalidate_current_fact(env):
@@ -207,7 +207,7 @@ def test_same_value_reobservation_does_not_invalidate_current_fact(env):
     # row, so its obs_id intentionally stays behind the newest observation.
     fact(db, target, now=now + timedelta(seconds=1), obs='reobserved', current=False)
     result = project_needs(db, target['venue_id'], now=now)
-    assert result['gap_count'] == 5 and reason_for(result) is None
+    assert result['gap_count'] == 6 and reason_for(result) is None
     current = db.execute(
         "SELECT obs_id FROM venue_fields WHERE venue_id=? AND field='hours' AND valid_to IS NULL",
         (target['venue_id'],)).fetchone()
@@ -247,7 +247,7 @@ def test_model_only_breaks_ties_and_is_bounded(env, monkeypatch):
     order, reason, producer = ranker.rank(small)
     from hanset_active.collect.plan import _apply_rank
     ranked = _apply_rank(small, small, order)
-    assert reason == 'model_ranked' and producer == QWEN_MODEL and [r['gap_count'] for r in ranked] == [6, 6, 5]
+    assert reason == 'model_ranked' and producer == QWEN_MODEL and [r['gap_count'] for r in ranked] == [7, 7, 6]
     ranker.session = session
     plan = ensure_daily_plan(settings, state, targets, 'ok', clock=clock, planner=ranker)
     assert len(session.calls) == 1 and plan['ranking']['candidate_count'] == 100

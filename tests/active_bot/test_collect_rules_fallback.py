@@ -26,7 +26,10 @@ from tests.active_bot.test_collect_promotion import approval, policy
 from tests.active_bot.test_collect_web import WebModel, _fake_workset, _hours_answer
 
 PRICE = {'amount': 20000, 'ticket': 'day_pass', 'scope': 'unspecified'}
-EVIDENCE = '냉탕 15℃\n1일권 20,000원\n타투 입장 불가'
+# A cold-bath temperature above the rapid-plunge candidate bound (15°C) so these
+# rules-fallback tests exercise the completeness/grounding machinery, not the D3
+# review-candidate path (covered separately in test_fields_rules/test_reextract_fields).
+EVIDENCE = '냉탕 20℃\n1일권 20,000원\n타투 입장 불가'
 MATCHING_PAGE = 'Visitor information for the facilities. ' * 5 + '\n' + EVIDENCE
 
 
@@ -57,7 +60,7 @@ def test_reported_outage_commits_evidence_and_retains_retry(case, monkeypatch):
     with closing(connect_readonly(settings.data_dir)) as db:
         claims = read_claims(db)
         assert {claim['field']: claim['value'] for claim in claims} == {
-            'cold_bath_temp_c': 15, 'bath_composition': ['냉탕'],
+            'cold_bath_temp_c': 20, 'bath_composition': ['냉탕'],
             'price_day_pass': PRICE, 'tattoo_policy': 'not_allowed',
         }
         layout = web_extraction.page_text(MATCHING_PAGE)

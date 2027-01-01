@@ -10,6 +10,11 @@ Code: `hanset_twin/` (schema `hanset_twin/migrations/0001_twin.sql`). DB: `$HANS
 `price_plan` (ticket × scope × audience × duration), `hours` (regular per scope, closure), `usage_condition`
 (foreigner, tattoo, age, access), `program`. Aliases (`aliases`, branch tokens kept) and external ids (`external_ids`).
 
+**Facility-kind extraction proposal (not implemented in the ontology).** `rapid_cold_plunge` is currently
+matched by explicit name only (`map_field` uses `exists`). A cold-bath temperature ≤15°C (see
+`hanset_active.extract.fields.RAPID_COLD_CANDIDATE_MAX_C`) is a *proposal* for that bound: extraction emits it
+only as an `unverified` review candidate, never a fact, and the ontology has no numeric definition to enforce.
+
 ## Fact record (every value)
 id · entity · attribute · value/unit · **status** (`fact` = explicit rule match on the venue's own site;
 `source_claim` = directory or curated CSV; `ai_inference` = schema slot only, no writer, never served;
